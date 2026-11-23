@@ -1,0 +1,26 @@
+# 数据与第三方代码
+data/
+third_party/
+
+# 实验输出与日志
+outputs*/
+wandb/
+*.log
+*.pt
+*.ckpt
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.ipynb_checkpoints/
+
+# 编辑器与系统
+.vscode/
+.idea/
+.DS_Store
+
+# Claude Code 本地设置
+.claude/settings.local.json

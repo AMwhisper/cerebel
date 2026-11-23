@@ -1,0 +1,11 @@
+[build-system]
+requires = ["setuptools>=61"]                    # 用 setuptools 来构建这个包
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cerebel"                                 # 包名
+version = "0.1.0"                                # 版本号
+requires-python = ">=3.10"                       # 和 cerebel 环境的 Python 版本一致
+
+[tool.setuptools.packages.find]
+where = ["src"]                                  # 告诉 setuptools 去 src 目录下找包
