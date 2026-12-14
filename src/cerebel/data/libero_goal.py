@@ -58,9 +58,16 @@ def quat_to_rot6d(q):
     return np.concatenate([col1, col2], axis=-1)
 
 
+RAW_KEYS = ("obj_pos", "obj_quat", "site_pos", "fixture_qpos", "eef_pos", "eef_quat", "gripper_qpos")
+
+
 def build_obs(d):
-    """把一条示教的原始状态拼成 [T, 72] 的观测。顺序：物体、标记点、设施关节、末端、夹爪。"""
-    T = len(d["actions"])
+    """把原始状态拼成 [T, 72] 的观测。顺序：物体、标记点、设施关节、末端、夹爪。
+
+    d 可以是一条示教的 hdf5 组（extract_states.py 的输出），也可以是 {键: [T, ...] 数组} 的字典
+    （评估时由 LiberoGoalScene.read_state() 逐帧读取再堆叠，见 stack_states）。两条路径用同一个函数。
+    """
+    T = d["obj_pos"].shape[0]
     obj = np.concatenate([d["obj_pos"][()], quat_to_rot6d(d["obj_quat"][()])], axis=-1)  # [T, 4, 9]
     return np.concatenate([
         obj.reshape(T, -1),                                  # 36：4 个物体 × (位置 3 + 6D 6)
@@ -123,7 +130,8 @@ class MinMaxNormalizer:
 def load_segments(cfg: Config):
     """读取全部示教，返回原子片段列表和指令表。
 
-    每个片段：{"obs": [T,72], "action": [T,7], "instr": 指令编号, "task": 来源任务名, "demo": 示教名}
+    每个片段：{"obs": [T,72], "action": [T,7], "instr": 指令编号, "task": 来源任务名, "demo": 示教名,
+              "start": 片段第一帧在示教中的帧号（任务 3 的第二段 = split_frame，其余为 0）}
     """
     instructions, segments, split_info = [], [], []
 
@@ -142,7 +150,7 @@ def load_segments(cfg: Config):
 
                 if task != COMPOSITE_TASK:
                     segments.append(dict(obs=obs, action=act, instr=instr_id(g.attrs["language"]),
-                                         task=task, demo=dname))
+                                         task=task, demo=dname, start=0))
                     continue
 
                 # 复合任务：在上层抽屉打开的时刻切成两段
@@ -154,7 +162,7 @@ def load_segments(cfg: Config):
                 split_info.append((cut, len(q), q[cut], d["gripper_qpos"][()][cut, 0]))
                 for text, sl in zip(SPLIT_INSTRUCTIONS, (slice(0, cut), slice(cut, None))):
                     segments.append(dict(obs=obs[sl], action=act[sl], instr=instr_id(text),
-                                         task=task, demo=dname))
+                                         task=task, demo=dname, start=sl.start or 0))
     return segments, instructions, split_info
 
 
@@ -244,6 +252,28 @@ def split_obs(obs, cfg: Config):
     return out
 
 
+def token_obs(obs72, instr_vec, name_emb, cfg: Config):
+    """[To, 72] 扁平观测 → 策略输入的模态字典（每项 [To, ...]，torch.float32，未归一化）。
+
+    训练（LiberoGoalTokenDataset.__getitem__）和评估（scripts/eval_libero.py）调用的是这同一个函数：
+      objects [To, 4, 9 (+D)]、sites [To, 7, 3 (+D)]、fixture [To, 4]、proprio [To, 11]、instruction [To, D_instr]
+    name_emb = {"objects": [4, D], "sites": [7, D]} 时，每个元素的位姿后面拼上它名字的向量；None 表示不拼。
+    返回的张量不与输入共享内存，调用方可以就地修改（如加噪声）。
+    """
+    To = len(obs72)
+    obs = {k: torch.from_numpy(np.array(v, dtype=np.float32)) for k, v in split_obs(obs72, cfg).items()}  # 复制
+    if name_emb is not None:                                    # 名字拼在同一个元素里，打乱元素顺序时跟着位姿走
+        for k in ("objects", "sites"):
+            obs[k] = torch.cat([obs[k], name_emb[k].float().expand(To, -1, -1)], -1)
+    obs["instruction"] = torch.as_tensor(instr_vec).float().expand(To, -1).clone()
+    return obs
+
+
+def stack_states(frames):
+    """read_state() 返回的若干帧原始状态（字典的列表）→ {键: [T, ...]}，可直接交给 build_obs。"""
+    return {k: np.stack([f[k] for f in frames]) for k in RAW_KEYS}
+
+
 def split_by_demo(segments, n_val=2, seed=42):
     """按示教划分训练/验证：每个来源任务随机留 n_val 条示教做验证。
 
@@ -313,12 +343,11 @@ class LiberoGoalTokenDataset(Dataset):
             self.name_emb, name_model = load_name_embeddings(embeddings_path)
             assert name_model == self.embedding_model, (name_model, self.embedding_model)
         self.state_noise = float(state_noise) if train else 0.0
-        self.To = cfg.n_obs_steps
+        self.cfg = cfg
 
-        obs = np.concatenate([s["obs"] for s in self.segments])
-        self.src = {k: np.ascontiguousarray(v) for k, v in split_obs(obs, cfg).items()}
+        self.obs72 = np.concatenate([s["obs"] for s in self.segments])     # [N, 72]，所有片段首尾相接
         self.action = np.concatenate([s["action"] for s in self.segments])
-        self.obs_idx, self.act_idx, self.window_seg = window_indices([len(s["obs"]) for s in self.segments], cfg)
+        self.obs_idx, self.act_idx, self.window_seg = window_indices([len(s["obs"]) for s in self.segments], self.cfg)
         self.window_instr = np.array([self.segments[k]["instr"] for k in self.window_seg])
 
     def stats(self):
@@ -326,25 +355,21 @@ class LiberoGoalTokenDataset(Dataset):
 
         set 模态摊平成 [N*M, c]：所有元素共享按特征维的统计量。instruction 不在其中（不归一化）。
         """
+        src = split_obs(self.obs72, self.cfg)
         return {"action": self.action,
-                "objects": self.src["objects"].reshape(-1, self.src["objects"].shape[-1]),
-                "sites": self.src["sites"].reshape(-1, self.src["sites"].shape[-1]),
-                "fixture": self.src["fixture"],
-                "proprio": self.src["proprio"]}
+                "objects": src["objects"].reshape(-1, src["objects"].shape[-1]),
+                "sites": src["sites"].reshape(-1, src["sites"].shape[-1]),
+                "fixture": src["fixture"],
+                "proprio": src["proprio"]}
 
     def __len__(self):
         return len(self.obs_idx)
 
     def __getitem__(self, i):
-        o = self.obs_idx[i]
-        obs = {k: torch.from_numpy(v[o]) for k, v in self.src.items()}   # 花式索引已复制，可以就地加噪声
+        obs = token_obs(self.obs72[self.obs_idx[i]], self.instr_emb[self.window_instr[i]], self.name_emb, self.cfg)
         if self.state_noise > 0:                                # torch 的随机数在每个 DataLoader worker 里种子不同
-            for x in (obs["objects"][..., :3], obs["sites"], obs["proprio"][..., :3]):  # 物体位置、标记点、末端位置
-                x += torch.randn_like(x) * self.state_noise
-        if self.name_emb is not None:                           # 名字拼在同一个元素里，跟着位姿走（噪声只加在位姿上）
-            for k in ("objects", "sites"):
-                obs[k] = torch.cat([obs[k], self.name_emb[k].expand(self.To, -1, -1)], -1)
-        obs["instruction"] = self.instr_emb[self.window_instr[i]].expand(self.To, -1).clone()
+            for x in (obs["objects"][..., :3], obs["sites"][..., :3], obs["proprio"][..., :3]):  # 物体、标记点、末端位置
+                x += torch.randn_like(x) * self.state_noise    # 名字向量在位姿之后，不受影响
         return {"obs": obs, "action": torch.from_numpy(self.action[self.act_idx[i]])}
 
 

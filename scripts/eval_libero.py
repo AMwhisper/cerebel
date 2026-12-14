@@ -1,0 +1,220 @@
+"""在 LIBERO 环境中逐条指令评估 checkpoint（scripts/train_libero.py 训练的），EMA 权重。
+
+    python -u scripts/eval_libero.py --ckpt runs/libero/base/ep0100.pt
+    python -u scripts/eval_libero.py --ckpt runs/libero/base/ep0100.pt --episodes 2 --videos 1   # 快速跑通
+    python -u scripts/eval_libero.py --ckpt ... --instr 3,4          # 只评估部分指令（编号见日志）
+
+每条指令：
+  起始状态  9 条原子任务和"打开上层抽屉"：LIBERO 官方的 50 个初始状态（scene.init_states）；
+           "把碗放进上层抽屉"：任务 3 的 50 条示教在 split_frame 时刻的状态（其中多数来自训练示教，结果里逐回合注明），
+           并把柜子、炉灶、酒架放回该示教录制时的位置（从 model_file 读出）；否则手指与把手会错开、互相穿透。
+           都经过 LiberoGoalScene.reset：env.reset() → 设置状态 → 10 步"不动"让物体落稳（LIBERO 官方评估的惯例）。
+  设施位置 其余起始状态的设施位置由 env.reset() 随机放置（约 ±1 厘米，LIBERO 基准本身的设定）。
+  回合     观测历史用第一帧填充到 To；每次预测一个动作块，执行前 Ta 步；
+           每一步后检查当前指令的完成谓词，成立即判为成功并结束；上限 --max_steps 步。
+  混淆矩阵 回合结束时检查全部 11 条指令的完成谓词，记录"开始时为假、结束时为真"的那些。
+           行是下达的指令，列是实际达成的指令。谓词在当前场景里无法计算（物体/区域未定义）时记为不可用。
+观测与训练数据走同一条路径（ObsHistory → build_obs → token_obs），tests/test_libero_eval_obs.py 验证逐位相同。
+每个回合用自己的种子 seed + 1000 × 指令编号 + 回合号，同时决定设施的随机位置和扩散采样的噪声：
+回合结果不依赖之前跑过什么，只评估部分指令时结果不变。
+
+输出：每条指令的成功率 ± 标准误 √(p(1-p)/n)、成功回合的平均步数、混淆矩阵；
+结果存成 JSON（默认在 checkpoint 旁边的 eval_<名字>_n<回合数>_s<种子>/results.json），视频在同一目录的 videos/ 下。
+"""
+import argparse, json, os, re, time, types                          # 标准库
+import h5py                                                         # 原始示教（split_frame 起始状态）
+import numpy as np                                                  # 数值计算
+import torch                                                        # 策略推理
+import train_libero as tl                                           # 同目录：build_policy，保证结构与训练一致
+from cerebel.config import ROOT, Config                             # 路径与时间窗口
+from cerebel.data.libero_goal import COMPOSITE_TASK, SPLIT_INSTRUCTIONS, load_segments, split_by_demo
+from cerebel.envs.libero_goal import (LiberoGoalScene, ObsHistory, demo_fixture_placement,  # 场景、观测历史
+                                     instruction_specs)                                   # 指令表
+from cerebel.envs.render import VideoRecorder                       # 录视频
+
+RAW_DIR = ROOT / "data/LIBERO-datasets/libero_goal"                 # 原始示教（含 states）
+
+
+def load_policy(path, dev):                                         # 按 checkpoint 里的超参数重建策略，载入 EMA 权重
+    ck = torch.load(path, map_location="cpu", weights_only=False)
+    a = types.SimpleNamespace(**ck["args"])                         # 训练时的全部超参数
+    cfg = Config(n_obs_steps=a.n_obs_steps, horizon=a.horizon, n_action_steps=a.n_action_steps)
+    policy = tl.build_policy(a, cfg)                                # 与训练时完全相同的结构
+    policy.load_state_dict(ck["ema"])                               # 归一化器的缓冲区随权重一起载入
+    return policy.to(dev).eval(), a, cfg, ck
+
+
+def split_frame_starts(cfg, a, scene):
+    """任务 3 的示教在 split_frame 时刻 → [(flat_state, 来源说明, 设施位姿)]，并注明示教属于训练集还是验证集。"""
+    segments, _, _ = load_segments(cfg)
+    _, val = split_by_demo(segments, a.n_val_demos, a.split_seed)   # 与训练时相同的划分
+    val_demos = {s["demo"] for s in val if s["task"] == COMPOSITE_TASK}
+    starts = []
+    with h5py.File(cfg.states_path, "r") as ext, h5py.File(RAW_DIR / f"{COMPOSITE_TASK}_demo.hdf5", "r") as raw:
+        g = ext[COMPOSITE_TASK]
+        for d in sorted(g.keys(), key=lambda s: int(s.split("_")[1])):
+            if "split_frame" not in g[d].attrs:                     # 抽屉从未打开的示教没有切分点
+                continue
+            f = int(g[d].attrs["split_frame"])
+            split = "val" if d in val_demos else "train"
+            fixtures = demo_fixture_placement(scene.env, raw["data"][d].attrs["model_file"])  # 录制时的设施位姿
+            starts.append((raw["data"][d]["states"][f], f"{d}@split_frame={f} ({split})", fixtures))
+    return starts
+
+
+def fmt_goal(goal):                                                 # [['in', 'a', 'b']] → "in(a, b)"
+    return " & ".join(f"{p[0]}({', '.join(p[1:])})" for p in goal)
+
+
+@torch.no_grad()
+def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, cfg, max_steps, seed, dev,
+                rec=None, title=""):
+    """一个回合。seed 同时决定设施的随机位置（fixtures 为 None 时）和扩散采样噪声。
+    返回 {success, steps, achieved, unavailable, goal_true_at_start}。"""
+    goal = specs[k]["goal"]
+    state = scene.reset(start, seed=seed, fixtures=fixtures)        # env.reset → [示教的设施位姿] → 起始状态 → 10 步不动
+    gen = torch.Generator(device=dev).manual_seed(seed)             # 扩散采样的随机数
+    before = [scene.try_check(s["goal"]) for s in specs]            # 11 条指令的谓词：True / False / None（不可用）
+    hist = ObsHistory(state, cfg.n_obs_steps)                       # 第一帧填满历史
+    steps, success = 0, False
+
+    def capture(extra=None, highlight=False):                       # 画面叠加：指令、步数、谓词状态、结果
+        if rec is None:
+            return
+        lines = [title, f"step {steps}/{max_steps}", f"{fmt_goal(goal)} = {success}"]
+        rec.capture(lines + ([extra] if extra else []), highlight=highlight)
+
+    capture()
+    while steps < max_steps and not success:
+        obs = {m: v[None].to(dev) for m, v in hist.obs(instr_vec, name_emb, cfg).items()}  # 加 batch 维
+        actions = policy.predict_action(obs, generator=gen)["action"][0].cpu().numpy()      # (Ta, 7)
+        for act in actions:                                         # 执行前 Ta 步
+            hist.push(scene.step(act))
+            steps += 1
+            success = scene.check(goal)                             # 每一步后检查完成谓词
+            capture()
+            if success or steps >= max_steps:
+                break
+    after = [scene.try_check(s["goal"]) for s in specs]
+    result = f"SUCCESS at step {steps}" if success else f"FAIL (timeout {max_steps})"
+    for _ in range(rec.fps if rec is not None else 0):              # 结尾停留 1 秒，加红框显示结果
+        capture(result, highlight=True)
+    return {"success": bool(success), "steps": steps,
+            "achieved": [j for j in range(len(specs)) if before[j] is False and after[j] is True],
+            "unavailable": [j for j in range(len(specs)) if before[j] is None or after[j] is None],
+            "goal_true_at_start": bool(before[k])}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt", required=True)                        # train_libero.py 保存的 checkpoint
+    ap.add_argument("--episodes", type=int, default=50)             # 每条指令的回合数
+    ap.add_argument("--seed", type=int, default=0)                  # 扩散采样的随机种子
+    ap.add_argument("--videos", type=int, default=2)                # 每条指令录前几个回合
+    ap.add_argument("--max_steps", type=int, default=300)           # 每回合上限
+    ap.add_argument("--instr", default=None)                        # 只评估这些指令编号，逗号分隔（默认全部）
+    ap.add_argument("--out", default=None)                          # 结果目录（默认在 checkpoint 旁边）
+    args = ap.parse_args()
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    policy, a, cfg, ck = load_policy(args.ckpt, dev)
+    name = os.path.splitext(os.path.basename(args.ckpt))[0]
+    out = args.out or os.path.join(os.path.dirname(args.ckpt), f"eval_{name}_n{args.episodes}_s{args.seed}")
+    if os.path.exists(os.path.join(out, "results.json")):           # 不覆盖已有结果
+        raise SystemExit(f"{out} 里已有 results.json，请换一个 --out")
+    os.makedirs(os.path.join(out, "videos"), exist_ok=True)
+
+    specs = instruction_specs()                                     # 11 条指令：来源任务、完成谓词
+    texts = [s["text"] for s in specs]
+    missing = [t for t in texts if t not in ck["instructions"]]
+    assert not missing, f"checkpoint 的指令表里没有：{missing}"
+    instr_vecs = [ck["instruction_embeddings"][ck["instructions"].index(t)] for t in texts]  # 按文本查，不按位置
+    name_emb = ck.get("name_embeddings")                            # 开了 --object_names 才有
+    assert bool(getattr(a, "object_names", False)) == (name_emb is not None)
+    todo = [int(x) for x in args.instr.split(",")] if args.instr else list(range(len(specs)))
+    print(f"checkpoint {args.ckpt}（epoch {ck['epoch'] + 1}），object_names={name_emb is not None}，"
+          f"每条指令 {args.episodes} 回合，上限 {args.max_steps} 步，种子 {args.seed}", flush=True)
+
+    results, scene, scene_tid = [], None, None
+    for k in todo:
+        spec, t0 = specs[k], time.time()
+        if spec["task_id"] != scene_tid:                            # 同一个任务的指令（3、4）共用场景
+            if scene is not None:
+                scene.close()
+            scene, scene_tid = LiberoGoalScene(spec["task_id"]), spec["task_id"]
+        if spec["text"] == SPLIT_INSTRUCTIONS[1]:                   # "把碗放进上层抽屉"：示教的切分时刻
+            starts = split_frame_starts(cfg, a, scene)
+            source = (f"任务 3 示教在 split_frame 时刻的状态（{len(starts)} 条，循环使用），"
+                      f"设施放在示教录制时的位置")
+        else:
+            starts = [(s, f"init_states[{i}]", None) for i, s in enumerate(scene.init_states)]
+            source = (f"LIBERO 官方初始状态 scene.init_states（{len(starts)} 个，循环使用），"
+                      f"设施位置由 env.reset() 按回合种子随机放置")
+        slug = re.sub(r"[^a-z0-9]+", "_", spec["text"].lower()).strip("_")
+        episodes = []
+        for ep in range(args.episodes):
+            start, start_desc, fixtures = starts[ep % len(starts)]
+            seed = args.seed + 1000 * k + ep                        # 本回合的种子
+            rec = VideoRecorder(scene, cameras=("agentview", "robot0_eye_in_hand")) if ep < args.videos else None
+            r = run_episode(scene, policy, start, fixtures, k, specs, instr_vecs[k], name_emb, cfg, args.max_steps,
+                            seed, dev, rec=rec, title=f"#{k} {spec['text']}")
+            r.update(episode=ep, start=start_desc, seed=seed, fixtures="demo" if fixtures else "random")
+            if rec is not None:
+                r["video"] = str(rec.save(os.path.join(out, "videos", f"{k:02d}_{slug}_ep{ep:02d}_"
+                                                                     f"{'succ' if r['success'] else 'fail'}.mp4")))
+            episodes.append(r)
+        n = len(episodes)
+        succ = [e for e in episodes if e["success"]]
+        p = len(succ) / n
+        res = {"index": k, "text": spec["text"], "task_id": spec["task_id"], "goal": spec["goal"],
+               "start_source": source, "n": n, "successes": len(succ), "success_rate": p,
+               "stderr": float(np.sqrt(p * (1 - p) / n)),
+               "mean_steps_success": float(np.mean([e["steps"] for e in succ])) if succ else None,
+               "goal_true_at_start": sum(e["goal_true_at_start"] for e in episodes),
+               "episodes": episodes}
+        results.append(res)
+        steps = f"{res['mean_steps_success']:.1f}" if succ else "-"
+        warn = f"  ⚠ 开始时目标已成立 {res['goal_true_at_start']} 回合" if res["goal_true_at_start"] else ""
+        print(f"#{k:<2d} {len(succ):3d}/{n:<3d} {p:6.1%} ± {res['stderr']:5.1%}  成功平均 {steps:>5} 步  "
+              f"{time.time() - t0:4.0f}s  {spec['text']}{warn}", flush=True)
+    if scene is not None:
+        scene.close()
+
+    # ---------------- 混淆矩阵：行 = 下达的指令，列 = 实际达成的指令 ----------------
+    N = len(specs)
+    counts = np.zeros((N, N), int)                                  # 达成（开始时假、结束时真）的回合数
+    available = np.zeros((N, N), int)                               # 该格谓词可计算的回合数
+    for res in results:
+        for e in res["episodes"]:
+            for j in range(N):
+                if j not in e["unavailable"]:
+                    available[res["index"], j] += 1
+                    counts[res["index"], j] += j in e["achieved"]
+    print("\n混淆矩阵（行：下达的指令，列：实际达成的指令；数值为回合数；- 不可用，* 部分回合不可用）")
+    print("      " + "".join(f"{f'#{j}':>5}" for j in range(N)))
+    for res in results:
+        i = res["index"]
+        cells = []
+        for j in range(N):
+            if available[i, j] == 0:
+                cells.append(f"{'-':>5}")
+            else:
+                cells.append(f"{counts[i, j]:>4}" + ("*" if available[i, j] < res["n"] else " "))
+        print(f"  #{i:<2d} " + "".join(cells))
+    mean_rate = float(np.mean([r["success_rate"] for r in results]))
+    print(f"\n{len(results)} 条指令的平均成功率 {mean_rate:.1%}")
+    for k, t in enumerate(texts):
+        print(f"  #{k:<2d} {t}")
+
+    report = {"ckpt": os.path.abspath(args.ckpt), "epoch": ck["epoch"] + 1, "train_args": ck["args"],
+              "eval_args": vars(args), "instructions": texts, "mean_success_rate": mean_rate,
+              "per_instruction": results,
+              "confusion": {"rows": "下达的指令", "cols": "实际达成的指令（开始时为假、结束时为真）",
+                            "counts": counts.tolist(), "available": available.tolist()}}
+    with open(os.path.join(out, "results.json"), "w") as f:
+        json.dump(report, f, ensure_ascii=False, indent=1)
+    print(f"结果已保存到 {os.path.join(out, 'results.json')}")
+
+
+if __name__ == "__main__":
+    main()

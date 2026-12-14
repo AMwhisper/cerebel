@@ -10,13 +10,16 @@
   - 评估的裁判（仿真真值）
   - 运行时的完成判断（暂时代替以后的视觉判断，对应对照实验里的"真值"那一档）
 """
+import collections
 import os
+import re
 
 import numpy as np
 from libero.libero import benchmark, get_libero_path
 from libero.libero.envs import OffScreenRenderEnv
+from libero.libero.envs.bddl_utils import robosuite_parse_problem
 
-from cerebel.data.libero_goal import COMPOSITE_TASK, SPLIT_INSTRUCTIONS
+from cerebel.data.libero_goal import COMPOSITE_TASK, SPLIT_INSTRUCTIONS, build_obs, stack_states, token_obs
 
 # 顺序必须与 extract_states.py 和 data/libero_goal.py 完全一致
 OBJECTS = ["akita_black_bowl_1", "cream_cheese_1", "wine_bottle_1", "plate_1"]
@@ -57,6 +60,68 @@ def read_state(env, obs):
     }
 
 
+class ObsHistory:
+    """评估时的观测历史：最近 To 帧 read_state() 的原始状态。
+
+    开始时用第一帧填满，与数据集在片段开头"重复首帧"的填充方式一致。
+    obs() 走的是训练数据同一条路径：stack_states → build_obs（72 维）→ token_obs（模态字典），
+    tests/test_libero_eval_obs.py 验证两者逐位相同。
+    """
+
+    def __init__(self, first, n_obs_steps):
+        self.frames = collections.deque([first] * n_obs_steps, maxlen=n_obs_steps)
+
+    def push(self, state):
+        self.frames.append(state)
+
+    def obs(self, instr_vec, name_emb, cfg):
+        """→ {模态名: [To, ...]}，与 LiberoGoalTokenDataset 的样本格式相同（未加 batch 维）。"""
+        return token_obs(build_obs(stack_states(self.frames)), instr_vec, name_emb, cfg)
+
+
+def fixture_placement_from_xml(model_xml, root_bodies):
+    """从示教保存的 model_file（MuJoCo XML）里读出设施根刚体的位姿 → {根刚体名: (pos[3], quat[4] wxyz)}。
+
+    LIBERO 每次 env.reset() 都会在 BDDL 给定的小区域内（约 ±1 厘米）重新随机放置柜子、炉灶、酒架，
+    而 states（qpos/qvel）不包含设施位置；示教录制时的实际位置只记录在 model_file 里。
+    """
+    xml = model_xml.decode() if isinstance(model_xml, bytes) else model_xml
+    out = {}
+    for name in root_bodies:
+        tag = re.search(rf'<body\b[^>]*\bname="{re.escape(name)}"[^>]*>', xml)
+        if tag is None:
+            continue
+        attr = lambda a, default: np.array((re.search(rf'\b{a}="([^"]+)"', tag.group(0)) or [None, default])[1].split(), float)
+        out[name] = (attr("pos", "0 0 0"), attr("quat", "1 0 0 0"))   # MuJoCo 省略单位四元数（1 0 0 0）
+    return out
+
+
+def fixture_root_bodies(env):
+    """设施的根刚体名（LIBERO reset 时改的就是它们的 model.body_pos / body_quat）。env 是 OffScreenRenderEnv。"""
+    return [f.root_body for f in env.env.fixtures_dict.values()]
+
+
+def demo_fixture_placement(env, model_file):
+    """一条示教录制时的设施位姿（从它的 model_file 读出），缺任何一个设施都报错。"""
+    roots = fixture_root_bodies(env)
+    fixtures = fixture_placement_from_xml(model_file, roots)
+    missing = set(roots) - set(fixtures)
+    assert not missing, f"model_file 里找不到这些设施：{missing}"
+    return fixtures
+
+
+def apply_fixture_placement(env, fixtures):
+    """把设施放到给定位姿（与 LIBERO _reset_internal 放置设施的方式相同：直接改 model.body_pos / body_quat）。
+
+    之后再 set_init_state 设置示教的 states，标记点位置、谓词判断就和录制时一致。
+    """
+    m = env.env.sim.model
+    for body, (pos, quat) in fixtures.items():
+        m.body_pos[m.body_name2id(body)] = pos
+        m.body_quat[m.body_name2id(body)] = quat
+    env.env.sim.forward()
+
+
 def task_id_by_name(name):
     suite = benchmark.get_benchmark_dict()["libero_goal"]()
     for i in range(suite.n_tasks):
@@ -65,12 +130,22 @@ def task_id_by_name(name):
     raise KeyError(name)
 
 
+def bddl_path(task):
+    return os.path.join(get_libero_path("bddl_files"), task.problem_folder, task.bddl_file)
+
+
+def task_goal_predicates(task):
+    """直接解析任务的 BDDL 文件得到目标谓词，不用创建环境（与环境里 parsed_problem 的 goal_state 相同）。"""
+    return [list(p) for p in robosuite_parse_problem(bddl_path(task))["goal_state"]]
+
+
 def instruction_specs():
     """11 条原子指令各自的来源任务，以及判断完成用的谓词。
 
-    返回列表，每项 {"text", "task_id", "predicates"}：
+    返回列表，每项 {"text", "task_id", "predicates", "goal"}：
       predicates = None   用来源任务 BDDL 里的全部目标谓词
       predicates = [...]  显式给出的谓词（只有复合任务拆出的"打开上层抽屉"需要）
+      goal                解析好的完成谓词（上面两种情况统一成列表），可以拿到别的任务的场景里检查
     """
     suite = benchmark.get_benchmark_dict()["libero_goal"]()
     specs = []
@@ -81,6 +156,8 @@ def instruction_specs():
             specs.append({"text": SPLIT_INSTRUCTIONS[1], "task_id": i, "predicates": None})
         else:
             specs.append({"text": task.language, "task_id": i, "predicates": None})
+    for s in specs:
+        s["goal"] = s["predicates"] or task_goal_predicates(suite.get_task(s["task_id"]))
     return specs
 
 
@@ -90,8 +167,7 @@ class LiberoGoalScene:
     def __init__(self, task_id, image_size=128, settle_steps=10):
         suite = benchmark.get_benchmark_dict()["libero_goal"]()
         self.task = suite.get_task(task_id)
-        bddl = os.path.join(get_libero_path("bddl_files"), self.task.problem_folder, self.task.bddl_file)
-        self.env = OffScreenRenderEnv(bddl_file_name=bddl, camera_heights=image_size, camera_widths=image_size)
+        self.env = OffScreenRenderEnv(bddl_file_name=bddl_path(self.task), camera_heights=image_size, camera_widths=image_size)
         self.env.seed(0)
         self.env.reset()
         self.init_states = suite.get_task_init_states(task_id)   # 官方基准的 50 个初始状态
@@ -104,12 +180,47 @@ class LiberoGoalScene:
         self._obs = self.env.set_init_state(flat_state)
         return read_state(self.env, self._obs)
 
-    def reset(self, flat_state):
-        """设置初始状态，再执行若干步"不动"让物体落稳（LIBERO 官方评估的惯例），返回此时的状态。"""
+    def reset(self, flat_state, seed=None, fixtures=None):
+        """开始一个回合：env.seed → env.reset() → [恢复设施位姿] → 设置状态 → 若干步"不动"让物体落稳，返回此时的状态。
+
+        必须先 env.reset()，与 LIBERO 官方评估一致：
+          - ControlEnv 的 horizon=1000、ignore_done=False，只有 reset 才把步数清零，否则累计 1000 步后 step 会报错；
+          - hard_reset=True 会重建仿真，清掉上一回合留下的求解器、控制器等内部状态。
+            重建后 env.env.sim 是新对象，不要在外面长期持有旧的 sim。
+        seed：reset 会用全局 numpy 随机数重新放置设施（柜子、炉灶、酒架，约 ±1 厘米），而 flat_state 不含设施位置。
+              给定 seed 时设施位置只由它决定，回合结果才不依赖之前跑过什么。
+        fixtures：{根刚体名: (pos, quat)}，用示教录制时的设施位姿（见 fixture_placement_from_xml）代替随机放置，
+              用于从示教中间的状态开始（否则手指和把手等的相对位置会错开约 1 厘米）。
+        """
+        if seed is not None:
+            self.env.seed(seed)                                 # LIBERO 的 seed 就是 np.random.seed
+        self.env.reset()
+        if fixtures:
+            self.set_fixture_placement(fixtures)
         self.set_state(flat_state)
         for _ in range(self.settle_steps):
             self._obs, _, _, _ = self.env.step(NOOP)
         return read_state(self.env, self._obs)
+
+    def fixture_root_bodies(self):
+        """设施的根刚体名（reset 时 LIBERO 改的就是它们的 model.body_pos / body_quat）。"""
+        return fixture_root_bodies(self.env)
+
+    def use_demo_fixtures(self, model_file):
+        """把设施放回一条示教录制时的位置。回放示教（set_state）之前必须调用，否则标记点位置会差约 1 厘米。"""
+        fixtures = demo_fixture_placement(self.env, model_file)
+        apply_fixture_placement(self.env, fixtures)
+        return fixtures
+
+    def fixture_placement(self):
+        """当前设施位姿 → {根刚体名: (pos, quat wxyz)}。"""
+        m = self.env.env.sim.model
+        return {b: (m.body_pos[m.body_name2id(b)].copy(), m.body_quat[m.body_name2id(b)].copy())
+                for b in self.fixture_root_bodies()}
+
+    def set_fixture_placement(self, fixtures):
+        """把设施放到给定位姿，见 apply_fixture_placement。"""
+        apply_fixture_placement(self.env, fixtures)
 
     def step(self, action):
         """执行一步 7 维动作，返回新的状态。"""
@@ -137,6 +248,17 @@ class LiberoGoalScene:
         """
         assert len(predicates) > 0, "完成谓词为空：all([]) 恒为真，会把任何状态都判成完成"
         return all(bool(self.env.env._eval_predicate(p)) for p in predicates)
+
+    def try_check(self, predicates):
+        """同 check()，但谓词引用了本任务 BDDL 里没有定义的物体或区域时返回 None（不可用），而不是报错。
+
+        用于混淆矩阵：在一个任务的场景里检查其他指令的完成谓词。
+        LIBERO 用 object_states_dict[名字] 查找物体/区域，找不到时抛 KeyError。
+        """
+        try:
+            return self.check(predicates)
+        except KeyError:
+            return None
 
     def close(self):
         self.env.close()
