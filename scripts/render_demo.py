@@ -31,6 +31,7 @@ def main():
     name, d = scene.task.name, f"demo_{args.demo}"
     with h5py.File(ROOT / f"data/LIBERO-datasets/libero_goal/{name}_demo.hdf5", "r") as raw:
         states = raw["data"][d]["states"][()]
+        scene.use_demo_fixtures(raw["data"][d].attrs["model_file"])   # 设施放回该示教录制时的位置
     with h5py.File(cfg.states_path, "r") as ext:
         drawer = ext[name][d]["fixture_qpos"][()][:, TOP_DRAWER]
         split_frame = ext[name][d].attrs.get("split_frame")              # open 谓词算出的切分点，可能不存在

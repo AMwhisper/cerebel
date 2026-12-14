@@ -27,6 +27,7 @@ def main():
         g = ext[COMPOSITE_TASK]
         for d in sorted(g.keys(), key=lambda s: int(s.split("_")[1])):
             states = raw["data"][d]["states"][()]
+            scene.use_demo_fixtures(raw["data"][d].attrs["model_file"])   # 设施放回该示教录制时的位置
             q = g[d]["fixture_qpos"][()][:, TOP_DRAWER]
             first_open = None
             for t, s in enumerate(states):                       # 逐帧找 open 谓词第一次成立的时刻

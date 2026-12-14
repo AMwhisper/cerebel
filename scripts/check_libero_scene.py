@@ -49,6 +49,7 @@ def basic_checks(ext, tasks):
         with h5py.File(RAW_DIR / f"{name}_demo.hdf5", "r") as raw:
             for d in demo_names(raw["data"])[:2]:
                 states = raw["data"][d]["states"][()]
+                scene.use_demo_fixtures(raw["data"][d].attrs["model_file"])   # 设施放回该示教录制时的位置
                 for t, s in enumerate(states):
                     live = scene.set_state(s)
                     for k in FIELDS:
@@ -68,6 +69,7 @@ def basic_checks(ext, tasks):
             demos = demo_names(raw["data"])[:10]
             for d in demos:
                 states = raw["data"][d]["states"][()]
+                scene.use_demo_fixtures(raw["data"][d].attrs["model_file"])   # 设施放回该示教录制时的位置
                 scene.set_state(states[0]); first_true += scene.check(preds)
                 scene.set_state(states[-1]); last_true += scene.check(preds)
         scene.close()
@@ -85,6 +87,7 @@ def split_checks(cfg, ext, tasks):
     with h5py.File(RAW_DIR / f"{COMPOSITE_TASK}_demo.hdf5", "r") as raw:
         for d in demo_names(raw["data"]):
             states = raw["data"][d]["states"][()]
+            scene.use_demo_fixtures(raw["data"][d].attrs["model_file"])   # 设施放回该示教录制时的位置
             q = ext[COMPOSITE_TASK][d]["fixture_qpos"][()][:, TOP_DRAWER]
             cut = find_split(q, cfg.split_ratio)
             scene.set_state(states[cut])
@@ -117,6 +120,7 @@ def split_checks(cfg, ext, tasks):
     with h5py.File(RAW_DIR / f"{tasks[0]}_demo.hdf5", "r") as raw:
         for d in demo_names(raw["data"])[:10]:
             states = raw["data"][d]["states"][()]
+            scene.use_demo_fixtures(raw["data"][d].attrs["model_file"])   # 设施放回该示教录制时的位置
             q_mid = ext[tasks[0]][d]["fixture_qpos"][()][:, 1]
             for t, s in enumerate(states):
                 scene.set_state(s)

@@ -3,6 +3,11 @@
 原始 hdf5 里只有图像和机器人自身状态，没有物体和设施的位姿。
 但每一步都存了完整的仿真状态 states（79 维），把它设回仿真，就能读出任何想要的量。
 
+设施（柜子、炉灶、酒架）的摆放不在 states 里：LIBERO 每次 reset 都在 BDDL 给定的小区域内随机放置它们，
+录制时的实际位置只记在每条示教的 model_file（MuJoCo XML）里。所以每条示教回放前，
+先按它的 model_file 把设施放回录制时的位置（apply_fixture_placement），再逐帧设置 states。
+（v1 数据没有这一步：同一任务的所有示教共用一次随机摆放，标记点平均偏差 12 毫米、最大 25 毫米。）
+
 用法：
     python scripts/extract_states.py                 # 处理全部 10 个任务
     python scripts/extract_states.py --tasks 0 7     # 只处理指定编号的任务（调试用）
@@ -28,6 +33,8 @@ import h5py
 import numpy as np
 from libero.libero import benchmark, get_libero_path
 from libero.libero.envs import OffScreenRenderEnv
+
+from cerebel.envs.libero_goal import apply_fixture_placement, demo_fixture_placement
 
 # 场景里的名字都来自之前的探索脚本
 OBJECTS = ["akita_black_bowl_1", "cream_cheese_1", "wine_bottle_1", "plate_1"]
@@ -112,6 +119,7 @@ def main():
                 for dname in demos:
                     d = fin["data"][dname]
                     states = d["states"][()]
+                    apply_fixture_placement(env, demo_fixture_placement(env, d.attrs["model_file"]))  # 录制时的设施位置
                     frames = [read_frame(env, set_state(env, s)) for s in states]
 
                     dout = gout.create_group(dname)
