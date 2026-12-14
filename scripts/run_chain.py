@@ -1,50 +1,66 @@
-"""任务链评估：写死的上层把任务 3 拆成两条原子指令，中间层依次执行（cerebel.runtime 的事件接口）。
+"""任务链评估：写死的上层给出两条原子指令，中间层依次执行（cerebel.runtime 的事件接口）。
 
-    python -u scripts/run_chain.py                                   # A：stalled 只报告（默认），50 回合
-    python -u scripts/run_chain.py --preconditions                   # B：A + 上层每 20 步检查前置条件
+    python -u scripts/run_chain.py                                   # 任务 3，stalled 只报告（默认），50 回合
+    python -u scripts/run_chain.py --preconditions                   # 任务 3 + 上层每 20 步检查前置条件
     python -u scripts/run_chain.py --on_stall retry                  # 最早的一版：stalled 后重新下达一次
+    python -u scripts/run_chain.py --chain C1 [--reposition]         # 组合任务 C1 / C2 / C3，可开起始区域移位
     python -u scripts/run_chain.py --episodes 5                      # 快速跑通
     python -u scripts/run_chain.py ... --compare_to <另一次的 results.json>   # 逐回合对照
 
-任务 3 "open the top drawer and put the bowl inside" → 上层的计划（指令, 前置条件）：
-    ("open the top drawer of the cabinet", 无)
-    ("put the bowl in the top drawer of the cabinet", [['open', 'wooden_cabinet_1_top_region']])
-  起点     任务 3 的官方 50 个初始状态（scene.init_states），设施按回合种子随机摆放（与 eval_libero.py 相同）。
-  种子     回合种子 = --seed + 1000 × 3 + 回合号，与 eval_libero.py 里 #3"打开上层抽屉"的回合种子相同：
-           同一回合的起始状态、设施摆放、扩散采样噪声都相同，阶段 1 在上层不干预时应与单独评估 #3 逐步相同（结果里核对）。
+计划（--chain）：
+  task3  "open the top drawer of the cabinet" → "put the bowl in the top drawer of the cabinet"（前置条件：上层抽屉 open）
+         最终成功 = 任务 3 的完整 BDDL 目标（只有 in(碗, 上层抽屉区域)，没有 open）
+  C1     "open the middle drawer of the cabinet" → "turn on the stove"
+  C2     "turn on the stove" → "put the bowl on the stove"
+  C3     "put the wine bottle on the rack" → "open the middle drawer of the cabinet"
+         C1~C3 的最终成功 = 两条指令的完成谓词在回合结束时同时成立
+  起点     第一条指令所属任务的官方 50 个初始状态（scene.init_states），设施按回合种子随机摆放（与 eval_libero.py 相同）。
+  种子     回合种子 = --seed + 1000 × 第一条指令的编号 + 回合号，与 eval_libero.py 里第一条指令的回合种子相同：
+           同一回合的起始状态、设施摆放、扩散采样噪声都相同，阶段 1 在上层不干预时应与单独评估逐步相同（结果里核对）。
   事件     done（当前指令的完成谓词成立，谓词来自 instruction_specs）、stalled（StallDetector，默认值见
-           scripts/calibrate_stall.py 的校准）、timeout（单条指令满 --max_steps 步；重新下达、被打断后回来都不重置）。
+           scripts/calibrate_stall.py 的校准）、timeout（单条指令满 --max_steps 步；重新下达、被打断后回来都不重置）、
+           reposition（移到起始区域完成）。
   stalled  --on_stall report（默认）：只记录并通知上层，上层不采取行动，阶段失败只由 timeout 判定；
            --on_stall retry：重新下达同一条指令一次，再次 stalled 判失败。
   前置条件 --preconditions：上层每 --tick_every 步检查一次当前计划步骤的前置条件（v0 用仿真谓词，即真值；以后换成视觉判断），
-           不成立就插入"open the top drawer of the cabinet"，完成后回到原指令；每个回合最多插入 --max_inserts 次。
-  成功     回合结束时用任务 3 的完整 BDDL 目标判断（只有 in(碗, 上层抽屉区域)，没有 open）。
-评估方另外逐步记录（上层和中间层都看不到）：阶段 2 里上层抽屉 open 谓词由真变假（"抽屉被推回"）的时刻、
-当时的拉开量、夹爪里有没有碗（robosuite 的 _check_grasp：两侧指垫都接触到碗）。
-输出：整条链与各阶段的成功率，与单独评估 #3、#4 之积对比；失败的阶段、事件、步数；抽屉被推回的回合；插入的结局；
-结果存成 JSON，视频每 --video_every 个回合录 1 个，失败的全部录下来。
+           不成立就插入恢复它的指令，完成后回到原指令；每个回合最多插入 --max_inserts 次。
+  起始区域 切换到下一条指令时，总是记录末端离该指令起始区域（data/cerebel/start_regions.json，
+           scripts/compute_start_regions.py）的距离；--reposition 时超过阈值就先用固定的 OSC 动作移过去（runtime.Repositioner）。
+评估方另外记录（上层和中间层都看不到）：移位前后第一条指令的完成谓词；任务 3 里阶段 2 上层抽屉 open 谓词由真变假
+（"抽屉被推回"）的时刻、拉开量、夹爪里有没有碗（robosuite 的 _check_grasp：两侧指垫都接触到碗）。
+输出：整条链与各阶段的成功率，与单独评估成功率之积对比；失败的阶段、事件、步数；第二阶段开始时离起始区域的距离；
+移位的步数与结果。结果存成 JSON，视频每 --video_every 个回合录 1 个，失败的全部录下来。
 """
 import argparse, json, os, time                                      # 标准库
 
 import numpy as np                                                  # 数值计算
 import torch                                                        # 策略推理
 from eval_libero import load_policy                                 # 同目录：按 checkpoint 重建策略、载入 EMA 权重
-from cerebel.data.libero_goal import COMPOSITE_TASK, SPLIT_INSTRUCTIONS
-from cerebel.envs.libero_goal import OPEN_TOP_DRAWER, LiberoGoalScene, instruction_specs, task_id_by_name
+from cerebel.config import ROOT
+from cerebel.data.libero_goal import SPLIT_INSTRUCTIONS
+from cerebel.envs.libero_goal import OPEN_TOP_DRAWER, LiberoGoalScene, instruction_specs
 from cerebel.envs.render import VideoRecorder
-from cerebel.runtime import (MAX_INSTR_STEPS, STALL_DIST, STALL_WINDOW, TICK_EVERY, Cerebel, ScriptedPlanner,
-                             StallDetector, run_episode)
+from cerebel.runtime import (MAX_INSTR_STEPS, REGION_K, REGION_MIN, STALL_DIST, STALL_WINDOW, TICK_EVERY, Cerebel,
+                             Repositioner, ScriptedPlanner, StallDetector, run_episode)
 
 OPEN, PUT = SPLIT_INSTRUCTIONS
-PLAN = [(OPEN, None), (PUT, OPEN_TOP_DRAWER)]                       # 上层的计划：（指令, 前置条件）
+MID, STOVE = "open the middle drawer of the cabinet", "turn on the stove"
+CHAINS = {                                                          # 上层的计划：（指令, 前置条件）
+    "task3": [(OPEN, None), (PUT, OPEN_TOP_DRAWER)],
+    "C1": [(MID, None), (STOVE, None)],
+    "C2": [(STOVE, None), ("put the bowl on the stove", None)],
+    "C3": [("put the wine bottle on the rack", None), (MID, None)],
+}
 RESTORE = [(OPEN_TOP_DRAWER, OPEN)]                                 # 前置条件不成立时插入的指令
+REGIONS_PATH = ROOT / "data/cerebel/start_regions.json"
 HOLD = 10                                                           # 事件或上层命令发生时画面停留的帧数（0.5 秒）
 
 
 def intervened(e):
-    """这个回合上层是否改变过中间层的执行（重新下达、插入、回到原指令）。stalled 只报告不算。"""
+    """这个回合上层或中间层是否改变过执行（重新下达、插入、回到原指令、移位）。stalled 只报告不算。"""
     if "commands" in e:
-        return any(c["mode"] != "new" or c["reason"] == "precondition" for c in e["commands"])
+        return (any(c["mode"] != "new" or c["reason"] == "precondition" for c in e["commands"])
+                or any(x["kind"] == "reposition" for x in e["events"]))
     return any(x["kind"] == "stalled" for x in e["events"])        # 旧格式（只有 retry 模式）：stalled 即重新下达
 
 
@@ -54,7 +70,7 @@ def episode_key(e):
 
 
 def stage_stats(e, n_stages):
-    """上层的记录 → 每个阶段 {reached, done, steps（从阶段开始到完成，含插入的指令）}。"""
+    """上层的记录 → 每个阶段 {reached, done, steps（从阶段开始到完成，含插入的指令与移位）}。"""
     start = {t["stage"]: t["step"] for t in e["trace"] if t["what"] == "stage_start"}
     done = {t["stage"]: t["step"] for t in e["trace"] if t["what"] == "stage_done"}
     return [{"reached": i in start, "done": i in done, "steps": done[i] - start[i] if i in done else None}
@@ -64,6 +80,7 @@ def stage_stats(e, n_stages):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default="runs/libero/names/ep0100.pt")
+    ap.add_argument("--chain", choices=tuple(CHAINS), default="task3")
     ap.add_argument("--episodes", type=int, default=50)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--max_steps", type=int, default=MAX_INSTR_STEPS)     # 单条指令的步数上限
@@ -71,20 +88,24 @@ def main():
     ap.add_argument("--stall_dist", type=float, default=STALL_DIST)       # D（米）
     ap.add_argument("--on_stall", choices=("report", "retry"), default="report")
     ap.add_argument("--max_retries", type=int, default=1)                 # retry 模式下重新下达的次数
-    ap.add_argument("--preconditions", action="store_true")               # 上层检查前置条件
+    ap.add_argument("--preconditions", action="store_true")               # 上层检查前置条件（默认关闭）
     ap.add_argument("--tick_every", type=int, default=TICK_EVERY)         # 上层慢环的周期（步）
     ap.add_argument("--max_inserts", type=int, default=2)                 # 每个回合最多插入几次
+    ap.add_argument("--reposition", action="store_true")                  # 切换指令时不在起始区域就先移位（默认关闭）
+    ap.add_argument("--regions", default=str(REGIONS_PATH))               # scripts/compute_start_regions.py 的输出
     ap.add_argument("--video_every", type=int, default=10)                # 每 N 个回合录 1 个（失败的全部录）
-    ap.add_argument("--focus", default="0,41")                            # 单独列出这些回合的结局
+    ap.add_argument("--focus", default="")                                # 单独列出这些回合的结局，如 0,41
     ap.add_argument("--compare_to", default=None)                         # 另一次运行的 results.json，逐回合对照
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     policy, a, cfg, ck = load_policy(args.ckpt, dev)
+    plan = CHAINS[args.chain]
     name = os.path.splitext(os.path.basename(args.ckpt))[0]
-    tag = args.on_stall + ("_precond" if args.preconditions else "")
-    out = args.out or os.path.join(os.path.dirname(args.ckpt), f"chain_{name}_n{args.episodes}_s{args.seed}_{tag}")
+    tag = args.on_stall + ("_precond" if args.preconditions else "") + ("_repo" if args.reposition else "")
+    prefix = "chain" if args.chain == "task3" else f"chain_{args.chain}"
+    out = args.out or os.path.join(os.path.dirname(args.ckpt), f"{prefix}_{name}_n{args.episodes}_s{args.seed}_{tag}")
     if os.path.exists(os.path.join(out, "results.json")):           # 不覆盖已有结果
         raise SystemExit(f"{out} 里已有 results.json，请换一个 --out")
     os.makedirs(os.path.join(out, "videos"), exist_ok=True)
@@ -96,45 +117,59 @@ def main():
     encode = lambda t: table[t]                                     # v0：查 checkpoint 里的 CLIP 向量表（按文本）
     name_emb = ck.get("name_embeddings")
     assert bool(getattr(a, "object_names", False)) == (name_emb is not None)
+    assert all(t in table for t, _ in plan), "checkpoint 的指令表里缺少计划里的指令"
+    regions = json.load(open(args.regions))["instructions"]
+    assert all(t in regions for t, _ in plan), "起始区域文件里缺少计划里的指令"
 
-    scene = LiberoGoalScene(task_id_by_name(COMPOSITE_TASK))
-    task = scene.task.language                                      # "open the top drawer and put the bowl inside"
-    assert all(t in table for t, _ in PLAN), "checkpoint 的指令表里缺少任务链的指令"
-    assert goal_of[OPEN] == OPEN_TOP_DRAWER                         # 插入的指令确实能恢复这个前置条件
-    final_goal = scene.goal_predicates                              # 任务 3 的完整 BDDL 目标
-    k_open = texts.index(OPEN)                                      # 3：eval_libero.py 里"打开上层抽屉"的编号
+    k_first = texts.index(plan[0][0])                               # 第一条指令在 eval_libero.py 里的编号
+    scene = LiberoGoalScene(specs[k_first]["task_id"])              # 第一条指令所属任务的场景与官方初始状态
+    if args.chain == "task3":
+        task, final_goals = scene.task.language, [scene.goal_predicates]   # 任务 3 的完整 BDDL 目标
+        assert goal_of[OPEN] == OPEN_TOP_DRAWER                     # 插入的指令确实能恢复这个前置条件
+    else:
+        task, final_goals = f"{args.chain}: " + " -> ".join(t for t, _ in plan), [goal_of[t] for t, _ in plan]
+    monitor = plan[1][1]                                            # 阶段 2 的前置条件（只有任务 3 有）：逐步记录它何时变假
+    ctrl = scene.env.env.robots[0].controller
+    assert np.allclose(ctrl.input_max, 1) and np.allclose(ctrl.input_min, -1) and np.allclose(ctrl.output_min, -ctrl.output_max)
+    repositioner = Repositioner(pos_scale=float(ctrl.output_max[0]), rot_scale=float(ctrl.output_max[3])) if args.reposition else None
     max_total = 1000 - scene.settle_steps                           # LIBERO 环境 1000 步上限（含落稳的 10 步）
+    assert len(plan) * args.max_steps + (4 * repositioner.max_phase_steps if repositioner else 0) <= max_total
 
     def grasped():                                                  # 评估方的记录：夹爪两侧指垫是否都接触到碗
         e = scene.env.env
         return bool(e._check_grasp(gripper=e.robots[0].gripper, object_geoms=e.objects_dict["akita_black_bowl_1"]))
 
     print(f"checkpoint {args.ckpt}（epoch {ck['epoch'] + 1}），object_names={name_emb is not None}")
-    print(f"任务：{task}；计划 {PLAN}；最终目标 {final_goal}")
+    print(f"任务：{task}；场景 {scene.task.name}；计划 {plan}；最终目标 {final_goals}")
     print(f"stalled：{args.on_stall}；前置条件：{'每 %d 步检查，最多插入 %d 次' % (args.tick_every, args.max_inserts) if args.preconditions else '不检查'}；"
+          f"起始区域：阈值 max({REGION_K:g} × rms 半径, {REGION_MIN * 100:g} 厘米)，"
+          f"{'移位 ' + json.dumps(repositioner.params()) if repositioner else '只记录、不移位'}；"
           f"停滞检测 W={args.stall_window} 步、D={args.stall_dist * 100:g} 厘米；单条指令上限 {args.max_steps} 步；"
           f"{args.episodes} 回合，种子 {args.seed}；输出 {out}", flush=True)
 
     episodes, t_all = [], time.time()
     for ep in range(args.episodes):
         t0 = time.time()
-        seed = args.seed + 1000 * k_open + ep
+        seed = args.seed + 1000 * k_first + ep
         init = scene.init_states[ep % len(scene.init_states)]
         state = scene.reset(init, seed=seed)                        # env.reset（设施按种子随机）→ 初始状态 → 10 步落稳
         mid = Cerebel(policy, cfg, encode=encode, is_done=lambda t: scene.check(goal_of[t]), name_emb=name_emb,
                       stall=StallDetector(window=args.stall_window, dist=args.stall_dist),
-                      max_instr_steps=args.max_steps, device=dev)
-        planner = ScriptedPlanner({task: PLAN}, on_stall=args.on_stall, max_retries=args.max_retries,
+                      max_instr_steps=args.max_steps, device=dev, start_regions=regions, repositioner=repositioner)
+        planner = ScriptedPlanner({task: plan}, on_stall=args.on_stall, max_retries=args.max_retries,
                                   check=scene.check if args.preconditions else None,   # 上层的感知：v0 用仿真谓词
                                   restore=RESTORE, max_inserts=args.max_inserts)
         rec = VideoRecorder(scene, cameras=("agentview", "robot0_eye_in_hand"))
         mon = {"event": "-", "upper": "-", "drawer_at_switch": None, "open": True, "pushbacks": [],
-               "min_drawer": None, "checks": []}
+               "min_drawer": None, "checks": [], "first_after_repo": None}
 
         def on_step(ev, cmds):
             drawer = -100 * float(mid.state["fixture_qpos"][0])      # 上层抽屉拉开量（厘米）
             if ev is not None:
                 mon["event"] = f"{ev.kind} @ {ev.step} ({ev.instruction[:24]}..., instr step {ev.instr_step})"
+                if ev.kind == "reposition":                         # 移位后第一条指令的完成谓词是否仍成立
+                    mon["event"] += f" {ev.info['dist'] * 100:.1f}->{ev.info['dist_after'] * 100:.1f} cm"
+                    mon["first_after_repo"] = bool(scene.check(goal_of[plan[0][0]]))
             new = [t for t in planner.trace if t["step"] == mid.step and t["what"] in ("stage_done", "precondition_false")]
             for t in new:
                 if t["what"] == "stage_done" and t["stage"] == 0:
@@ -146,18 +181,20 @@ def main():
                 c = cmds[-1]
                 mon["upper"] = (f"{c.kind} {c.mode} '{c.instruction[:24]}...' @ {mid.step}" if c.kind == "instruct"
                                 else f"{c.kind} ({c.reason}) @ {mid.step}") + (f" [{c.reason}]" if c.reason == "precondition" else "")
-            if planner.stage >= 1 and planner.stage < len(PLAN):    # 阶段 2（含插入的指令）：逐步监控抽屉
-                is_open = scene.check(OPEN_TOP_DRAWER)
-                if mon["open"] and not is_open:                     # open 由真变假：抽屉被推回
+            if monitor is not None and 1 <= planner.stage < len(plan):   # 阶段 2（含插入的指令）：逐步监控前置条件
+                is_open = scene.check(monitor)
+                if mon["open"] and not is_open:                     # 由真变假：抽屉被推回
                     mon["pushbacks"].append({"step": mid.step, "drawer_cm": round(drawer, 2), "grasped": grasped(),
                                              "instruction": mid.instruction})
                 mon["open"] = is_open
                 if mon["min_drawer"] is None or drawer < mon["min_drawer"][0]:
                     mon["min_drawer"] = (round(drawer, 2), mid.step)
-            tag_ = " [inserted]" if planner.inserted else (f" (retry {mid.retries})" if mid.retries else "")
+            tag_ = (f" [reposition: {mid.repositioner.phase_name}]" if mid.repositioning else
+                    " [inserted]" if planner.inserted else (f" (retry {mid.retries})" if mid.retries else ""))
+            step_line = f"step {mid.step}   instr step {mid.instr_step}/{args.max_steps}"
             lines = [f"task: {task}",
-                     f"stage {min(planner.stage, len(PLAN) - 1) + 1}/{len(PLAN)}: {mid.instruction}{tag_}",
-                     f"step {mid.step}   instr step {mid.instr_step}/{args.max_steps}   top drawer {drawer:.1f} cm",
+                     f"stage {min(planner.stage, len(plan) - 1) + 1}/{len(plan)}: {mid.instruction}{tag_}",
+                     step_line + (f"   top drawer {drawer:.1f} cm" if args.chain == "task3" else ""),
                      f"last event: {mon['event']}",
                      f"upper: {mon['upper']}"]
             hold = ev is not None or bool(cmds)
@@ -166,37 +203,44 @@ def main():
 
         r = run_episode(planner, mid, task, state, seed, scene.step, tick_every=args.tick_every,
                         max_total_steps=max_total, on_step=on_step)
-        success = scene.check(final_goal)
+        success = all(scene.check(g) for g in final_goals)
         for _ in range(rec.fps):                                    # 结尾停留 1 秒
             rec.capture([f"task: {task}", f"{'SUCCESS' if success else 'FAIL'}: finish = {r['finish']}, {r['steps']} steps",
                          f"last event: {mon['event']}", f"upper: {mon['upper']}"], highlight=True)
         e = {"episode": ep, "seed": seed, "start": f"init_states[{ep % len(scene.init_states)}]",
              "success": bool(success), "finish": r["finish"], "steps": r["steps"], "events": r["events"],
-             "commands": r["commands"], "trace": planner.trace,
-             "drawer_at_switch_cm": None if mon["drawer_at_switch"] is None else round(mon["drawer_at_switch"], 2),
-             "pushbacks": mon["pushbacks"], "precondition_checks_false": mon["checks"],
-             "min_drawer_stage2": mon["min_drawer"],
-             "end": {"top_drawer_cm": round(-100 * float(mid.state["fixture_qpos"][0]), 2),
-                     "bowl_rel_top_region_cm": np.round(100 * (mid.state["obj_pos"][0] - mid.state["site_pos"][1]), 1).tolist(),
-                     "bowl_grasped": grasped()}}
-        e["stages"] = stage_stats(e, len(PLAN))
+             "commands": r["commands"], "trace": planner.trace, "start_checks": mid.start_checks,
+             "first_goal_after_reposition": mon["first_after_repo"],
+             "end": {"predicates": {t: bool(scene.check(goal_of[t])) for t, _ in plan},
+                     "eef_pos": np.round(mid.state["eef_pos"], 4).tolist()}}
+        if args.chain == "task3":
+            e.update(drawer_at_switch_cm=None if mon["drawer_at_switch"] is None else round(mon["drawer_at_switch"], 2),
+                     pushbacks=mon["pushbacks"], precondition_checks_false=mon["checks"],
+                     min_drawer_stage2=mon["min_drawer"])
+            e["end"].update(top_drawer_cm=round(-100 * float(mid.state["fixture_qpos"][0]), 2),
+                            bowl_rel_top_region_cm=np.round(100 * (mid.state["obj_pos"][0] - mid.state["site_pos"][1]), 1).tolist(),
+                            bowl_grasped=grasped())
+        e["stages"] = stage_stats(e, len(plan))
         if ep % args.video_every == 0 or not success:
             e["video"] = str(rec.save(os.path.join(out, "videos", f"chain_ep{ep:02d}_{'succ' if success else 'fail'}.mp4")))
         del rec
         episodes.append(e)
         ev_str = ", ".join(f"{x['kind']}@{x['step']}" for x in r["events"])
         ins = [c["step"] for c in r["commands"] if c["reason"] == "precondition"]
+        sc = mid.start_checks[0] if mid.start_checks else None
+        sc_str = (f"  切换时离起始区域 {sc['dist'] * 100:.1f} 厘米" + (f"→{sc['dist_after'] * 100:.1f}" if sc["repositioned"] else "")
+                  if sc else "")
         print(f"ep {ep:2d}  {'成功' if success else '失败'}  {r['finish']:<13s} {r['steps']:3d} 步  [{ev_str}]"
-              f"{'  插入@' + ','.join(map(str, ins)) if ins else ''}  {time.time() - t0:4.0f}s", flush=True)
+              f"{'  插入@' + ','.join(map(str, ins)) if ins else ''}{sc_str}  {time.time() - t0:4.0f}s", flush=True)
     scene.close()
 
     # ---------------- 汇总 ----------------
     n = len(episodes)
     k = sum(e["success"] for e in episodes)
     p = k / n
-    print(f"\n整条链成功率 {k}/{n} = {p:.1%} ± {np.sqrt(p * (1 - p) / n):.1%}（任务 3 完整 BDDL 目标）")
+    print(f"\n整条链成功率 {k}/{n} = {p:.1%} ± {np.sqrt(p * (1 - p) / n):.1%}（{'任务 3 完整 BDDL 目标' if args.chain == 'task3' else '两条指令的完成谓词在结束时同时成立'}）")
     stage_res = []
-    for i, (t, pre) in enumerate(PLAN):
+    for i, (t, pre) in enumerate(plan):
         reached = [e for e in episodes if e["stages"][i]["reached"]]
         done = [e for e in reached if e["stages"][i]["done"]]
         steps = [e["stages"][i]["steps"] for e in done]
@@ -205,50 +249,84 @@ def main():
               "mean_steps": float(np.mean(steps)) if steps else None}
         stage_res.append(st)
         print(f"  阶段 {i + 1}  {len(done):2d}/{len(reached):<2d} = {st['success_rate'] or 0:6.1%}"
-              f"  成功平均 {st['mean_steps'] or 0:5.1f} 步（从阶段开始到完成，含插入的指令）  {t}")
+              f"  成功平均 {st['mean_steps'] or 0:5.1f} 步（从阶段开始到完成，含移位与插入的指令）  {t}")
+    lost1 = [e["episode"] for e in episodes if e["stages"][1]["done"] and not e["end"]["predicates"][plan[0][0]]]
+    if args.chain != "task3":
+        print(f"  两个阶段都完成、但结束时第一条指令的谓词已不成立（被第二阶段破坏）：{len(lost1)} 回合 {lost1}")
 
     fails = [e for e in episodes if not e["success"]]
     print(f"失败 {len(fails)} 回合：")
     for e in fails:
         last = e["events"][-1] if e["events"] else None
-        where = f"阶段 {min(len([s for s in e['stages'] if s['done']]) + 1, len(PLAN))}"
+        where = f"阶段 {min(len([s for s in e['stages'] if s['done']]) + 1, len(plan))}"
         what = f"{last['kind']} 第 {last['step']} 步（{last['instruction'][:30]}…，该指令第 {last['instr_step']} 步）" if last else "-"
-        print(f"  ep {e['episode']:2d}  {where}  {e['finish']:<15s} {what}  结束时：上层抽屉 {e['end']['top_drawer_cm']:.1f} 厘米，"
-              f"碗 − 抽屉区域 {e['end']['bowl_rel_top_region_cm']} 厘米，碗在夹爪里 {e['end']['bowl_grasped']}")
+        extra = (f"上层抽屉 {e['end']['top_drawer_cm']:.1f} 厘米，碗 − 抽屉区域 {e['end']['bowl_rel_top_region_cm']} 厘米，"
+                 f"碗在夹爪里 {e['end']['bowl_grasped']}" if args.chain == "task3" else f"谓词 {list(e['end']['predicates'].values())}")
+        sc = e["start_checks"][0] if e["start_checks"] else None
+        dist = (f"；阶段 2 开始时离起始区域 {sc['dist'] * 100:.1f} 厘米（阈值 {sc['threshold'] * 100:.1f}）"
+                + (f"，移位后 {sc['dist_after'] * 100:.1f}" if sc["repositioned"] else "") if sc else "")
+        print(f"  ep {e['episode']:2d}  {where}  {e['finish']:<15s} {what}  结束时：{extra}{dist}")
 
     n_stalls = sum(x["kind"] == "stalled" for e in episodes for x in e["events"])
     stall_eps = [e["episode"] for e in episodes if any(x["kind"] == "stalled" for x in e["events"])]
     print(f"stalled 事件 {n_stalls} 次（{len(stall_eps)} 个回合：{stall_eps}），上层处理：{args.on_stall}")
-    drawer = [e["drawer_at_switch_cm"] for e in episodes if e["drawer_at_switch_cm"] is not None]
-    if drawer:
-        print(f"交接时上层抽屉拉开 {np.mean(drawer):.1f} 厘米（{min(drawer):.1f} ~ {max(drawer):.1f}）")
 
-    # 阶段 2 里抽屉被推回（评估方逐步记录的 open 谓词由真变假）
-    pb = [e for e in episodes if e["pushbacks"]]
-    print(f"\n阶段 2 里抽屉被推回（open 由真变假）：{len(pb)} 回合")
-    for e in pb:
-        f0 = e["pushbacks"][0]
-        s2 = next(t["step"] for t in e["trace"] if t["what"] == "stage_start" and t["stage"] == 1)
-        ins = [c for c in e["commands"] if c["reason"] == "precondition"]
-        ins_desc = ""
-        for c in ins:                                               # 每次插入的结局：插入的"打开抽屉"是否完成
-            ev = next((x for x in e["events"] if x["step"] > c["step"] and x["kind"] != "stalled"), None)
-            ins_desc += f"  插入@{c['step']}→{ev['kind'] + '@' + str(ev['step']) if ev else '?'}"
-        print(f"  ep {e['episode']:2d}  首次第 {f0['step']} 步（阶段 2 第 {f0['step'] - s2} 步），拉开 {f0['drawer_cm']:.1f} 厘米，"
-              f"碗在夹爪里 {'是' if f0['grasped'] else '否'}；共 {len(e['pushbacks'])} 次，阶段 2 最小 {e['min_drawer_stage2'][0]:.1f} 厘米"
-              f"（第 {e['min_drawer_stage2'][1]} 步）{ins_desc}  → {'成功' if e['success'] else '失败（' + e['finish'] + '）'}")
-    if args.preconditions:
-        checks = [c for e in episodes for c in e["precondition_checks_false"]]
-        n_ins = sum(c["inserted"] for c in checks)
-        print(f"上层发现前置条件不成立 {len(checks)} 次（{len({e['episode'] for e in episodes if e['precondition_checks_false']})} 个回合），"
-              f"插入 {n_ins} 次；其中碗在夹爪里 {sum(c['grasped'] for c in checks if c['inserted'])} 次")
+    # 第二阶段开始时离起始区域的距离（每次切换都记录，不论是否移位）
+    checks = [e["start_checks"][0] for e in episodes if e["start_checks"]]
+    repo_summary = None
+    if checks:
+        d = np.array([c["dist"] for c in checks]) * 100
+        thr = checks[0]["threshold"] * 100
+        print(f"\n阶段 2 开始时离起始区域：{len(checks)} 回合，平均 {d.mean():.1f} 厘米（{d.min():.1f} ~ {d.max():.1f}），"
+              f"阈值 {thr:.1f} 厘米，超出 {int(np.sum(d > thr))} 回合")
+        for label, grp in (("阶段 2 成功", [e for e in episodes if e["stages"][1]["done"]]),
+                           ("阶段 2 失败", [e for e in episodes if e["stages"][1]["reached"] and not e["stages"][1]["done"]])):
+            dd = [e["start_checks"][0]["dist"] * 100 for e in grp if e["start_checks"]]
+            if dd:
+                print(f"  {label} {len(dd)} 回合：平均 {np.mean(dd):.1f} 厘米（{min(dd):.1f} ~ {max(dd):.1f}）")
+        rp = [c for c in checks if c["repositioned"]]
+        if rp:
+            ok = [c for c in rp if c["dist_after"] <= c["threshold"]]
+            steps = np.array([c["steps"] for c in rp])
+            phases = {ph: float(np.mean([c["phase_steps"][ph] for c in rp])) for ph in rp[0]["phase_steps"]}
+            undone = [e["episode"] for e in episodes if e["first_goal_after_reposition"] is False]
+            repo_summary = {"triggered": len(rp), "reached_region": len(ok), "steps_mean": float(steps.mean()),
+                            "steps_min": int(steps.min()), "steps_max": int(steps.max()), "phase_steps_mean": phases,
+                            "first_goal_undone": undone}
+            print(f"移位 {len(rp)} 次：到达起始区域 {len(ok)} 次；步数平均 {steps.mean():.0f}（{steps.min()} ~ {steps.max()}），"
+                  f"各相平均 {', '.join(f'{k_} {v:.0f}' for k_, v in phases.items())}；"
+                  f"距离 {np.mean([c['dist'] for c in rp]) * 100:.1f} → {np.mean([c['dist_after'] for c in rp]) * 100:.1f} 厘米，"
+                  f"朝向 {np.mean([c['ang_deg'] for c in rp]):.0f}° → {np.mean([c['ang_after_deg'] for c in rp]):.1f}°；"
+                  f"移位后第一条指令的谓词不再成立 {len(undone)} 回合 {undone}")
+            stuck = [(e["episode"], round(e["start_checks"][0]["dist_after"] * 100, 1)) for e in episodes
+                     if e["start_checks"] and e["start_checks"][0]["repositioned"]
+                     and e["start_checks"][0]["dist_after"] > e["start_checks"][0]["threshold"]]
+            if stuck:
+                print(f"  没到达起始区域的回合（回合, 移位后距离厘米）：{stuck}")
+
+    if monitor is not None:                                         # 任务 3：阶段 2 里抽屉被推回
+        pb = [e for e in episodes if e["pushbacks"]]
+        print(f"\n阶段 2 里抽屉被推回（open 由真变假）：{len(pb)} 回合")
+        for e in pb:
+            f0 = e["pushbacks"][0]
+            s2 = next(t["step"] for t in e["trace"] if t["what"] == "stage_start" and t["stage"] == 1)
+            ins_desc = ""
+            for c in [c for c in e["commands"] if c["reason"] == "precondition"]:
+                ev = next((x for x in e["events"] if x["step"] > c["step"] and x["kind"] not in ("stalled", "reposition")), None)
+                ins_desc += f"  插入@{c['step']}→{ev['kind'] + '@' + str(ev['step']) if ev else '?'}"
+            print(f"  ep {e['episode']:2d}  首次第 {f0['step']} 步（阶段 2 第 {f0['step'] - s2} 步），拉开 {f0['drawer_cm']:.1f} 厘米，"
+                  f"碗在夹爪里 {'是' if f0['grasped'] else '否'}；共 {len(e['pushbacks'])} 次，阶段 2 最小 {e['min_drawer_stage2'][0]:.1f} 厘米"
+                  f"（第 {e['min_drawer_stage2'][1]} 步）{ins_desc}  → {'成功' if e['success'] else '失败（' + e['finish'] + '）'}")
+        if args.preconditions:
+            pc = [c for e in episodes for c in e["precondition_checks_false"]]
+            print(f"上层发现前置条件不成立 {len(pc)} 次，插入 {sum(c['inserted'] for c in pc)} 次；"
+                  f"其中碗在夹爪里 {sum(c['grasped'] for c in pc if c['inserted'])} 次")
     focus = [int(x) for x in args.focus.split(",")] if args.focus else []
     for e in episodes:
         if e["episode"] in focus:
             print(f"关注 ep {e['episode']}：{'成功' if e['success'] else '失败'}（{e['finish']}，{e['steps']} 步），"
                   f"事件 {[(x['kind'], x['step']) for x in e['events']]}，上层命令 "
-                  f"{[(c['step'], c['kind'], c['mode'], c['reason']) for c in e['commands']]}，"
-                  f"结束时抽屉 {e['end']['top_drawer_cm']:.1f} 厘米")
+                  f"{[(c['step'], c['kind'], c['mode'], c['reason']) for c in e['commands']]}")
 
     # ---------------- 对照 ----------------
     compare = {}
@@ -256,22 +334,21 @@ def main():
     if os.path.exists(single):
         R = json.load(open(single))
         per = {x["text"]: x for x in R["per_instruction"]}
-        p3, p4 = per[OPEN]["success_rate"], per[PUT]["success_rate"]
-        # 阶段 1 上层没有干预（retry）的回合，应与单独评估 #3 同一种子的回合结果、步数完全相同
-        single3 = {x["seed"]: x for x in per[OPEN]["episodes"]}
+        rates = [per[t]["success_rate"] for t, _ in plan]
+        # 阶段 1 上层没有干预（retry）的回合，应与单独评估同一种子的回合结果、步数完全相同
+        single1 = {x["seed"]: x for x in per[plan[0][0]]["episodes"]}
         same = diff = 0
         for e in episodes:
             end1 = e["stages"][0]["steps"] if e["stages"][0]["done"] else e["steps"]
-            if any(c["mode"] == "retry" and c["step"] <= end1 for c in e["commands"]) or e["seed"] not in single3:
+            if any(c["mode"] == "retry" and c["step"] <= end1 for c in e["commands"]) or e["seed"] not in single1:
                 continue
-            mine = (e["stages"][0]["done"], end1)
-            s3 = single3[e["seed"]]
-            same += mine == (s3["success"], s3["steps"])
-            diff += mine != (s3["success"], s3["steps"])
-        compare["single"] = {"path": single, "p_open": p3, "p_put": p4, "product": p3 * p4,
+            s1 = single1[e["seed"]]
+            same += (e["stages"][0]["done"], end1) == (s1["success"], s1["steps"])
+            diff += (e["stages"][0]["done"], end1) != (s1["success"], s1["steps"])
+        compare["single"] = {"path": single, "rates": rates, "product": float(np.prod(rates)),
                              "stage1_matches": same, "stage1_differs": diff}
-        print(f"\n单独评估：#{k_open} {p3:.0%} × #{texts.index(PUT)} {p4:.0%} = {p3 * p4:.1%}；整条链 {p:.1%}")
-        print(f"核对：阶段 1 上层未干预的回合与单独评估 #{k_open} 同种子回合一致 {same}，不一致 {diff}")
+        print(f"\n单独评估：{' × '.join(f'#{texts.index(t)} {q:.0%}' for (t, _), q in zip(plan, rates))} = {np.prod(rates):.1%}；整条链 {p:.1%}")
+        print(f"核对：阶段 1 上层未干预的回合与单独评估 #{k_first} 同种子回合一致 {same}，不一致 {diff}")
     if args.compare_to:
         ref = {e["episode"]: e for e in json.load(open(args.compare_to))["episodes"]}
         both = [e for e in episodes if e["episode"] in ref]
@@ -284,14 +361,18 @@ def main():
                           "differs_eligible": [e["episode"] for e in eligible if e["episode"] not in same_el],
                           "success_changed": changed}
         print(f"与 {args.compare_to} 逐回合对照：全部 {len(same_all)}/{len(both)} 回合完全相同；"
-              f"两边上层都未干预的 {len(eligible)} 回合中相同 {len(same_el)}，不同 {compare['run']['differs_eligible']}")
+              f"两边都未干预（含移位）的 {len(eligible)} 回合中相同 {len(same_el)}，不同 {compare['run']['differs_eligible']}")
         print(f"  结局改变的回合（回合, 之前, 现在）：{changed}")
     print(f"总耗时 {time.time() - t_all:.0f}s")
 
-    report = {"ckpt": os.path.abspath(args.ckpt), "epoch": ck["epoch"] + 1, "args": vars(args), "task": task,
-              "plan": PLAN, "restore": RESTORE, "final_goal": final_goal, "success_rate": p, "successes": k, "n": n,
-              "stderr": float(np.sqrt(p * (1 - p) / n)), "stages": stage_res,
-              "stalls": {"events": n_stalls, "episodes": stall_eps}, "compare": compare, "episodes": episodes}
+    report = {"ckpt": os.path.abspath(args.ckpt), "epoch": ck["epoch"] + 1, "args": vars(args), "chain": args.chain,
+              "task": task, "scene_task": scene.task.name, "plan": plan, "restore": RESTORE, "final_goals": final_goals,
+              "start_region": {"path": args.regions, "k": REGION_K, "min": REGION_MIN,
+                               "thresholds": {t: max(REGION_K * regions[t]["rms_radius"], REGION_MIN) for t, _ in plan}},
+              "repositioner": repositioner.params() if repositioner else None, "reposition_summary": repo_summary,
+              "success_rate": p, "successes": k, "n": n, "stderr": float(np.sqrt(p * (1 - p) / n)), "stages": stage_res,
+              "first_goal_lost_after_stage2": lost1, "stalls": {"events": n_stalls, "episodes": stall_eps},
+              "compare": compare, "episodes": episodes}
     with open(os.path.join(out, "results.json"), "w") as f:
         json.dump(report, f, ensure_ascii=False, indent=1)
     print(f"结果已保存到 {os.path.join(out, 'results.json')}")

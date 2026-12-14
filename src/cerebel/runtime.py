@@ -4,7 +4,7 @@
     start(task) ── Command ──▶ set_instruction(text, mode)
                                act() ──────────── 动作 ───────────────▶ step(action)
                                observe(state) ◀── 数值状态（快感知 + 本体）──┘
-    on_event(Event) ◀── 事件 ── done / stalled / timeout（每一步检查；没有事件时不打扰上层）
+    on_event(Event) ◀── 事件 ── done / stalled / timeout / reposition（每一步检查；没有事件时不打扰上层）
     on_tick(step)   ◀── 每 tick_every 步一次：上层的慢环（约 1 Hz），用上层自己的感知检查世界（如前置条件）
          └── Command：continue（不采取行动）/ instruct（新指令、重新下达、回到被打断的指令）/ finish（结束）
 
@@ -18,6 +18,10 @@
 
 中间层的规则：
   - 切换指令时丢弃动作队列里剩下的动作；观测历史始终保留（不重新用第一帧填充）。
+  - 起始区域（给了 start_regions 时）：切换到下一条新指令前，检查末端离该指令起始位置均值的距离；
+    超过 max(region_k × rms 半径, region_min) 且给了 repositioner 时，先用固定的 OSC 动作把末端移到起始区域
+    （Repositioner：夹爪张开，抬升 → 水平移动 → 下降 → 调整朝向，不学习），完成后报告 reposition 事件，再开始执行指令。
+    移位的步数不计入这条指令的步数。回合的第一条指令不检查。
   - timeout：一条指令执行满 max_instr_steps 步。重新下达（retry）、被打断后回来（resume）都不重置这条指令的计数。
   - stalled：报告一次后停滞检测从当前状态重新计时（仍然不动时每 W 步再报告一次）。
   - 同一步里同时满足时，done 优先于 timeout，timeout 优先于 stalled。
@@ -27,6 +31,7 @@ from dataclasses import asdict, dataclass
 
 import numpy as np
 import torch
+from scipy.spatial.transform import Rotation
 
 from cerebel.data.libero_goal import ObsHistory
 
@@ -39,16 +44,19 @@ STALL_OBJ_TOL = 0.01       # 物体位置"没有明显变化"：每个物体 W �
 STALL_JOINT_TOL = 0.01     # 设施关节"没有明显变化"：每个关节 W 步内 max − min < 0.01（抽屉为米，旋钮为弧度）
 MAX_INSTR_STEPS = 300      # 单条指令的步数上限（与 eval_libero.py 的回合上限相同）
 TICK_EVERY = 20            # 上层慢环的周期：每 20 步（20 Hz 下 1 秒）调用一次 on_tick
+REGION_K = 3.0             # 起始区域：距离阈值 = max(REGION_K × rms 半径, REGION_MIN)
+REGION_MIN = 0.03          #   rms 半径 = √(σx² + σy² + σz²)，来自 scripts/compute_start_regions.py
 
 
 @dataclass
 class Event:
     """中间层 → 上层。"""
-    kind: str              # "done"：完成谓词成立；"stalled"：停滞；"timeout"：超过步数上限
+    kind: str              # "done"：完成谓词成立；"stalled"：停滞；"timeout"：超过步数上限；"reposition"：移到起始区域完成
     instruction: str       # 当前指令
     step: int              # 回合总步数（事件发生在第几步之后）
     instr_step: int        # 这条指令已执行的步数（含重新下达、被打断前的步数）
     retries: int           # 这条指令已经重新下达过几次
+    info: dict = None      # 附加信息（reposition：移位前后的距离、朝向误差、各相步数）
 
 
 @dataclass
@@ -102,6 +110,91 @@ class StallDetector:
                 "joint": float(np.ptp(st("fixture_qpos"), axis=0).max())}
 
 
+def angle_between(q1, q2):
+    """两个 xyzw 四元数之间的夹角（弧度）。"""
+    return float((Rotation.from_quat(q1) * Rotation.from_quat(q2).inv()).magnitude())
+
+
+class Repositioner:
+    """把末端移到一条指令的起始区域：固定的 OSC 增量动作，不学习。夹爪始终张开。
+
+      lift     末端升到 max(当前高度, 目标高度)，水平位置不动
+      move_xy  水平移到目标的 xy，高度不变
+      lower    降到目标高度（开始时比目标高才有动作）
+      rotate   转到目标朝向，位置保持在目标
+    前三相保持开始时的朝向。每一相在误差 < pos_tol（rotate：夹角 < ang_tol）或满 max_phase_steps 步后进入下一相。
+    已知局限：OSC 只控制末端、不控制关节构型。从手伸得很远的姿态（如"打开中层抽屉"结束时）往回收，
+    可能把肘关节拉直到限位（奇异位形）而卡住，到不了起始区域；结果里记录移位后的距离（见 CLAUDE.md）。
+    每步的位置增量 = 误差（模长最多 max_speed 米），旋转增量 = 轴角误差（最多 max_rot 弧度，世界坐标系左乘，
+    与 robosuite OSC 的 set_goal_orientation 一致），再按 OSC 的动作尺度换算：动作 1.0 对应 pos_scale 米 / rot_scale 弧度。
+    状态里的 eef_quat 与目标朝向来自同一个量（robot0_eef_quat），它与 OSC 控制的坐标系之间的固定偏差在相对旋转里抵消。
+    """
+    PHASES = ("lift", "move_xy", "lower", "rotate")
+
+    def __init__(self, pos_scale, rot_scale, max_speed=0.05, max_rot=0.5, pos_tol=0.005,
+                 ang_tol=np.radians(2.0), max_phase_steps=60):
+        self.pos_scale, self.rot_scale = pos_scale, rot_scale
+        self.max_speed, self.max_rot, self.pos_tol, self.ang_tol = max_speed, max_rot, pos_tol, ang_tol
+        self.max_phase_steps = max_phase_steps
+
+    def params(self):
+        return {k: float(getattr(self, k)) for k in
+                ("pos_scale", "rot_scale", "max_speed", "max_rot", "pos_tol", "ang_tol", "max_phase_steps")}
+
+    def start(self, state, target_pos, target_quat):
+        """开始移位。返回 False 表示已经在目标处（不需要动作）。"""
+        self.target_pos, self.target_quat = np.asarray(target_pos, float), np.asarray(target_quat, float)
+        p = state["eef_pos"]
+        self.hold_xy, self.hold_z = p[:2].copy(), max(p[2], self.target_pos[2])
+        self.hold_quat = state["eef_quat"].copy()
+        self.phase, self.phase_steps, self.steps = 0, 0, {k: 0 for k in self.PHASES}
+        return not self._advance(state)
+
+    @property
+    def phase_name(self):
+        return self.PHASES[self.phase] if self.phase < len(self.PHASES) else "finished"
+
+    def _goal(self):
+        """当前相的目标位置与目标朝向。"""
+        t = self.target_pos
+        return {"lift": (np.r_[self.hold_xy, self.hold_z], self.hold_quat),
+                "move_xy": (np.r_[t[:2], self.hold_z], self.hold_quat),
+                "lower": (t, self.hold_quat),
+                "rotate": (t, self.target_quat)}[self.phase_name]
+
+    def _reached(self, state):
+        p, (g, gq) = state["eef_pos"], self._goal()
+        name = self.phase_name
+        if name in ("lift", "lower"):
+            return abs(p[2] - g[2]) < self.pos_tol
+        if name == "move_xy":
+            return np.linalg.norm(p[:2] - g[:2]) < self.pos_tol
+        return angle_between(gq, state["eef_quat"]) < self.ang_tol
+
+    def _advance(self, state):
+        """跳过已经达到的相（或步数用完的相）；全部完成时返回 True。"""
+        while self.phase < len(self.PHASES) and (self._reached(state) or self.phase_steps >= self.max_phase_steps):
+            self.phase, self.phase_steps = self.phase + 1, 0
+        return self.phase >= len(self.PHASES)
+
+    def action(self, state):
+        """当前相的 7 维 OSC 动作：[Δ位置 3, Δ朝向（轴角）3, 夹爪 -1（张开）]。"""
+        g, gq = self._goal()
+        dp = g - state["eef_pos"]
+        n = np.linalg.norm(dp)
+        dp = dp if n <= self.max_speed else dp * self.max_speed / n
+        dr = (Rotation.from_quat(gq) * Rotation.from_quat(state["eef_quat"]).inv()).as_rotvec()
+        a = np.linalg.norm(dr)
+        dr = dr if a <= self.max_rot else dr * self.max_rot / a
+        return np.r_[dp / self.pos_scale, dr / self.rot_scale, -1.0]
+
+    def update(self, state):
+        """执行一步之后调用：计数，必要时进入下一相；全部完成时返回 True。"""
+        self.steps[self.phase_name] += 1
+        self.phase_steps += 1
+        return self._advance(state)
+
+
 class Cerebel:
     """中间层：原子指令 + 数值状态 → 动作；每一步向上层报告事件（或 None）。
 
@@ -111,11 +204,16 @@ class Cerebel:
     """
 
     def __init__(self, policy, cfg, encode, is_done, name_emb=None, stall=None,
-                 max_instr_steps=MAX_INSTR_STEPS, device="cpu"):
+                 max_instr_steps=MAX_INSTR_STEPS, device="cpu", start_regions=None, repositioner=None,
+                 region_k=REGION_K, region_min=REGION_MIN):
+        """start_regions：{指令: {"pos_mean", "rms_radius", "quat_mean_xyzw", ...}}（scripts/compute_start_regions.py），
+        给了才检查起始区域；repositioner：给了才在区域外时移位（否则只记录距离）。"""
         self.policy, self.cfg, self.encode, self.is_done = policy, cfg, encode, is_done
         self.name_emb, self.device = name_emb, torch.device(device)
         self.stall = stall or StallDetector()
         self.max_instr_steps = max_instr_steps
+        self.start_regions, self.repositioner = start_regions, repositioner
+        self.region_k, self.region_min = region_k, region_min
 
     def reset(self, state, seed):
         """回合开始：观测历史用第一帧填满；seed 决定扩散采样的噪声。"""
@@ -126,12 +224,24 @@ class Cerebel:
         self.instruction, self.instr_vec = None, None
         self.step = self.instr_step = self.retries = 0
         self.saved = {}                                     # 被打断的指令 → (已执行步数, 重新下达次数)
+        self.repositioning = False
+        self.start_checks = []                              # 每次切换到新指令时的起始区域检查（含移位结果）
+
+    def check_start(self, text):
+        """当前末端离指令 text 起始区域的距离、阈值、朝向夹角。"""
+        r = self.start_regions[text]
+        d = float(np.linalg.norm(self.state["eef_pos"] - np.asarray(r["pos_mean"])))
+        thr = max(self.region_k * r["rms_radius"], self.region_min)
+        return {"instruction": text, "step": self.step, "dist": d, "threshold": thr,
+                "ang_deg": float(np.degrees(angle_between(r["quat_mean_xyzw"], self.state["eef_quat"]))),
+                "outside": d > thr, "repositioned": False}
 
     def set_instruction(self, text, mode="new"):
         """接受一条指令：清空动作队列，停滞检测从当前状态重新计时；观测历史保留。
         mode：new（步数从 0 计）/ retry（重新下达当前指令，步数接着算）/ resume（回到被打断的指令，步数接着被打断前的计数）。"""
         assert mode in ("new", "retry", "resume"), mode
         assert mode != "retry" or text == self.instruction, "retry 只能重新下达当前指令"
+        switching = mode == "new" and self.instruction is not None   # 切换到下一条新指令（回合的第一条不算）
         if self.instruction is not None and mode != "retry":
             self.saved[self.instruction] = (self.instr_step, self.retries)
         steps, retries = {"new": (0, 0), "retry": (self.instr_step, self.retries + 1)}.get(mode) or self.saved[text]
@@ -139,10 +249,19 @@ class Cerebel:
         self.instr_step, self.retries = steps, retries
         self.queue.clear()
         self.stall.reset(self.state)
+        self.repositioning = False
+        if switching and self.start_regions is not None:
+            chk = self.check_start(text)
+            self.start_checks.append(chk)
+            if chk["outside"] and self.repositioner is not None:
+                r = self.start_regions[text]
+                self.repositioning = self.repositioner.start(self.state, r["pos_mean"], r["quat_mean_xyzw"])
 
     @torch.no_grad()
     def act(self):
-        """下一步动作：队列空了就用当前观测历史预测一个动作块（Ta 步）。"""
+        """下一步动作：移位中用 Repositioner 的固定动作；否则队列空了就用当前观测历史预测一个动作块（Ta 步）。"""
+        if self.repositioning:
+            return self.repositioner.action(self.state)
         if not self.queue:
             obs = {m: v[None].to(self.device) for m, v in self.hist.obs(self.instr_vec, self.name_emb, self.cfg).items()}
             chunk = self.policy.predict_action(obs, generator=self.gen)["action"][0].cpu().numpy()   # (Ta, 7)
@@ -154,6 +273,16 @@ class Cerebel:
         self.hist.push(state)
         self.state = state
         self.step += 1
+        if self.repositioning:                              # 移位中：不检查完成、停滞、超时，也不计入指令步数
+            if not self.repositioner.update(state):
+                return None
+            self.repositioning = False
+            chk = self.start_checks[-1]
+            after = self.check_start(self.instruction)
+            chk.update(repositioned=True, dist_after=after["dist"], ang_after_deg=after["ang_deg"],
+                       steps=sum(self.repositioner.steps.values()), phase_steps=dict(self.repositioner.steps))
+            self.stall.reset(state)                         # 指令从这里才真正开始
+            return Event("reposition", self.instruction, self.step, 0, self.retries, dict(chk))
         self.instr_step += 1
         stalled = self.stall.push(state)
         kind = ("done" if self.is_done(self.instruction) else
@@ -213,6 +342,10 @@ class ScriptedPlanner:
             self.current = self.plan[self.stage][0]
             self._log(ev.step, "stage_start", stage=self.stage, instruction=self.current)
             return Command("instruct", self.current)
+        if ev.kind == "reposition":                         # 中间层移到了起始区域：只记录
+            self._log(ev.step, "reposition", stage=self.stage, instruction=ev.instruction,
+                      dist=ev.info["dist"], dist_after=ev.info["dist_after"], steps=ev.info["steps"])
+            return CONTINUE
         if ev.kind == "stalled":
             if self.on_stall == "report":
                 self._log(ev.step, "stalled", stage=self.stage, instruction=ev.instruction, action="none")
@@ -383,5 +516,42 @@ if __name__ == "__main__":
 
     out = run_episode(ScriptedPlanner({"task": ["a"]}), mid, "task", state(0), 0, moving)
     assert [(e["kind"], e["step"]) for e in out["events"]] == [("timeout", 30)] and out["finish"] == "timeout"
+    # 7. 起始区域与移位：理想的假环境（末端严格按动作移动）。a 结束时末端在远处 → 切换到 b 前先移位：
+    #    抬升 → 水平移动 → 调整朝向（不需要下降），报告 reposition，之后 b 的步数从 0 计；回合的第一条指令不检查
+    kin = {"p": np.array([0.0, 0.0, 1.0]), "q": Rotation.identity()}
+    regions = {"a": {"pos_mean": [0, 0, 1.0], "rms_radius": 0.01, "quat_mean_xyzw": [0, 0, 0, 1.0]},
+               "b": {"pos_mean": [-0.2, 0.1, 1.2], "rms_radius": 0.01,
+                     "quat_mean_xyzw": Rotation.from_euler("z", 30, degrees=True).as_quat().tolist()}}
+
+    def kstate():
+        st = state(0)
+        st["eef_pos"], st["eef_quat"] = kin["p"].copy(), kin["q"].as_quat()
+        return st
+
+    def kin_step(act):
+        if mid.repositioning:
+            kin["p"] = kin["p"] + np.asarray(act[:3]) * 0.05
+            kin["q"] = Rotation.from_rotvec(np.asarray(act[3:6]) * 0.5) * kin["q"]
+        else:                                           # 策略执行 a：每步沿 x 走 2 厘米、z 降 1 厘米
+            kin["p"] = kin["p"] + (np.array([0.02, 0, -0.01]) if mid.instruction == "a" else 0)
+        return kstate()
+
+    is_done2 = {"a": lambda: kin["p"][0] >= 0.2 - 1e-9, "b": lambda: mid.instr_step >= 5}
+    mid = Cerebel(FakePolicy(), cfg, encode=enc.__getitem__, is_done=lambda t: is_done2[t](), start_regions=regions,
+                  repositioner=Repositioner(0.05, 0.5), stall=StallDetector(window=1000))
+    out = run_episode(ScriptedPlanner({"task": ["a", "b"]}), mid, "task", kstate(), 0, kin_step)
+    kinds = [(e["kind"], e["instruction"], e["instr_step"]) for e in out["events"]]
+    assert kinds == [("done", "a", 10), ("reposition", "b", 0), ("done", "b", 5)], kinds
+    rp_ev = out["events"][1]["info"]
+    assert len(mid.start_checks) == 1 and rp_ev["outside"] and rp_ev["dist_after"] < 0.005 and rp_ev["ang_after_deg"] < 2
+    assert rp_ev["phase_steps"]["lift"] > 0 and rp_ev["phase_steps"]["lower"] == 0 and rp_ev["phase_steps"]["rotate"] > 0
+    assert out["events"][2]["step"] == out["events"][1]["step"] + 5           # 移位的步数不计入 b 的步数
+    # 已经在区域内：不移位，只记录距离
+    kin.update(p=np.array([-0.2, 0.1, 1.2]), q=Rotation.from_quat(regions["b"]["quat_mean_xyzw"]))
+    is_done2["a"] = lambda: True
+    mid = Cerebel(FakePolicy(), cfg, encode=enc.__getitem__, is_done=lambda t: is_done2[t](), start_regions=regions,
+                  repositioner=Repositioner(0.05, 0.5), stall=StallDetector(window=1000))
+    out = run_episode(ScriptedPlanner({"task": ["a", "b"]}), mid, "task", kstate(), 0, kin_step)
+    assert [e["kind"] for e in out["events"]] == ["done", "done"] and not mid.start_checks[0]["outside"]
     print("runtime 自检通过：停滞检测；done 交接（丢弃动作块、保留历史）；stalled 的 retry / report 两种处理；"
-          "前置条件监控（插入、回到原指令、步数接着算、最多插入 2 次）；timeout")
+          "前置条件监控（插入、回到原指令、步数接着算、最多插入 2 次）；timeout；起始区域检查与移位")

@@ -45,7 +45,7 @@ cerebel/
 ├── pyproject.toml
 ├── src/cerebel/
 │   ├── config.py            # 超参数；ROOT = 项目根目录，数据路径基于它，不依赖当前工作目录
-│   ├── runtime.py           # 上层 ↔ 中间层的事件接口（Event / Command / on_tick 慢环）、中间层 Cerebel、StallDetector、ScriptedPlanner（前置条件）、run_episode
+│   ├── runtime.py           # 上层 ↔ 中间层的事件接口（Event / Command / on_tick 慢环）、中间层 Cerebel、StallDetector、ScriptedPlanner（前置条件）、Repositioner（移到起始区域）、run_episode
 │   ├── interface/           # 导出 ModalitySpec
 │   │   └── modality.py      # ModalitySpec（含 normalize / min_range / norm_dims）+ 各模态 tokenizer（lowdim / image / set）→ token 序列与 padding mask
 │   ├── policies/diffusion/  # 导出 TransformerDiffusionPolicy、EMA
@@ -71,7 +71,8 @@ cerebel/
 │   ├── train_libero.py      # LIBERO-Goal 训练（token 接口；按指令统计验证 loss；不做环境评估）
 │   ├── eval_libero.py       # 在 LIBERO 环境中逐条指令评估 checkpoint：成功率、平均步数、11×11 混淆矩阵、视频、JSON
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
-│   ├── run_chain.py         # 任务链评估：写死的上层把任务 3 拆成两条指令，中间层依次执行；stalled 处理、前置条件监控、逐回合对照
+│   ├── run_chain.py         # 任务链评估：写死的上层给出两条指令（任务 3、C1~C3），中间层依次执行；stalled 处理、前置条件监控、起始区域移位、逐回合对照
+│   ├── compute_start_regions.py  # 每条指令的起始区域（训练片段第一帧的末端位置与朝向）→ start_regions.json
 │   ├── train_pusht.py       # Push-T 训练（warm-up + 余弦学习率、EMA、梯度裁剪、可选环境评估）
 │   └── eval_ckpt.py         # 用更多回合单独评估 Push-T checkpoint（从同目录导入 train_pusht）
 ├── tests/                   # 单元测试：python tests/<文件>.py 或 pytest tests/
@@ -89,6 +90,7 @@ cerebel/
 │   ├── cerebel/libero_goal_states.hdf5      # extract_states.py 的输出（任务 3 另有 split_frame 属性）
 │   ├── cerebel/libero_goal_states_v1_fixed_placement.hdf5  # 旧数据（设施摆放错误，见下文），仅作对照
 │   ├── cerebel/instruction_embeddings.pt    # encode_instructions.py 的输出
+│   ├── cerebel/start_regions.json           # compute_start_regions.py 的输出（runtime 的起始区域检查与移位用）
 │   └── pusht/pusht/pusht_cchi_v7_replay.zarr  # Push-T 示教（Diffusion Policy 发布的数据）
 └── third_party/             # 官方仓库，仅作参考，不进 git：LIBERO、diffusion_policy（Push-T 环境评估时加入 PYTHONPATH）
 ```
@@ -102,6 +104,7 @@ python scripts/verify_extraction.py --old <旧数据>  # 独立来源验证（�
 python scripts/compute_split_points.py  # 任务 3 切分点 → libero_goal_states.hdf5 的 split_frame 属性
 python scripts/check_libero_scene.py  # 场景适配检查（--skip_basic 跳过检查 1、2）
 python scripts/encode_instructions.py # CLIP 指令 / 改写 / 元素名字编码
+python scripts/compute_start_regions.py  # 每条指令的起始区域 → start_regions.json（只用训练集片段）
 python scripts/analyze_states.py
 python -m cerebel.data.libero_goal    # 数据集自检（含 token 接口）
 ```
@@ -337,10 +340,12 @@ python -m cerebel.runtime                          # 自检：假环境 + 假策
 python -u scripts/run_chain.py                     # A：stalled 只报告（默认），names/ep0100.pt，50 回合（约 2.5 分钟）
 python -u scripts/run_chain.py --preconditions     # B：A + 上层每 20 步检查前置条件
 python -u scripts/run_chain.py --on_stall retry    # 最早的一版：stalled 后重新下达一次
+python -u scripts/run_chain.py --chain C1 --reposition   # 组合任务 C1 / C2 / C3；切换指令时不在起始区域就先移位
 python -u scripts/run_chain.py ... --compare_to <另一次的 results.json>   # 逐回合对照
 ```
 
-默认输出目录 `<ckpt 目录>/chain_<名字>_n<回合>_s<种子>_<report|retry>[_precond]/`，已有 `results.json` 时拒绝覆盖。
+默认输出目录 `<ckpt 目录>/chain[_C1]_<名字>_n<回合>_s<种子>_<report|retry>[_precond][_repo]/`，已有 `results.json` 时拒绝覆盖。
+**默认：stalled 只报告（report-only）；前置条件监控（`--preconditions`）与移位（`--reposition`）保留，默认关闭。**
 
 ### 事件接口（`cerebel.runtime`）
 
@@ -360,8 +365,12 @@ python -u scripts/run_chain.py ... --compare_to <另一次的 results.json>   # 
   完成判断 `is_done(text)` 与指令编码 `encode(text)` 由外部注入（v0：LIBERO BDDL 谓词；checkpoint 里的 CLIP 向量表，按文本查）。
   `runtime.py` 不依赖 LIBERO（为此 `ObsHistory` 移到了 `data/libero_goal.py`，从 `envs.libero_goal` 仍可导入）。
 - 事件：`done`（当前指令的完成谓词成立，谓词来自 `instruction_specs`）、`stalled`（停滞检测；报告一次后从当前状态重新计时）、
-  `timeout`（一条指令满 300 步；retry、resume 都不重置计数，所以每条指令的步数预算与单独评估相同）。
+  `timeout`（一条指令满 300 步；retry、resume 都不重置计数，所以每条指令的步数预算与单独评估相同）、
+  `reposition`（移到起始区域完成，`info` 里有移位前后的距离、朝向误差、各相步数；上层只记录）。
   同一步同时满足时 done > timeout > stalled。
+- 起始区域（`Cerebel(start_regions=..., repositioner=...)`）：切换到下一条新指令时（回合的第一条不算），记录末端离该指令起始位置均值的距离
+  （`start_checks`）；距离 > max(`REGION_K` = 3 × rms 半径, `REGION_MIN` = 3 厘米) 且给了 `repositioner` 时，先执行 `Repositioner`
+  的固定动作，完成后报告 `reposition`，再开始执行指令。移位期间不检查完成、停滞、超时，步数不计入指令的 300 步。
 - 交接：切换指令时丢弃剩余的动作块；观测历史始终保留（不重新用第一帧填充）。
 - `run_episode(planner, mid, task, state, seed, env_step, tick_every, max_total_steps, on_step)`：每一步执行动作 →
   有事件就交给 `on_event` → 每 20 步调用 `on_tick` → `on_step`；返回事件、上层命令、结束原因、总步数。
@@ -445,6 +454,60 @@ python -u scripts/run_chain.py ... --compare_to <另一次的 results.json>   # 
   2. 插入的"打开抽屉"从训练里没有的状态开始（手在碗附近，甚至拿着碗）；"打开抽屉"的示教都从初始姿态开始。
 - 速度：每组 50 回合约 2.5 分钟（每回合 2~7 秒，含两路相机渲染）。
 
+### 第 2 步结论
+
+- **A 组 82.0% ≈ 单独评估之积 79.2%**：阶段 1 与单独评估 #3 逐回合相同，阶段 2 为 91.1%（单独评估 #4 为 88%），交接没有损失；
+  最早的 76.0% 来自"stalled 后重新下达"。所以默认改为 stalled 只报告；前置条件监控保留，默认关闭。
+- **前置条件监控的抖动**：交接时抽屉拉开 14.0~14.9 厘米，贴着 open 门槛（约 14 厘米），毫米级的滑动就会触发。
+  待办：完成判断与前置条件判断要用不同的阈值（迟滞）；前置条件最好按功能由上层判断（如"抽屉开到能放进碗"），而不是复用完成谓词。
+- **插入的技能从训练里没见过的起始状态出发**（手在碗附近，甚至拿着碗），6 次中 3 次超时（3a 的结果说明了同一件事：技能离开训练的起始区域就失效）。
+- 阶段 2 的"抽屉被推回"发生在放碗反复失败期间，可能是放碗失败的结果而不是原因（未验证）。
+
+### 技能串联（3a：任意两个原子技能，`--chain C1|C2|C3`，`--reposition`）
+
+**起始区域**（`scripts/compute_start_regions.py` → `data/cerebel/start_regions.json`，只用训练集片段）：每条指令片段第一帧
+（任务 3 第二段为 `split_frame`）的末端位置均值、各维标准差，以及朝向均值（四元数特征向量平均，xyzw）。
+- 10 条从回合开头出发的指令都在初始姿态附近：各维标准差 0.6~1.2 厘米，rms 半径 1.4~1.6 厘米，朝向离散约 2°；
+  "把碗放进上层抽屉"从切分时刻出发（手在把手处）：rms 半径 1.9 厘米，朝向离散 6.7°。
+- 阈值：距离 > max(3 × rms 半径, 3 厘米)，rms 半径 = √(σx² + σy² + σz²)（把"3 倍标准差"化成一个标量）。
+  实际阈值 4.1~4.9 厘米（"把碗放进上层抽屉"为 5.8 厘米）。
+
+**移位**（`Repositioner`，OSC 增量动作，不学习）：夹爪张开；抬升到 max(当前高度, 起始均值高度) → 水平移到均值的 xy →
+下降到均值高度（只在比它高时）→ 转到均值朝向，前三相保持开始时的朝向。每步位置增量 = 误差（最多 5 厘米，即 OSC 动作 1.0），
+旋转增量 = 轴角误差（最多 0.5 弧度）；每相在误差 < 0.5 厘米（朝向 < 2°）或满 60 步后结束。动作尺度从环境的控制器读出
+（LIBERO 的 OSC_POSE：动作 1.0 = 5 厘米 / 0.5 弧度，旋转增量在世界坐标系左乘）。
+- 每步增量最初设成 1 厘米：OSC 的目标是"当前位置 + 增量"，实际只走约 0.3 厘米/步，各相都用满 60 步，所以改成满量程。
+- 已知局限：OSC 只控制末端、不控制关节构型。在示教末帧上离线试验（60 个起点）：从"打开中层抽屉"结束处出发只有 5/15 到达
+  （手伸得远，往回收时肘关节被拉直到限位 -4°，奇异位形，收不回来），"打开上层抽屉" 12/15，另外两种 15/15；
+  试过水平移动时同时转向、减速、多抬高 10 厘米、先转朝向，都没有根本改善（4~8/15）。
+  **但在策略的结束姿态上（下面 130 次移位）一次都没有卡住，全部到达起始区域。**
+
+**回归**：任务 3 的链开启移位（report-only）：阶段 2 开始时离起始区域平均 1.4 厘米（0.1~3.3），阈值 5.8 厘米，移位 0 次；
+50 个回合与 A 组逐回合完全相同（`chain_ep0100_n50_s0_report_repo/`）。
+
+**组合任务**（`names/ep0100.pt`，50 回合，report-only；起点是第一条指令所属任务的官方初始状态，种子与单独评估里第一条指令相同，
+三个组合的阶段 1 都与单独评估 50/50 逐回合一致；最终成功 = 两条指令的完成谓词在结束时同时成立；
+结果在 `runs/libero/names/chain_C{1,2,3}_ep0100_n50_s0_report[_repo]/`，日志为同名 `.log`）：
+
+| 组合 | 阶段 2 开始时离起始区域 | 不移位：整条链 / 阶段 2 | 移位：整条链 / 阶段 2 | 单独评估之积 |
+|---|---|---|---|---|
+| C1 打开中层抽屉 → 打开炉灶 | 28.7 厘米（26.4~31.5） | 0/50 / 0/47 | **40/50 = 80.0%** / 40/47 | 0.94 × 0.98 = 92.1% |
+| C2 打开炉灶 → 把碗放到炉灶上 | 39.1 厘米（36.6~40.4） | 0/50 / 0/49 | 1/50 = 2.0% / 1/49 | 0.98 × 1.00 = 98.0% |
+| C3 酒瓶放到酒架 → 打开中层抽屉 | 26.6 厘米（20.7~31.7） | 0/50 / 0/34 | **17/50 = 34.0%** / 30/34 | 0.68 × 0.94 = 63.9% |
+
+- 移位 C1 47 次、C2 49 次、C3 34 次，全部到达起始区域（移位后平均 0.8 / 0.6 / 0.3 厘米，朝向误差约 1.8°）；
+  平均 70 / 66 / 63 步（全部 54~103 步）；切换时朝向平均差 105° / 38° / 98°。移位后第一条指令的谓词：C1、C2 都没有被破坏。
+- **不移位时第二个技能全部失败**（都是超时）：从上一个技能的结束姿态（离起始区域 20~40 厘米）出发，三个组合的阶段 2 都是 0 成功。
+  技能只在训练时的起始区域附近有效。
+- 移位后：C1 阶段 2 为 85.1%（单独评估 98%），C3 阶段 2 为 88.2%（单独评估 94%）。阶段 2 失败的回合在切换时离起始区域
+  与成功的回合没有差别（C1 失败 7 回合 27.1~30.4 厘米，C3 失败 4 回合 21.8~28.1 厘米；移位后都在 1 厘米以内）。
+- **C3 的损失主要在第一个技能的结果没保持住**：两个阶段都完成、但结束时酒瓶已不在酒架上的有 13 回合。不一定是移位造成的：
+  不移位时进入阶段 2 的 34 回合，到结束时也只有 15 回合酒瓶还在酒架上（移位时 18）。完成谓词第一次成立就交接，酒瓶可能还没放稳
+  （单独评估在第一次成立时就结束回合，看不到这一点）。
+- **C2 移位后仍然只有 1/49**：阶段 2 的起点除了末端位置，炉灶旋钮的状态也不同——训练数据里"把碗放到炉灶上"所有帧的旋钮都是
+  0.000 弧度（炉灶关着），"打开炉灶"之后是 0.71~0.93 弧度。可能是设施关节观测超出了这条指令见过的范围（未验证；
+  可以在观测里把旋钮置 0 做对照）。看过视频的 ep 0：移位后机器人去了碗那边，但到超时也没有把碗放上去。
+
 ## Push-T 基线（Transformer 扩散策略）
 
 `policies/diffusion` 的 Transformer 扩散策略在 Push-T 上的验证结果（合并进 `src/` 之前在 sandbox 中训练）。
@@ -502,8 +565,12 @@ env = 每回合最大覆盖率的均值，成功率 ± 标准误 √(p(1-p)/n)�
 - [x] 修复设施摆放：按 `model_file` 恢复后重新提取（v2），用独立来源验证
 - [x] 基线训练（v2 数据）与环境评估：`runs/libero/base` 89.5%，对照 `runs/libero/names` 88.9%（见"基线结果"）
 - [x] 运行时事件接口（`runtime.py`）、停滞检测校准、任务链评估（`run_chain.py`）：单独评估之积 79.2%
-- [x] 停滞的处理：重新下达同一条指令有害（76.0%）；stalled 改为只报告、不干预（A，82.0%）
-- [ ] 前置条件监控（B，80.0%）：v0 的 open 谓词门槛贴着交接时的抽屉位置，监控在轻微滑动上触发，没有救回失败回合；下一步待定
+- [x] 停滞的处理：重新下达同一条指令有害（76.0%）；stalled 改为只报告、不干预（A，82.0%，默认）
+- [x] 前置条件监控（B，80.0%，保留、默认关闭）：v0 的 open 谓词门槛贴着交接时的抽屉位置，监控在轻微滑动上触发
+- [ ] 完成判断与前置条件判断用不同阈值（迟滞）；前置条件按功能由上层判断
+- [x] 3a 任意两个原子技能串联：起始区域、移位（`--reposition`）、C1~C3。不移位时阶段 2 全部失败；移位后 C1 80%、C3 34%、C2 2%
+- [ ] C2：验证炉灶旋钮的状态（设施关节观测）是否是阶段 2 失败的原因
+- [ ] 放置类技能的交接时机：完成谓词第一次成立就交接，物体可能还没放稳（C3 的酒瓶）
 
 ## 待做的实验（按设计原则排序）
 
