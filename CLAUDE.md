@@ -45,7 +45,7 @@ cerebel/
 ├── pyproject.toml
 ├── src/cerebel/
 │   ├── config.py            # 超参数；ROOT = 项目根目录，数据路径基于它，不依赖当前工作目录
-│   ├── runtime.py           # 上层 ↔ 中间层的事件接口（Event / Command）、中间层 Cerebel、StallDetector、ScriptedPlanner、run_episode
+│   ├── runtime.py           # 上层 ↔ 中间层的事件接口（Event / Command / on_tick 慢环）、中间层 Cerebel、StallDetector、ScriptedPlanner（前置条件）、run_episode
 │   ├── interface/           # 导出 ModalitySpec
 │   │   └── modality.py      # ModalitySpec（含 normalize / min_range / norm_dims）+ 各模态 tokenizer（lowdim / image / set）→ token 序列与 padding mask
 │   ├── policies/diffusion/  # 导出 TransformerDiffusionPolicy、EMA
@@ -71,7 +71,7 @@ cerebel/
 │   ├── train_libero.py      # LIBERO-Goal 训练（token 接口；按指令统计验证 loss；不做环境评估）
 │   ├── eval_libero.py       # 在 LIBERO 环境中逐条指令评估 checkpoint：成功率、平均步数、11×11 混淆矩阵、视频、JSON
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
-│   ├── run_chain.py         # 任务链评估：写死的上层把任务 3 拆成两条指令，中间层依次执行（runtime 的事件接口）
+│   ├── run_chain.py         # 任务链评估：写死的上层把任务 3 拆成两条指令，中间层依次执行；stalled 处理、前置条件监控、逐回合对照
 │   ├── train_pusht.py       # Push-T 训练（warm-up + 余弦学习率、EMA、梯度裁剪、可选环境评估）
 │   └── eval_ckpt.py         # 用更多回合单独评估 Push-T checkpoint（从同目录导入 train_pusht）
 ├── tests/                   # 单元测试：python tests/<文件>.py 或 pytest tests/
@@ -332,29 +332,44 @@ python -u scripts/eval_libero.py --ckpt ... --instr 3,4                         
 ## 运行时与任务链（`runtime.py`、`scripts/run_chain.py`）
 
 ```bash
-python -u scripts/calibrate_stall.py          # 停滞检测在 550 段示教上的误报（约 15 秒）
-python -m cerebel.runtime                     # 自检：假环境 + 假策略，检查事件与交接逻辑
-python -u scripts/run_chain.py                # 任务链评估，默认 runs/libero/names/ep0100.pt，50 回合（约 2.5 分钟）
-python -u scripts/run_chain.py --episodes 5   # 快速跑通
+python -u scripts/calibrate_stall.py               # 停滞检测在 550 段示教上的误报（约 15 秒）
+python -m cerebel.runtime                          # 自检：假环境 + 假策略，检查事件、交接与上层逻辑
+python -u scripts/run_chain.py                     # A：stalled 只报告（默认），names/ep0100.pt，50 回合（约 2.5 分钟）
+python -u scripts/run_chain.py --preconditions     # B：A + 上层每 20 步检查前置条件
+python -u scripts/run_chain.py --on_stall retry    # 最早的一版：stalled 后重新下达一次
+python -u scripts/run_chain.py ... --compare_to <另一次的 results.json>   # 逐回合对照
 ```
+
+默认输出目录 `<ckpt 目录>/chain_<名字>_n<回合>_s<种子>_<report|retry>[_precond]/`，已有 `results.json` 时拒绝覆盖。
 
 ### 事件接口（`cerebel.runtime`）
 
-- 上层：`start(task) → Command`、`on_event(Event) → Command`。上层只看到事件、回复命令（下一条指令 / 重新下达 / 结束），
-  不接触动作和数值状态；将来换成大模型时保持这两个方法。现在是 `ScriptedPlanner`（每个任务一张固定指令表）。
-- 中间层 `Cerebel`：`reset(state, seed)`、`set_instruction(text, retry)`、`act() → 动作`、`observe(state) → Event 或 None`。
+- 上层有三个方法：`start(task)`、`on_event(Event)`、`on_tick(step)`，都返回 `Command`：
+  `continue`（不采取行动）/ `instruct`（`mode`：`new` 新指令、`retry` 重新下达当前指令、`resume` 回到被插入指令打断的指令）/ `finish`。
+  上层只看到事件和自己的感知，不接触动作和中间层的数值状态；将来换成大模型时保持这三个方法。
+- `on_tick` 是上层的慢环：`run_episode` 每 `TICK_EVERY = 20` 步（1 秒，按回合总步数）调用一次。
+- `ScriptedPlanner`：每个任务一张计划 `[(指令, 前置条件或 None)]`。
+  - done → 计划的下一步；插入的指令完成后 resume 原指令。
+  - stalled → `on_stall="report"`（默认）只记录、不采取行动；`"retry"` 重新下达一次，再次 stalled 判失败。
+  - timeout → 判失败。
+  - 前置条件（传入 `check` 时）：每次 `on_tick` 检查当前计划步骤的前置条件，不成立就插入 `restore` 表里能恢复它的指令，
+    完成后回到原指令；每个回合最多插入 `max_inserts = 2` 次；正在执行插入的指令时不检查。
+  - **前置条件的判断（上层的感知 `check`）在 v0 里用仿真谓词（真值）**，这一档以后会换成视觉判断（与完成判断 `is_done` 一样）。
+  - `trace` 记录上层的每个决定（阶段开始 / 完成、插入、回到原指令、前置条件不成立、停滞报告、结束）。
+- 中间层 `Cerebel`：`reset(state, seed)`、`set_instruction(text, mode)`、`act() → 动作`、`observe(state) → Event 或 None`。
   完成判断 `is_done(text)` 与指令编码 `encode(text)` 由外部注入（v0：LIBERO BDDL 谓词；checkpoint 里的 CLIP 向量表，按文本查）。
   `runtime.py` 不依赖 LIBERO（为此 `ObsHistory` 移到了 `data/libero_goal.py`，从 `envs.libero_goal` 仍可导入）。
-- 事件：`done`（当前指令的完成谓词成立，谓词来自 `instruction_specs`）、`stalled`（停滞检测）、
-  `timeout`（单条指令满 300 步；重新下达不重置计数，所以每个阶段的步数预算与单独评估相同）。同一步同时满足时 done > timeout > stalled。
-- 交接：done → 丢弃剩余动作块、切换指令、观测历史保留（不重新用第一帧填充）；
-  stalled → 上层重新下达同一条指令（清空动作队列、重新采样，停滞检测重新计时），每条指令最多 1 次，再次 stalled 判失败；timeout → 判失败。
-- `run_episode(planner, mid, task, state, seed, env_step, max_total_steps, on_step)` 把上层、中间层、环境连起来跑一个回合。
+- 事件：`done`（当前指令的完成谓词成立，谓词来自 `instruction_specs`）、`stalled`（停滞检测；报告一次后从当前状态重新计时）、
+  `timeout`（一条指令满 300 步；retry、resume 都不重置计数，所以每条指令的步数预算与单独评估相同）。
+  同一步同时满足时 done > timeout > stalled。
+- 交接：切换指令时丢弃剩余的动作块；观测历史始终保留（不重新用第一帧填充）。
+- `run_episode(planner, mid, task, state, seed, env_step, tick_every, max_total_steps, on_step)`：每一步执行动作 →
+  有事件就交给 `on_event` → 每 20 步调用 `on_tick` → `on_step`；返回事件、上层命令、结束原因、总步数。
 
 ### 停滞检测（`StallDetector`，校准脚本 `scripts/calibrate_stall.py`）
 
 规则：最近 W 步（W+1 个状态）内末端移动范围 < D，且每个物体移动范围 < 1 厘米、每个设施关节 max − min < 0.01（米 / 弧度）。
-移动范围 = 位置包围盒的对角线长度；所有物体、所有关节同一规则。指令开始或重新下达后满 W 步才可能触发。
+移动范围 = 位置包围盒的对角线长度；所有物体、所有关节同一规则。指令开始、重新下达、报告过一次停滞后，都要满 W 步才可能（再次）触发。
 在 550 段示教上逐帧运行（每段从第一帧开始，与运行时一致；示教都是成功的，任何触发都是误报），有误报的片段数：
 
 | W \ D | 0.5 厘米 | 1 厘米 | 2 厘米 | 零误报的最大 D |
@@ -370,29 +385,65 @@ python -u scripts/run_chain.py --episodes 5   # 快速跑通
 
 ### 任务链评估结果（`names/ep0100.pt`，任务 3，50 回合，种子 0）
 
-结果在 `runs/libero/names/chain_ep0100_n50_s0/`（`results.json`、`videos/`），日志 `runs/libero/names/chain_ep0100_n50_s0.log`。
 起点是任务 3 的官方 50 个初始状态；回合种子与 `eval_libero.py` 里 #3 相同（`--seed` + 3000 + 回合号），
 同一回合的起始状态、设施摆放、扩散噪声都与单独评估 #3 相同。最终成功用任务 3 的完整 BDDL 目标（只有 `in(碗, 上层抽屉区域)`）。
-视频每 10 个回合录 1 个，失败的全部录（每个回合都渲染，结束后只保存需要的）。
+计划：`("open the top drawer of the cabinet", 无)`、`("put the bowl in the top drawer of the cabinet", [['open', 'wooden_cabinet_1_top_region']])`。
+视频每 10 个回合录 1 个，失败的全部录（每个回合都渲染，结束后只保存需要的）。三组只有上层对事件的处理不同：
 
-| | 成功 | 成功率 | 成功平均步数 | 单独评估 |
+| 设置 | 目录（`runs/libero/names/` 下，日志为同名 `.log`） | 整条链 | 阶段 1 | 阶段 2 |
 |---|---|---|---|---|
-| 整条链 | 38/50 | **76.0% ± 6.0%** | 189（168~282） | #3 × #4 = 0.90 × 0.88 = **79.2%** |
-| 阶段 1：打开上层抽屉 | 42/50 | 84.0% | 58.0 | #3：90%，61.6 步 |
-| 阶段 2：把碗放进上层抽屉 | 38/42 | 90.5% | 131.3 | #4：88%，120.9 步 |
+| retry：stalled 后重新下达一次 | `chain_ep0100_n50_s0/` | 38/50 = 76.0% ± 6.0% | 42/50 | 38/42 |
+| **A：stalled 只报告** | `chain_ep0100_n50_s0_report/` | **41/50 = 82.0% ± 5.4%** | 45/50 | 41/45 |
+| B：A + 前置条件监控 | `chain_ep0100_n50_s0_report_precond/` | 40/50 = 80.0% ± 5.7% | 45/50 | 40/45 |
+| 单独评估 | `eval_ep0100_n50_s0/` | #3 × #4 = 0.90 × 0.88 = **79.2%** | #3：45/50 | #4：44/50 |
 
-- **核对**：阶段 1 没有 stalled 的 43 个回合，与单独评估 #3 同种子回合的结果和步数逐个相同（43 / 43）。
-- **交接正常**：阶段 2 从策略自己拉开的抽屉开始（交接时拉开 14.3 厘米，14.0~14.8），成功率 90.5%，
-  与从示教 `split_frame` 状态开始的单独评估 #4（88%）相当。
-- **停滞检测 + 重新下达在阶段 1 起了反作用**：7 个回合触发 stalled（都在第 64~71 步；看过视频的 ep 10 是夹爪停在把手附近不拉）。
-  - 4 个（ep 1、31、42、44）单独评估里也失败：停滞检测把失败提前到第 70 步左右发现，但重新下达没有救回来；
-  - 3 个（ep 10、25、39）单独评估里能完成（第 99、99、140 步：停顿 40 步以上后自己恢复），在链里失败：
-    重新下达后 ep 10、25 超时（ep 10 的视频里机器人离开把手、去了奶酪那边），ep 39 再次 stalled 被判失败。
-  - 阶段 1 从 90% 降到 84% 正好是这 3 个回合。全部 11 次 stalled（9 个回合）里，重新下达后完成 0 次。
-  - 策略回合里有示教中没有的长停顿（超过 2 秒后还能恢复）；而"重新下达同一条指令"对策略来说只是换了一组随机数
-    （观测和指令都没变），并不提供新信息。
-- 阶段 2 的 4 次失败都是超时，结束时碗在桌面高度、不在抽屉里；其中 2 次（ep 0、41）抽屉被推回到只拉开 3~4 厘米。
-- 速度：50 回合约 2.5 分钟（每回合 2~5 秒，含两路相机渲染）。
+成功回合的平均步数：阶段 1 为 61.6（A、B，与单独评估 #3 相同），阶段 2 为 133.1（A）、132.2（B，从阶段开始算，含插入的指令）。
+
+**逐回合核对**
+- 新代码按 retry 设置重跑，50 个回合与最早一次逐回合完全相同（事件、步数、结局）。
+- A：阶段 1 的全部 50 个回合与单独评估 #3 同种子回合一致；retry 设置下没有触发 stalled 的 41 个回合与 A 完全相同；
+  ep 10、25、39 恢复成功（其余回合结局不变）。
+- B：没有插入的 45 个回合与 A 完全相同；结局变化只有 ep 25（A 成功 → B 失败）。
+
+**retry 设置：重新下达同一条指令有害**
+- 阶段 1 有 7 个回合触发 stalled（都在第 64~71 步；看过视频的 ep 10 是夹爪停在把手附近不拉）。其中 4 个（ep 1、31、42、44）
+  单独评估里也失败，重新下达没有救回来；3 个（ep 10、25、39）单独评估里停顿 40 步以上后自己恢复、能完成，
+  在 retry 下失败（ep 10 重新下达后机器人离开把手、去了奶酪那边）。11 次 stalled 里重新下达后完成 0 次。
+- 策略回合里有示教中没有的长停顿（超过 2 秒后还能恢复）；"重新下达同一条指令"对策略来说只是换了一组随机数
+  （观测和指令都没变），不提供新信息。**所以 stalled 现在默认只报告（A）。**
+
+**A：stalled 只报告**
+- 阶段 1 与单独评估 #3 完全相同（90%）；阶段 2 为 91.1%（单独评估 #4 为 88%，后者从示教的 `split_frame` 状态开始），交接正常。
+  整条链 82.0%，与乘积 79.2% 相当（在误差范围内）。stalled 13 次（9 个回合）只作记录。
+- 阶段 2 的 4 次失败都是超时；交接时上层抽屉拉开 14.4 厘米（14.0~14.9）。
+
+**抽屉被推回**（评估方逐步记录阶段 2 里上层抽屉 open 谓词由真变假；上层和中间层看不到这项记录；
+"夹爪里有碗"用 robosuite 的 `_check_grasp`：两侧指垫都接触到碗；回放 2 条示教时只在放碗阶段成立、抓住时碗被抬起）
+- A 中 5 个回合（ep 0、17、25、33、41）。首次都在阶段 2 的第 89~132 步，当时拉开 13.8~14.0 厘米：
+  只是滑到 open 门槛（约 14 厘米）下面一点。交接时抽屉本来就只拉开 14.0~14.9 厘米，几乎贴着门槛。
+  首次滑过门槛时碗在夹爪里的是 ep 0、17、33。
+- 其中 ep 17、25 最低只到 13.7、13.2 厘米，照样成功；ep 33 最低 12.2 厘米，失败；
+  ep 0、41 后来被真正推回（最低 2.7、3.7 厘米），失败（即 retry 设置下那 2 次"抽屉被推回"的失败）。
+
+**B：前置条件监控**（插入都发生在"推回"之后的下一次 tick）
+
+| 回合 | A 结局 | B 插入时：步数、拉开量、碗在夹爪里 | 插入的"打开抽屉" | B 结局 |
+|---|---|---|---|---|
+| ep 0 | 失败（超时） | 第 160 步，9.4 厘米，否；第 280 步，13.9 厘米，否 | 第 203 步完成；第二次超时（第 580 步） | 失败 |
+| ep 17 | 成功（197 步） | 第 160 步，13.7 厘米，是 | 第 258 步完成 | 成功（259 步） |
+| ep 25 | 成功（333 步） | 第 240 步，13.4 厘米，否 | 超时（第 540 步） | **失败** |
+| ep 33 | 失败（超时） | 第 180 步，13.1 厘米，是 | 第 233 步完成 | 失败（放碗超时，结束时碗在夹爪里、在抽屉上方 15 厘米） |
+| ep 41 | 失败（超时） | 第 180 步，11.7 厘米，否 | 超时（第 480 步；执行时抽屉反被推到全关，第 216 步） | 失败 |
+
+- 5 个回合插入 6 次，插入的"打开抽屉"完成 3 次、超时 3 次。没有救回任何失败回合，并把 ep 25 从成功变成失败：
+  整条链 82.0% → 80.0%（差 1 个回合）。
+- 原有 2 次"抽屉被推回"的失败在 B 里仍然失败：ep 0 第一次插入后重新拉开了抽屉，回到放碗后又滑到门槛下，
+  第二次插入的"打开抽屉"超时，结束时抽屉 12.2 厘米；ep 41 插入后执行"打开抽屉"时把抽屉推到全关，之后超时。
+- 可能的原因：
+  1. 前置条件用 open 谓词，门槛约 14 厘米，而交接时抽屉只拉开 14.0~14.9 厘米：放碗时稍微一碰就滑到门槛以下。
+     所以监控在轻微滑动上触发（5 个回合首次都只差 0~2 毫米），而不是只在真正推回时触发。
+  2. 插入的"打开抽屉"从训练里没有的状态开始（手在碗附近，甚至拿着碗）；"打开抽屉"的示教都从初始姿态开始。
+- 速度：每组 50 回合约 2.5 分钟（每回合 2~7 秒，含两路相机渲染）。
 
 ## Push-T 基线（Transformer 扩散策略）
 
@@ -450,8 +501,9 @@ env = 每回合最大覆盖率的均值，成功率 ± 标准误 √(p(1-p)/n)�
 - [x] `scripts/eval_libero.py`：逐条指令环境评估、混淆矩阵、视频；评估观测与训练数据逐位相同
 - [x] 修复设施摆放：按 `model_file` 恢复后重新提取（v2），用独立来源验证
 - [x] 基线训练（v2 数据）与环境评估：`runs/libero/base` 89.5%，对照 `runs/libero/names` 88.9%（见"基线结果"）
-- [x] 运行时事件接口（`runtime.py`）、停滞检测校准、任务链评估（`run_chain.py`）：任务 3 整条链 76.0%，单独评估之积 79.2%
-- [ ] 停滞的处理：在策略回合上（而不只是示教上）校准停滞检测；决定 stalled 后做什么（只提前判失败 / 重新下达 / 换指令）
+- [x] 运行时事件接口（`runtime.py`）、停滞检测校准、任务链评估（`run_chain.py`）：单独评估之积 79.2%
+- [x] 停滞的处理：重新下达同一条指令有害（76.0%）；stalled 改为只报告、不干预（A，82.0%）
+- [ ] 前置条件监控（B，80.0%）：v0 的 open 谓词门槛贴着交接时的抽屉位置，监控在轻微滑动上触发，没有救回失败回合；下一步待定
 
 ## 待做的实验（按设计原则排序）
 

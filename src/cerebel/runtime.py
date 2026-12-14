@@ -1,24 +1,26 @@
 """Cerebel 运行时：上层与中间层之间的事件接口，以及把两者和环境连起来跑一个回合的循环。
 
     上层 Planner                       中间层 Cerebel                         环境
-    start(task) ── Command ──▶ set_instruction(text)
+    start(task) ── Command ──▶ set_instruction(text, mode)
                                act() ──────────── 动作 ───────────────▶ step(action)
                                observe(state) ◀── 数值状态（快感知 + 本体）──┘
     on_event(Event) ◀── 事件 ── done / stalled / timeout（每一步检查；没有事件时不打扰上层）
-         └── Command：下达下一条指令 / 重新下达同一条（retry）/ 结束（finish）
+    on_tick(step)   ◀── 每 tick_every 步一次：上层的慢环（约 1 Hz），用上层自己的感知检查世界（如前置条件）
+         └── Command：continue（不采取行动）/ instruct（新指令、重新下达、回到被打断的指令）/ finish（结束）
 
 接口按"将来接大模型"设计：
-  - 上层只看到事件（Event），回复命令（Command），不接触动作和数值状态。
-    将来换成大模型时，事件就是它收到的消息（约 1 Hz 的慢环），Command 就是它的回复；现在用 ScriptedPlanner 写死。
+  - 上层只看到事件（Event）和自己的感知，回复命令（Command），不接触动作和中间层的数值状态。
+    将来换成大模型时，事件和 on_tick 就是它收到的消息，Command 就是它的回复；现在用 ScriptedPlanner 写死。
   - 中间层只对当前原子指令负责：执行它，并报告完成 / 停滞 / 超时。整个任务是否完成由上层决定。
   - 完成判断由外部注入（is_done）：v0 用 LIBERO 的 BDDL 谓词（仿真真值），将来可换成视觉判断。
+  - 上层的感知（ScriptedPlanner 的 check，用来判断前置条件）也由外部注入：v0 同样用仿真谓词（真值），将来换成视觉判断。
   - 指令文本 → 向量由外部注入（encode）：v0 查 checkpoint 里的 CLIP 向量表，将来可直接用 CLIP 编码任意措辞。
 
-交接规则：
-  - done：丢弃动作队列里剩下的动作，切换到下一条指令；观测历史保留（不重新用第一帧填充）。
-  - stalled：上层重新下达同一条指令（清空动作队列、重新采样），最多 max_retries 次；再次 stalled 就判失败。
-  - timeout：单条指令执行满 max_instr_steps 步（重新下达不重置这个计数），判失败。
-同一步里同时满足时，done 优先于 timeout，timeout 优先于 stalled。
+中间层的规则：
+  - 切换指令时丢弃动作队列里剩下的动作；观测历史始终保留（不重新用第一帧填充）。
+  - timeout：一条指令执行满 max_instr_steps 步。重新下达（retry）、被打断后回来（resume）都不重置这条指令的计数。
+  - stalled：报告一次后停滞检测从当前状态重新计时（仍然不动时每 W 步再报告一次）。
+  - 同一步里同时满足时，done 优先于 timeout，timeout 优先于 stalled。
 """
 import collections
 from dataclasses import asdict, dataclass
@@ -36,6 +38,7 @@ STALL_DIST = 0.02          # D：末端在 W 步内的移动范围（米）
 STALL_OBJ_TOL = 0.01       # 物体位置"没有明显变化"：每个物体 W 步内的移动范围 < 1 厘米
 STALL_JOINT_TOL = 0.01     # 设施关节"没有明显变化"：每个关节 W 步内 max − min < 0.01（抽屉为米，旋钮为弧度）
 MAX_INSTR_STEPS = 300      # 单条指令的步数上限（与 eval_libero.py 的回合上限相同）
+TICK_EVERY = 20            # 上层慢环的周期：每 20 步（20 Hz 下 1 秒）调用一次 on_tick
 
 
 @dataclass
@@ -44,17 +47,21 @@ class Event:
     kind: str              # "done"：完成谓词成立；"stalled"：停滞；"timeout"：超过步数上限
     instruction: str       # 当前指令
     step: int              # 回合总步数（事件发生在第几步之后）
-    instr_step: int        # 这条指令已执行的步数（含重新下达之后的步数）
+    instr_step: int        # 这条指令已执行的步数（含重新下达、被打断前的步数）
     retries: int           # 这条指令已经重新下达过几次
 
 
 @dataclass
 class Command:
     """上层 → 中间层。"""
-    kind: str              # "instruct"：执行 instruction；"finish"：结束回合
+    kind: str              # "instruct"：执行 instruction；"continue"：不采取行动；"finish"：结束回合
     instruction: str = None
-    retry: bool = False    # 重新下达同一条指令（清空动作队列、重新采样，不重置这条指令的步数计数）
-    reason: str = ""       # finish 的原因：plan_complete / stalled / timeout / max_total_steps
+    mode: str = "new"      # instruct 的方式：new 新指令（步数从 0 计）/ retry 重新下达当前指令（清空动作队列、重新采样）
+                           #               / resume 回到被插入指令打断的指令（步数接着被打断前的计数）
+    reason: str = ""       # finish 的原因（plan_complete / stalled / timeout / max_total_steps），或 instruct 的原因
+
+
+CONTINUE = Command("continue")
 
 
 def motion_range(x):
@@ -68,7 +75,7 @@ class StallDetector:
         每个物体的移动范围 < obj_tol，
         每个设施关节 max − min < joint_tol。
     移动范围 = 位置包围盒的对角线长度。所有物体、所有关节用同一个规则，不区分是哪个物体。
-    指令开始（或重新下达）时 reset，之后满 W 步才可能触发。
+    reset 之后满 W 步才可能触发（指令开始、重新下达、报告过一次停滞时 reset）。
     """
 
     def __init__(self, window=STALL_WINDOW, dist=STALL_DIST, obj_tol=STALL_OBJ_TOL, joint_tol=STALL_JOINT_TOL):
@@ -118,18 +125,20 @@ class Cerebel:
         self.queue = collections.deque()
         self.instruction, self.instr_vec = None, None
         self.step = self.instr_step = self.retries = 0
+        self.saved = {}                                     # 被打断的指令 → (已执行步数, 重新下达次数)
 
-    def set_instruction(self, text, retry=False):
+    def set_instruction(self, text, mode="new"):
         """接受一条指令：清空动作队列，停滞检测从当前状态重新计时；观测历史保留。
-        retry=True 表示重新下达同一条指令：不重置这条指令的步数计数。"""
-        assert not retry or text == self.instruction, "retry 只能重新下达当前指令"
+        mode：new（步数从 0 计）/ retry（重新下达当前指令，步数接着算）/ resume（回到被打断的指令，步数接着被打断前的计数）。"""
+        assert mode in ("new", "retry", "resume"), mode
+        assert mode != "retry" or text == self.instruction, "retry 只能重新下达当前指令"
+        if self.instruction is not None and mode != "retry":
+            self.saved[self.instruction] = (self.instr_step, self.retries)
+        steps, retries = {"new": (0, 0), "retry": (self.instr_step, self.retries + 1)}.get(mode) or self.saved[text]
         self.instruction, self.instr_vec = text, self.encode(text)
+        self.instr_step, self.retries = steps, retries
         self.queue.clear()
         self.stall.reset(self.state)
-        if retry:
-            self.retries += 1
-        else:
-            self.instr_step = self.retries = 0
 
     @torch.no_grad()
     def act(self):
@@ -150,120 +159,229 @@ class Cerebel:
         kind = ("done" if self.is_done(self.instruction) else
                 "timeout" if self.instr_step >= self.max_instr_steps else
                 "stalled" if stalled else None)
+        if kind == "stalled":
+            self.stall.reset(state)                         # 报告一次后重新计时
         return Event(kind, self.instruction, self.step, self.instr_step, self.retries) if kind else None
 
 
 class ScriptedPlanner:
-    """写死的上层：每个任务一张固定的指令表。将来换成大模型时保持 start / on_event 两个方法。
+    """写死的上层：每个任务一张固定的计划 [(指令, 前置条件或 None), ...]。将来换成大模型时保持 start / on_event / on_tick。
 
-    done → 下一条指令（表里没有了就 finish("plan_complete")）
-    stalled → 重新下达同一条指令，每条指令最多 max_retries 次，之后 finish("stalled")
-    timeout → finish("timeout")
+    done      → 计划的下一步（没有了就 finish("plan_complete")）；插入的指令完成后回到被打断的指令（resume）
+    stalled   → on_stall="report"：只记录，不采取行动；on_stall="retry"：重新下达同一条，最多 max_retries 次，之后判失败
+    timeout   → finish("timeout")
+    on_tick   → check 不为 None 时检查当前计划步骤的前置条件（check(谓词) → bool 是上层的感知，v0 用仿真谓词）；
+                不成立就插入 restore 表里能恢复它的指令，完成后回到原指令；每个回合最多插入 max_inserts 次。
+                正在执行插入的指令时不检查。
+    trace 记录上层的每个决定（阶段开始 / 完成、插入、回到原指令、前置条件不成立、停滞报告、结束），供分析用。
     """
 
-    def __init__(self, plans, max_retries=1):
-        self.plans, self.max_retries = plans, max_retries
+    def __init__(self, plans, on_stall="report", max_retries=1, check=None, restore=(), max_inserts=2):
+        assert on_stall in ("report", "retry"), on_stall
+        self.plans, self.on_stall, self.max_retries = plans, on_stall, max_retries
+        self.check, self.restore, self.max_inserts = check, list(restore), max_inserts
+
+    def _log(self, step, what, **kw):
+        self.trace.append({"step": step, "what": what, **kw})
 
     def start(self, task):
-        self.plan, self.stage, self.retries = list(self.plans[task]), 0, 0
-        return Command("instruct", self.plan[0])
+        self.plan = [(p, None) if isinstance(p, str) else tuple(p) for p in self.plans[task]]
+        self.stage, self.retries, self.inserts = 0, 0, 0
+        self.stack = []                                     # 被插入的指令打断的计划指令
+        self.current = self.plan[0][0]
+        self.trace = []
+        self._log(0, "stage_start", stage=0, instruction=self.current)
+        return Command("instruct", self.current)
+
+    @property
+    def inserted(self):
+        """当前在执行的是不是插入的指令。"""
+        return bool(self.stack)
 
     def on_event(self, ev):
         if ev.kind == "done":
-            self.stage, self.retries = self.stage + 1, 0
+            self.retries = 0
+            if self.stack:                                  # 插入的指令完成 → 回到被打断的指令
+                self.current = self.stack.pop()
+                self._log(ev.step, "resume", stage=self.stage, instruction=self.current)
+                return Command("instruct", self.current, mode="resume")
+            self._log(ev.step, "stage_done", stage=self.stage, instruction=self.current)
+            self.stage += 1
             if self.stage == len(self.plan):
+                self._log(ev.step, "finish", reason="plan_complete")
                 return Command("finish", reason="plan_complete")
-            return Command("instruct", self.plan[self.stage])
-        if ev.kind == "stalled" and self.retries < self.max_retries:
-            self.retries += 1
-            return Command("instruct", self.plan[self.stage], retry=True)
+            self.current = self.plan[self.stage][0]
+            self._log(ev.step, "stage_start", stage=self.stage, instruction=self.current)
+            return Command("instruct", self.current)
+        if ev.kind == "stalled":
+            if self.on_stall == "report":
+                self._log(ev.step, "stalled", stage=self.stage, instruction=ev.instruction, action="none")
+                return CONTINUE
+            if self.retries < self.max_retries:
+                self.retries += 1
+                self._log(ev.step, "stalled", stage=self.stage, instruction=ev.instruction, action="retry")
+                return Command("instruct", self.current, mode="retry")
+        self._log(ev.step, "finish", reason=ev.kind)
         return Command("finish", reason=ev.kind)
 
+    def on_tick(self, step):
+        if self.check is None or self.stack:                # 不监控；或正在执行插入的指令（它没有前置条件）
+            return CONTINUE
+        pre = self.plan[self.stage][1]
+        if pre is None or self.check(pre):
+            return CONTINUE
+        act = self.inserts < self.max_inserts
+        fix = next((t for p, t in self.restore if p == pre), None) if act else None
+        self._log(step, "precondition_false", stage=self.stage, precondition=pre, inserted=fix)
+        if fix is None:                                     # 插入次数用完（或没有能恢复它的指令）：只记录
+            return CONTINUE
+        self.inserts += 1
+        self.stack.append(self.current)
+        self.current = fix
+        return Command("instruct", fix, reason="precondition")
 
-def run_episode(planner, mid, task, state, seed, env_step, max_total_steps=None, on_step=None):
+
+def run_episode(planner, mid, task, state, seed, env_step, tick_every=TICK_EVERY, max_total_steps=None, on_step=None):
     """一个回合：上层下达指令 → 中间层逐步执行并报告事件 → 上层回复，直到上层结束。
 
-    env_step(action) → 新状态；on_step(event 或 None) 每一步之后调用（录视频用）。
+    每一步：执行动作 → 有事件就交给上层（on_event）→ 每 tick_every 步调用一次上层的 on_tick → on_step(事件或 None,
+    本步上层发出的非 continue 命令)。env_step(action) → 新状态。
     max_total_steps：整个回合的步数上限（保护环境自身的上限，如 LIBERO 的 1000 步），到了就结束。
-    返回 {"events": [事件字典...], "finish": 结束原因, "steps": 总步数}。
+    返回 {"events": 事件, "commands": 上层的命令（含发出时的步数）, "finish": 结束原因, "steps": 总步数}。
     """
     mid.reset(state, seed)
-    cmd, events = planner.start(task), []
-    while cmd.kind == "instruct":
-        mid.set_instruction(cmd.instruction, retry=cmd.retry)
-        ev = None
-        while ev is None:
-            ev = mid.observe(env_step(mid.act()))
-            if on_step is not None:
-                on_step(ev)
-            if ev is None and max_total_steps is not None and mid.step >= max_total_steps:
-                return {"events": [asdict(e) for e in events], "finish": "max_total_steps", "steps": mid.step}
-        events.append(ev)
-        cmd = planner.on_event(ev)
-    return {"events": [asdict(e) for e in events], "finish": cmd.reason, "steps": mid.step}
+    events, commands, finish = [], [], None
+
+    def apply(cmd):
+        nonlocal finish
+        if cmd.kind == "continue":
+            return
+        commands.append({"step": mid.step, **asdict(cmd)})
+        if cmd.kind == "finish":
+            finish = cmd.reason
+        else:
+            mid.set_instruction(cmd.instruction, mode=cmd.mode)
+
+    apply(planner.start(task))
+    while finish is None:
+        ev = mid.observe(env_step(mid.act()))
+        issued = []
+        if ev is not None:
+            events.append(ev)
+            issued.append(planner.on_event(ev))
+            apply(issued[-1])
+        if finish is None and tick_every and mid.step % tick_every == 0:
+            issued.append(planner.on_tick(mid.step))
+            apply(issued[-1])
+        if on_step is not None:
+            on_step(ev, [c for c in issued if c.kind != "continue"])
+        if finish is None and max_total_steps is not None and mid.step >= max_total_steps:
+            finish = "max_total_steps"
+    return {"events": [asdict(e) for e in events], "commands": commands, "finish": finish, "steps": mid.step}
 
 
 if __name__ == "__main__":
-    # 自检：用一个假的"环境 + 策略"检查事件与交接逻辑，不需要 LIBERO 和 checkpoint。
+    # 自检：用一个假的"环境 + 策略"检查事件、交接与上层逻辑，不需要 LIBERO 和 checkpoint。
     from cerebel.config import Config
 
     cfg = Config()
 
     class FakePolicy:                                   # 动作 = 常数；记录被调用了几次（= 采样了几个动作块）
-        def __init__(self, v):
-            self.v, self.calls = v, 0
+        def __init__(self):
+            self.calls = 0
 
         def predict_action(self, obs, generator=None):
             self.calls += 1
-            return {"action": torch.full((1, cfg.n_action_steps, 7), self.v)}
+            return {"action": torch.zeros((1, cfg.n_action_steps, 7))}
 
     def state(x, obj=0.0, joint=0.0):                   # 末端在 (x, 0, 0)
         return {"obj_pos": np.full((4, 3), obj), "obj_quat": np.tile([0, 0, 0, 1.0], (4, 1)),
                 "site_pos": np.zeros((7, 3)), "fixture_qpos": np.full(4, joint),
                 "eef_pos": np.array([x, 0, 0.0]), "eef_quat": np.array([0, 0, 0, 1.0]), "gripper_qpos": np.zeros(2)}
 
+    enc = {t: torch.full((512,), float(i)) for i, t in enumerate("abc")}
+    summary = lambda out: [(e["kind"], e["instruction"], e["step"], e["instr_step"], e["retries"]) for e in out["events"]]
+
     # 1. 停滞检测：不满 W 步不触发；末端、物体、关节任何一项有明显变化都不触发
     det = StallDetector(window=5, dist=0.01)
     det.reset(state(0))
     assert [det.push(state(0)) for _ in range(5)] == [False] * 4 + [True]
-    det.reset(state(0))
-    assert not any(det.push(state(0.003 * i)) for i in range(1, 8))          # 末端 7 步走了 2.1 厘米
-    det.reset(state(0))
-    assert not any(det.push(state(0, obj=0.003 * i)) for i in range(1, 8))   # 物体在动
-    det.reset(state(0))
-    assert not any(det.push(state(0, joint=0.003 * i)) for i in range(1, 8)) # 抽屉在动
+    for kw in ({}, {"obj": 1}, {"joint": 1}):                                  # 末端 / 物体 / 抽屉 7 步动了 2.1 厘米
+        det.reset(state(0))
+        assert not any(det.push(state(0.003 * i * (not kw), **{k: 0.003 * i for k in kw})) for i in range(1, 8))
 
-    # 2. 两段指令的链：第一段在第 11 步完成（丢弃剩下的动作、换指令），第二段原地不动 → stalled → 重试 → 再 stalled → 失败
-    texts = ["a", "b"]
-    enc = {t: torch.full((512,), float(i)) for i, t in enumerate(texts)}
+    # 2. 两段指令的链（retry 模式）：a 在第 11 步完成（丢弃剩下的动作、换指令）；b 原地不动 → stalled → 重新下达 → 再 stalled → 失败
     x = {"n": 0}                                        # 末端走过的步数（整数，避免浮点累加误差），每步 1 毫米
     done_at = {"a": lambda: x["n"] >= 11, "b": lambda: False}
-    pol = FakePolicy(0.0)
-    mid = Cerebel(pol, cfg, encode=enc.__getitem__, is_done=lambda t: done_at[t](),
-                  stall=StallDetector(window=20, dist=0.01))
+    pol = FakePolicy()
+    mid = Cerebel(pol, cfg, encode=enc.__getitem__, is_done=lambda t: done_at[t](), stall=StallDetector(window=20, dist=0.01))
 
     def env_step(a):                                    # "a" 阶段每步前进 1 毫米，"b" 阶段不动
         x["n"] += mid.instruction == "a"
         return state(0.001 * x["n"])
 
-    planner = ScriptedPlanner({"task": texts}, max_retries=1)
-    out = run_episode(planner, mid, "task", state(0), seed=0, env_step=env_step)
-    kinds = [(e["kind"], e["instruction"], e["step"], e["instr_step"], e["retries"]) for e in out["events"]]
-    assert kinds == [("done", "a", 11, 11, 0), ("stalled", "b", 31, 20, 0), ("stalled", "b", 51, 40, 1)], kinds
+    out = run_episode(ScriptedPlanner({"task": ["a", "b"]}, on_stall="retry"), mid, "task", state(0), 0, env_step)
+    assert summary(out) == [("done", "a", 11, 11, 0), ("stalled", "b", 31, 20, 0), ("stalled", "b", 51, 40, 1)], summary(out)
     assert out["finish"] == "stalled"
-    # 动作块：a 用了 2 块（第 11 步完成，丢弃第 2 块剩下的 5 步）；b 第一次 20 步 = 3 块，重试后清空队列再 3 块
-    assert pol.calls == 2 + 3 + 3, pol.calls
+    assert pol.calls == 2 + 3 + 3, pol.calls            # a：2 块（丢弃第 2 块剩下的 5 步）；b：20 步 3 块，重新下达后再 3 块
     assert len(mid.hist.frames) == cfg.n_obs_steps
 
-    # 3. 超时：一直在动、永远不完成 → 第 max_instr_steps 步 timeout；重新下达不重置计数
+    # 3. report 模式：stalled 只报告、不打断（不重新采样），每 W 步报告一次，直到 timeout
+    x["n"], pol = 0, FakePolicy()
+    mid = Cerebel(pol, cfg, encode=enc.__getitem__, is_done=lambda t: done_at[t](), max_instr_steps=50,
+                  stall=StallDetector(window=20, dist=0.01))
+    out = run_episode(ScriptedPlanner({"task": ["a", "b"]}), mid, "task", state(0), 0, env_step)
+    assert summary(out) == [("done", "a", 11, 11, 0), ("stalled", "b", 31, 20, 0), ("stalled", "b", 51, 40, 0),
+                            ("timeout", "b", 61, 50, 0)], summary(out)
+    assert pol.calls == 2 + 7, pol.calls                # b：50 步连续执行 = 7 块，stalled 没有清空队列
+    assert out["finish"] == "timeout" and [c["kind"] for c in out["commands"]] == ["instruct", "instruct", "finish"]
+
+    # 4. 前置条件：b 需要"门开着"。a 让门打开；b 执行到第 7 步门被关上 → 下一次 tick 插入 a → 完成后回到 b（步数接着算）
+    w = {"door": False, "a": 0, "b": 0, "close_at": {7}}
+
+    def env_step2(act):
+        if mid.instruction == "a":
+            w["a"] += 1
+            w["door"] = w["door"] or w["a"] % 5 == 0    # a 每执行 5 步把门打开
+        else:
+            w["b"] += 1
+            if w["b"] in w["close_at"]:
+                w["door"] = False
+        return state(0.001 * (w["a"] + w["b"]))         # 末端一直在动，不会 stalled
+
+    DOOR = [["open", "door"]]
+    is_done = {"a": lambda: w["door"], "b": lambda: w["b"] >= 30}
+    mk_mid = lambda: Cerebel(FakePolicy(), cfg, encode=enc.__getitem__, is_done=lambda t: is_done[t](),
+                             stall=StallDetector(window=20, dist=0.01))
+    mk_planner = lambda: ScriptedPlanner({"task": [("a", None), ("b", DOOR)]}, check=lambda p: w["door"],
+                                         restore=[(DOOR, "a")], max_inserts=2)
+    mid, planner = mk_mid(), mk_planner()
+    out = run_episode(planner, mid, "task", state(0), 0, env_step2, tick_every=4)
+    # 第 5 步 a 完成 → b；第 12 步（b 的第 7 步）门被关，第 12 步正好是 tick → 插入 a；第 17 步 a 完成 → 回到 b（第 7 步）；b 再走 23 步
+    assert summary(out) == [("done", "a", 5, 5, 0), ("done", "a", 17, 5, 0), ("done", "b", 40, 30, 0)], summary(out)
+    assert [(c["step"], c["kind"], c["instruction"], c["mode"]) for c in out["commands"]] == [
+        (0, "instruct", "a", "new"), (5, "instruct", "b", "new"), (12, "instruct", "a", "new"),
+        (17, "instruct", "b", "resume"), (40, "finish", None, "new")], out["commands"]
+    assert out["finish"] == "plan_complete" and planner.inserts == 1
+
+    # 5. 最多插入 2 次：门在 b 的第 7、14、21 步各被关一次 → 前两次插入 a，第三次只记录；之后门一直关着，b 照常执行到完成
+    w.update(door=False, a=0, b=0, close_at={7, 14, 21})
+    mid, planner = mk_mid(), mk_planner()
+    out = run_episode(planner, mid, "task", state(0), 0, env_step2, tick_every=4)
+    pf = [t for t in planner.trace if t["what"] == "precondition_false"]
+    assert planner.inserts == 2 and [t["inserted"] for t in pf[:2]] == ["a", "a"] and all(t["inserted"] is None for t in pf[2:])
+    assert out["finish"] == "plan_complete" and out["events"][-1]["instr_step"] == 30
+
+    # 6. 超时：一直在动、永远不完成 → 第 max_instr_steps 步 timeout
     x["n"] = 0
-    mid = Cerebel(FakePolicy(0.0), cfg, encode=enc.__getitem__, is_done=lambda t: False, max_instr_steps=30,
+    mid = Cerebel(FakePolicy(), cfg, encode=enc.__getitem__, is_done=lambda t: False, max_instr_steps=30,
                   stall=StallDetector(window=20, dist=0.01))
 
     def moving(a):
         x["n"] += 1
         return state(0.001 * x["n"])
 
-    out = run_episode(ScriptedPlanner({"task": ["a"]}), mid, "task", state(0), seed=0, env_step=moving)
+    out = run_episode(ScriptedPlanner({"task": ["a"]}), mid, "task", state(0), 0, moving)
     assert [(e["kind"], e["step"]) for e in out["events"]] == [("timeout", 30)] and out["finish"] == "timeout"
-    print("runtime 自检通过：停滞检测、done 交接（丢弃动作块、保留历史）、stalled 重试一次后失败、timeout")
+    print("runtime 自检通过：停滞检测；done 交接（丢弃动作块、保留历史）；stalled 的 retry / report 两种处理；"
+          "前置条件监控（插入、回到原指令、步数接着算、最多插入 2 次）；timeout")
