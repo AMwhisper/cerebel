@@ -5,6 +5,10 @@
   2. 任务切分：任务 3 "打开上层抽屉并把碗放进去" 是复合任务，在抽屉打开的那一刻切成两条原子指令
   3. 窗口切分：和 mini_dp 一样，切成（2 帧观测，16 步动作）的窗口，每个样本附带指令编号
 
+两种数据集：
+  - CerebelDataset：72 维扁平观测 + 指令编号（早期版本，配合 U-Net 用）
+  - LiberoGoalTokenDataset：按模态组织的 token 接口格式，与 PushTDataset 一致，配合 TransformerDiffusionPolicy 用
+
 运行 `python -m cerebel.data.libero_goal` 会打印统计信息并做几项检查。
 """
 import h5py
@@ -12,12 +16,29 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from cerebel.config import Config 
+from cerebel.config import ROOT, Config
+from cerebel.interface import ModalitySpec
 
 COMPOSITE_TASK = "open_the_top_drawer_and_put_the_bowl_inside"
 SPLIT_INSTRUCTIONS = ("open the top drawer of the cabinet",
                       "put the bowl in the top drawer of the cabinet")
 TOP_DRAWER = 0          # fixture_qpos 的第 0 维是上层抽屉（顺序见 extract_states.py 的 JOINTS）
+EMBEDDINGS_PATH = ROOT / "data/cerebel/instruction_embeddings.pt"   # scripts/encode_instructions.py 的输出
+
+# set 元素的名字（--object_names 时把名字的 CLIP 向量拼进元素）。顺序必须与 build_obs 的布局
+# （即 extract_states.py / envs/libero_goal.py 的 OBJECTS、SITES）一致。
+OBJECT_NAMES = ("black bowl",       # akita_black_bowl_1
+                "cream cheese",     # cream_cheese_1
+                "wine bottle",      # wine_bottle_1
+                "plate")            # plate_1
+SITE_NAMES = ("cabinet top",        # wooden_cabinet_1_top_side
+              "top drawer",         # wooden_cabinet_1_top_region
+              "middle drawer",      # wooden_cabinet_1_middle_region
+              "bottom drawer",      # wooden_cabinet_1_bottom_region
+              "stove burner",       # flat_stove_1_cook_region
+              "stove",              # flat_stove_1_default_site
+              "wine rack")          # wine_rack_1_top_region
+MIN_RANGE = 0.01        # 归一化最小范围：小于 1 厘米（或 6D 分量 0.01）的变化不被放大到整个 [-1, 1]
 
 
 # ======================================================================
@@ -129,12 +150,34 @@ def load_segments(cfg: Config):
                 if q[-1] > -cfg.min_drawer_open:
                     print(f"  跳过 {task}/{dname}：上层抽屉最终只拉开 {-q[-1] * 100:.1f} 厘米")
                     continue
-                cut = find_split(q, cfg.split_ratio)
+                cut = int(d.attrs["split_frame"]) if "split_frame" in d.attrs else find_split(q, cfg.split_ratio)  # 优先用 open 谓词算出的切分点
                 split_info.append((cut, len(q), q[cut], d["gripper_qpos"][()][cut, 0]))
                 for text, sl in zip(SPLIT_INSTRUCTIONS, (slice(0, cut), slice(cut, None))):
                     segments.append(dict(obs=obs[sl], action=act[sl], instr=instr_id(text),
                                          task=task, demo=dname))
     return segments, instructions, split_info
+
+
+def window_indices(lengths, cfg: Config):
+    """把首尾相接存放的若干片段切成训练窗口（与 mini_dp 相同的逻辑），每个片段当作一个独立的"回合"。
+
+    片段 k 占全局帧 [start, end)。窗口起点 t ∈ [start, end - drop)，drop = T - Ta - To + 1：
+      观测帧 t-To+1 … t，动作帧 t-To+1 … t+T-To；越出片段的下标夹到首/末帧（重复首/末帧填充）。
+    返回 obs_idx [W, To]、act_idx [W, T]（全局帧下标）和 seg_idx [W]（窗口属于第几个片段）。
+    """
+    drop = cfg.horizon - cfg.n_action_steps - cfg.n_obs_steps + 1
+    obs_off = np.arange(-(cfg.n_obs_steps - 1), 1)
+    act_off = np.arange(-(cfg.n_obs_steps - 1), cfg.horizon - cfg.n_obs_steps + 1)
+    obs_idx, act_idx, seg_idx = [], [], []
+    start = 0
+    for k, n in enumerate(lengths):
+        end = start + n
+        for t in range(start, max(start, end - drop)):
+            obs_idx.append(np.clip(t + obs_off, start, end - 1))
+            act_idx.append(np.clip(t + act_off, start, end - 1))
+            seg_idx.append(k)
+        start = end
+    return np.stack(obs_idx), np.stack(act_idx), np.array(seg_idx)
 
 
 class CerebelDataset(Dataset):
@@ -151,22 +194,10 @@ class CerebelDataset(Dataset):
         self.obs = self.obs_normalizer.normalize(torch.from_numpy(all_obs))
         self.action = self.action_normalizer.normalize(torch.from_numpy(all_act))
 
-        # 窗口切分：和 mini_dp 完全相同的逻辑，每个片段当作一个独立的"回合"
-        drop = cfg.horizon - cfg.n_action_steps - cfg.n_obs_steps + 1
-        obs_off = np.arange(-(cfg.n_obs_steps - 1), 1)
-        act_off = np.arange(-(cfg.n_obs_steps - 1), cfg.horizon - cfg.n_obs_steps + 1)
-        obs_idx, act_idx, instr = [], [], []
-        start = 0
-        for s in segments:
-            end = start + len(s["obs"])
-            for t in range(start, max(start, end - drop)):
-                obs_idx.append(np.clip(t + obs_off, start, end - 1))
-                act_idx.append(np.clip(t + act_off, start, end - 1))
-                instr.append(s["instr"])
-            start = end
-        self.obs_idx = torch.from_numpy(np.stack(obs_idx))
-        self.act_idx = torch.from_numpy(np.stack(act_idx))
-        self.instr = torch.tensor(instr, dtype=torch.long)
+        obs_idx, act_idx, seg = window_indices([len(s["obs"]) for s in segments], cfg)
+        self.obs_idx = torch.from_numpy(obs_idx)
+        self.act_idx = torch.from_numpy(act_idx)
+        self.instr = torch.tensor([segments[k]["instr"] for k in seg], dtype=torch.long)
 
     def __len__(self):
         return len(self.obs_idx)
@@ -177,6 +208,144 @@ class CerebelDataset(Dataset):
             "action": self.action[self.act_idx[i]],    # [horizon, 7]
             "instr": self.instr[i],                    # 指令编号（语言编码在策略里查表得到）
         }
+
+
+# ======================================================================
+# token 接口：按模态组织（与 PushTDataset 的样本格式一致）
+# ======================================================================
+def token_specs(cfg: Config, object_names=False, instr_dim=512, name_dim=512, min_range=MIN_RANGE):
+    """LIBERO-Goal 的模态定义。物体和标记点是 set：同一个 MLP 处理每个元素，没有位置编码，置换不变。
+
+    object_names=True：每个 objects / sites 元素在位姿后面拼上名字的 CLIP 向量（name_dim 维），
+    名字与位姿在同一个元素里，打乱元素顺序时一起移动；只有前 norm_dims 维（位姿）归一化。
+    不开时元素没有身份，策略只能靠位姿区分物体。
+    """
+    n = name_dim if object_names else 0
+    return [
+        ModalitySpec("objects", "set", (cfg.n_objects, 9 + n), min_range=min_range, norm_dims=9),  # 位置 3 + 6D 6 [+ 名字]
+        ModalitySpec("sites", "set", (cfg.n_sites, 3 + n), min_range=min_range, norm_dims=3),      # 位置 3 [+ 名字]
+        ModalitySpec("fixture", "lowdim", (cfg.n_fixture_joints,), min_range=min_range),  # 上/中/下抽屉 + 旋钮
+        ModalitySpec("proprio", "lowdim", (11,), min_range=min_range),  # 末端位置 3 + 末端 6D 6 + 夹爪 2
+        ModalitySpec("instruction", "lowdim", (instr_dim,), normalize=False),  # 冻结的 CLIP 向量，不归一化
+    ]
+
+
+def split_obs(obs, cfg: Config):
+    """[N, 72] 扁平观测 → 按模态名组织的字典（布局见 build_obs），不复制 72 维的定义。"""
+    N = len(obs)
+    a = cfg.n_objects * 9
+    b = a + cfg.n_sites * 3
+    c = b + cfg.n_fixture_joints
+    out = {"objects": obs[:, :a].reshape(N, cfg.n_objects, 9),
+           "sites": obs[:, a:b].reshape(N, cfg.n_sites, 3),
+           "fixture": obs[:, b:c],
+           "proprio": obs[:, c:]}
+    assert out["proprio"].shape[1] == 11, out["proprio"].shape
+    return out
+
+
+def split_by_demo(segments, n_val=2, seed=42):
+    """按示教划分训练/验证：每个来源任务随机留 n_val 条示教做验证。
+
+    划分单位是（任务, 示教）：任务 3 一条示教拆出的两个片段一定在同一边，
+    所以 11 条指令各有 n_val 条验证示教。返回 (train_segments, val_segments)。
+    """
+    rng = np.random.default_rng(seed)
+    demos = {}                                                  # 任务 → 示教名（按 load_segments 的顺序，确定性）
+    for s in segments:
+        lst = demos.setdefault(s["task"], [])
+        if s["demo"] not in lst:
+            lst.append(s["demo"])
+    val = {(task, str(d)) for task, lst in demos.items() for d in rng.choice(lst, n_val, replace=False)}
+    train_segs = [s for s in segments if (s["task"], s["demo"]) not in val]
+    val_segs = [s for s in segments if (s["task"], s["demo"]) in val]
+    return train_segs, val_segs
+
+
+def load_instruction_embeddings(instructions, path=EMBEDDINGS_PATH):
+    """按指令表的顺序取出预计算的 CLIP 向量 → ([n_instr, D], 模型名)。
+
+    措辞必须与训练指令一字不差，缺任何一条都直接报错。
+    """
+    emb = torch.load(path, map_location="cpu", weights_only=True)
+    missing = [t for t in instructions if t not in emb["train"]]
+    assert not missing, f"{path} 里没有这些指令的编码（先运行 scripts/encode_instructions.py）：{missing}"
+    return torch.stack([emb["train"][t] for t in instructions]).float(), emb["model"]
+
+
+def load_name_embeddings(path=EMBEDDINGS_PATH):
+    """objects / sites 每个元素名字的 CLIP 向量 → ({"objects": [4, D], "sites": [7, D]}, 模型名)，顺序同 OBJECT_NAMES / SITE_NAMES。"""
+    emb = torch.load(path, map_location="cpu", weights_only=True)
+    names = emb.get("names", {})
+    missing = [n for n in OBJECT_NAMES + SITE_NAMES if n not in names]
+    assert not missing, f"{path} 里没有这些名字的编码（重新运行 scripts/encode_instructions.py）：{missing}"
+    return ({"objects": torch.stack([names[n] for n in OBJECT_NAMES]).float(),
+             "sites": torch.stack([names[n] for n in SITE_NAMES]).float()}, emb["model"])
+
+
+class LiberoGoalTokenDataset(Dataset):
+    """LIBERO-Goal 接入 token 接口。样本格式与 PushTDataset 完全一致：
+
+        {"obs": {"objects": [To, 4, 9], "sites": [To, 7, 3], "fixture": [To, 4],
+                 "proprio": [To, 11], "instruction": [To, 512]},
+         "action": [T, 7]}
+
+    全是原始量（未归一化）：归一化在策略内部完成，统计量由 stats() 提供给 policy.fit_normalizer。
+    instruction 是该窗口所属指令的 CLIP 向量，在 To 帧上重复；窗口的指令编号在 self.window_instr。
+
+    state_noise（米）：只对训练集生效，给物体位置、标记点位置、末端位置加独立高斯噪声
+    （每帧、每个元素、每个坐标独立），加在归一化之前。验证集永远不加。
+
+    object_names=True：objects 变成 [To, 4, 9+512]、sites 变成 [To, 7, 3+512]，
+    每个元素的位姿后面拼上它名字的 CLIP 向量（见 OBJECT_NAMES / SITE_NAMES）。stats() 只含位姿部分。
+    """
+
+    def __init__(self, cfg: Config, train=True, n_val_demos=2, seed=42, state_noise=0.0, object_names=False,
+                 segments=None, instructions=None, embeddings_path=EMBEDDINGS_PATH):
+        if segments is None:
+            segments, instructions, _ = load_segments(cfg)
+        train_segs, val_segs = split_by_demo(segments, n_val_demos, seed)
+        self.segments = train_segs if train else val_segs
+        self.instructions = instructions                        # 全局指令表：编号 → 文本（训练/验证共用）
+        self.instr_emb, self.embedding_model = load_instruction_embeddings(instructions, embeddings_path)
+        self.name_emb = None                                    # {"objects": [4, D], "sites": [7, D]}，不开时为 None
+        if object_names:
+            self.name_emb, name_model = load_name_embeddings(embeddings_path)
+            assert name_model == self.embedding_model, (name_model, self.embedding_model)
+        self.state_noise = float(state_noise) if train else 0.0
+        self.To = cfg.n_obs_steps
+
+        obs = np.concatenate([s["obs"] for s in self.segments])
+        self.src = {k: np.ascontiguousarray(v) for k, v in split_obs(obs, cfg).items()}
+        self.action = np.concatenate([s["action"] for s in self.segments])
+        self.obs_idx, self.act_idx, self.window_seg = window_indices([len(s["obs"]) for s in self.segments], cfg)
+        self.window_instr = np.array([self.segments[k]["instr"] for k in self.window_seg])
+
+    def stats(self):
+        """归一化统计用的原始数据（只来自本划分）。
+
+        set 模态摊平成 [N*M, c]：所有元素共享按特征维的统计量。instruction 不在其中（不归一化）。
+        """
+        return {"action": self.action,
+                "objects": self.src["objects"].reshape(-1, self.src["objects"].shape[-1]),
+                "sites": self.src["sites"].reshape(-1, self.src["sites"].shape[-1]),
+                "fixture": self.src["fixture"],
+                "proprio": self.src["proprio"]}
+
+    def __len__(self):
+        return len(self.obs_idx)
+
+    def __getitem__(self, i):
+        o = self.obs_idx[i]
+        obs = {k: torch.from_numpy(v[o]) for k, v in self.src.items()}   # 花式索引已复制，可以就地加噪声
+        if self.state_noise > 0:                                # torch 的随机数在每个 DataLoader worker 里种子不同
+            for x in (obs["objects"][..., :3], obs["sites"], obs["proprio"][..., :3]):  # 物体位置、标记点、末端位置
+                x += torch.randn_like(x) * self.state_noise
+        if self.name_emb is not None:                           # 名字拼在同一个元素里，跟着位姿走（噪声只加在位姿上）
+            for k in ("objects", "sites"):
+                obs[k] = torch.cat([obs[k], self.name_emb[k].expand(self.To, -1, -1)], -1)
+        obs["instruction"] = self.instr_emb[self.window_instr[i]].expand(self.To, -1).clone()
+        return {"obs": obs, "action": torch.from_numpy(self.action[self.act_idx[i]])}
 
 
 # ======================================================================
@@ -211,3 +380,19 @@ if __name__ == "__main__":
           f"action 范围 [{ds.action.min():.3f}, {ds.action.max():.3f}]")
     s = ds[0]
     print(f"\n单个样本：obs {tuple(s['obs'].shape)}，action {tuple(s['action'].shape)}，instr {s['instr'].item()}")
+
+    # token 接口：训练/验证按示教划分，归一化统计量在 set 元素之间共享
+    from cerebel.data.normalizer import LinearNormalizer
+    kw = dict(segments=ds.segments, instructions=ds.instructions)
+    tr, va = LiberoGoalTokenDataset(cfg, train=True, **kw), LiberoGoalTokenDataset(cfg, train=False, **kw)
+    print(f"\ntoken 接口：训练窗口 {len(tr)}，验证窗口 {len(va)}（合计 {len(tr) + len(va)}），"
+          f"验证示教 {len({(s['task'], s['demo']) for s in va.segments})} 条，指令编码 {tr.embedding_model}")
+    print("  样本：" + "，".join(f"{k} {tuple(v.shape)}" for k, v in tr[0]["obs"].items())
+          + f"，action {tuple(tr[0]['action'].shape)}")
+    norm = LinearNormalizer()
+    min_range = {s.name: s.min_range for s in token_specs(cfg) if s.min_range is not None}
+    norm.fit({k: torch.from_numpy(v) for k, v in tr.stats().items()}, min_range=min_range)
+    print(f"  范围被放宽的维度（观测按 min_range={MIN_RANGE}，action 按常数规则）："
+          + "，".join(f"{k} {n}" for k, n in norm.n_widened.items()))
+    rng = {k: norm.normalize(k, torch.from_numpy(v)).aminmax() for k, v in tr.stats().items()}
+    print("  训练集归一化后范围：" + "，".join(f"{k} [{r.min:.2f}, {r.max:.2f}]" for k, r in rng.items()))

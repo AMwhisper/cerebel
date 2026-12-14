@@ -46,31 +46,42 @@ cerebel/
 ├── src/cerebel/
 │   ├── config.py            # 超参数；ROOT = 项目根目录，数据路径基于它，不依赖当前工作目录
 │   ├── interface/           # 导出 ModalitySpec
-│   │   └── modality.py      # ModalitySpec + 各模态 tokenizer（lowdim / image / set）→ token 序列与 padding mask
+│   │   └── modality.py      # ModalitySpec（含 normalize / min_range / norm_dims）+ 各模态 tokenizer（lowdim / image / set）→ token 序列与 padding mask
 │   ├── policies/diffusion/  # 导出 TransformerDiffusionPolicy、EMA
 │   │   ├── policy.py        # TransformerDiffusionPolicy（compute_loss / predict_action）、EMA、AdamW 分组
 │   │   ├── transformer.py   # 去噪器 ε_θ：编码器（观测自注意力）+ 解码器（动作自注意力、对观测交叉注意力）
 │   │   ├── scheduler.py     # 余弦 DDPM 调度（训练）+ DDIM 采样（推理）
 │   │   └── unet.py          # 1D 条件 U-Net（从 mini_dp 复制，条件维度是参数）
-│   └── data/
-│       ├── libero_goal.py   # 72 维观测、四元数→6D、任务 3 切分、窗口数据集
-│       ├── pusht.py         # Push-T zarr 数据集（回合边缘重复首/末帧填充）
-│       └── normalizer.py    # 按键 MinMax 到 [-1, 1]，随 state_dict 保存
+│   ├── data/
+│   │   ├── libero_goal.py   # 72 维观测、四元数→6D、任务 3 切分、窗口切分；LiberoGoalTokenDataset（token 接口）、元素名字
+│   │   ├── pusht.py         # Push-T zarr 数据集（回合边缘重复首/末帧填充）
+│   │   └── normalizer.py    # 按键 MinMax 到 [-1, 1]（按特征维，set 元素共享），常数维度居中，可选 min_range，随 state_dict 保存
+│   └── envs/
+│       ├── libero_goal.py   # LiberoGoalScene：实时构建与训练数据逐项相同的状态；完成判断直接调用 LIBERO 的 BDDL 谓词
+│       └── render.py        # VideoRecorder：离屏渲染录视频，多相机拼接，叠加文字（指令、步数、谓词等）
 ├── scripts/
 │   ├── extract_states.py    # 回放原始示教，提取物体/设施/本体状态
+│   ├── compute_split_points.py  # 用上层抽屉 open 谓词算任务 3 切分点，写入 split_frame 属性
+│   ├── check_libero_scene.py    # 检查 LiberoGoalScene：状态一致性、目标谓词、切分点对照
+│   ├── encode_instructions.py   # 预计算 CLIP 指令编码 + 同义改写 + 元素名字编码 → instruction_embeddings.pt
+│   ├── render_demo.py       # 回放示教并录视频，叠加指令、抽屉拉开量、谓词状态（切分点优先用 split_frame）
 │   ├── analyze_states.py    # 数据统计（回合长度、物体位移、倾斜角、设施关节）
+│   ├── train_libero.py      # LIBERO-Goal 训练（token 接口；按指令统计验证 loss；暂无环境评估）
 │   ├── train_pusht.py       # Push-T 训练（warm-up + 余弦学习率、EMA、梯度裁剪、可选环境评估）
 │   └── eval_ckpt.py         # 用更多回合单独评估 Push-T checkpoint（从同目录导入 train_pusht）
 ├── tests/                   # 单元测试：python tests/<文件>.py 或 pytest tests/
 │   ├── test_smoke.py                # Transformer 扩散策略（合成数据）+ Push-T 加载器
 │   ├── test_scheduler_reference.py  # 新调度器与参考实现对照（调度数组逐位一致 + 三项数学自检）
+│   ├── test_libero_token.py         # LIBERO token 接口：置换不变、过拟合、指令向量、划分、噪声、名字、归一化
 │   └── reference/ddpm_minidp.py     # mini_dp 的 DDPM 调度器，仅作对照，不改
 ├── test/                    # 探索与验证脚本（不是单元测试）
 ├── runs/                    # checkpoint 与日志，不进 git
-│   └── pusht/               # Push-T 基线：kp/、img/ 的 checkpoint 与训练/评估日志（见下文"Push-T 基线"）
+│   ├── pusht/               # Push-T 基线：kp/、img/ 的 checkpoint 与训练/评估日志（见下文"Push-T 基线"）
+│   └── libero/              # LIBERO-Goal 训练（每个实验一个子目录）
 ├── data/                    # 不进 git
 │   ├── LIBERO-datasets/libero_goal/*.hdf5   # 原始示教（HuggingFace: yifengzhu-hf/LIBERO-datasets）
-│   ├── cerebel/libero_goal_states.hdf5      # extract_states.py 的输出
+│   ├── cerebel/libero_goal_states.hdf5      # extract_states.py 的输出（任务 3 另有 split_frame 属性）
+│   ├── cerebel/instruction_embeddings.pt    # encode_instructions.py 的输出
 │   └── pusht/pusht/pusht_cchi_v7_replay.zarr  # Push-T 示教（Diffusion Policy 发布的数据）
 └── third_party/             # 官方仓库，仅作参考，不进 git：LIBERO、diffusion_policy（Push-T 环境评估时加入 PYTHONPATH）
 ```
@@ -80,11 +91,17 @@ cerebel/
 ```bash
 hf download yifengzhu-hf/LIBERO-datasets --repo-type dataset --include "libero_goal/*" --local-dir data/LIBERO-datasets
 python scripts/extract_states.py      # 约 500 条示教，逐帧 set_init_state 后读取状态
+python scripts/compute_split_points.py  # 任务 3 切分点 → libero_goal_states.hdf5 的 split_frame 属性
+python scripts/check_libero_scene.py  # 场景适配检查（--skip_basic 跳过检查 1、2）
+python scripts/encode_instructions.py # CLIP 指令 / 改写 / 元素名字编码
 python scripts/analyze_states.py
-python -m cerebel.data.libero_goal    # 数据集自检
+python -m cerebel.data.libero_goal    # 数据集自检（含 token 接口）
 ```
 
 LIBERO 官方下载脚本里的 utexas Box 链接已失效，必须用 HuggingFace 镜像。
+
+**重新提取任务 3 后必须重跑 `compute_split_points.py`**：`extract_states.py` 重新处理某个任务时会删掉整个组，
+`split_frame` 属性随之丢失，`load_segments` 会静默退回旧的 90% 规则。
 
 ## 关于 LIBERO 数据的已验证事实
 
@@ -106,6 +123,17 @@ LIBERO 官方下载脚本里的 utexas Box 链接已失效，必须用 HuggingFa
 - 刚体位置是坐标系原点（柜子的各刚体都在同一点），**语义位置要用标记点**。
 - 四元数为 **xyzw** 顺序（robosuite 约定）。
 
+### 实时场景与完成判断（`envs/libero_goal.py`）
+
+- `LiberoGoalScene.read_state()` 与 `extract_states.py` 的 `read_frame` 是同一套定义；物体、标记点、关节顺序与 72 维布局一致。
+- 完成判断 `check(predicates)` 直接调用 LIBERO 的 BDDL 谓词实现（`_eval_predicate`），不手写阈值，成功的定义与官方基准一致。
+- **任务 3 的 BDDL 目标只有 `['in', 碗, 上层抽屉区域]`，没有 open。**拆出来的"打开上层抽屉"用显式的
+  `OPEN_TOP_DRAWER = [['open', 'wooden_cabinet_1_top_region']]`（仿照任务 0 的写法），判断仍由 LIBERO 的 open 实现完成。
+- LIBERO 判断抽屉"打开"的门槛约为**拉开 14 厘米**（完全拉开 16 厘米），上、中层一致。
+- **`check()` 遇到空谓词列表会报错**：`all([])` 恒为真，曾导致检查结果完全失真（什么都没检查却判成完成）。
+- `scripts/check_libero_scene.py` 的检查 1、2 已全部通过：状态一致性 7 项差异均为 0；10 个任务的目标谓词均正确
+  （示教第一帧为假、最后一帧为真）。
+
 ## 72 维观测布局（`data.libero_goal.build_obs`）
 
 | 下标 | 内容 |
@@ -119,16 +147,93 @@ LIBERO 官方下载脚本里的 utexas Box 链接已失效，必须用 HuggingFa
 
 - **6D 朝向** = 旋转矩阵前两列，连续且唯一（四元数有 ±q 双重覆盖与跳变）。已与 SciPy 对比验证（误差 1e-16）。
 - 选择 6D 的依据：物体倾斜很大（碗 99 分位 27°、奶酪 36°、酒瓶 66°），不能只用 yaw；且不做物体特化。
-- **归一化**：MinMax 到 [-1, 1]；范围 < 1e-4 的维度视为常数（当前数据集中 18 维），扩展为 ±1 避免放大浮点抖动。
+- **归一化**（`CerebelDataset` 的 72 维逐维版本）：MinMax 到 [-1, 1]；范围 < 1e-4 的维度视为常数（当前数据集中 18 维），
+  扩展为 ±1 避免放大浮点抖动。token 接口的归一化不同，见下文"token 接口"。
 - 动作 7 维：Δ位置 3 + Δ朝向（轴角）3 + 夹爪 1（-1 张开，+1 闭合），OSC 控制器。注意这是**增量**，与 Push-T 的绝对位置不同。
 
 ## 指令与任务切分
 
-任务 3 "open the top drawer and put the bowl inside" 是复合任务，在**上抽屉首次达到该回合最终拉开量 90%** 时切成两段：
+任务 3 "open the top drawer and put the bowl inside" 是复合任务，在**上层抽屉 open 谓词第一次成立的帧**切成两段：
 "open the top drawer of the cabinet" 与 "put the bowl in the top drawer of the cabinet"。
-切分点平均在回合 29% 处（范围 19%~34%），切分时抽屉拉开约 14.4 厘米，夹爪是张开的（示教者用手指勾住把手拉，并未夹紧）。
+这样训练数据里"打开上层抽屉"结束的位置，与运行时完成判断放行的时刻是同一个定义。
 
-结果：**11 条原子指令、550 个片段、59878 个训练窗口**。注意"开上抽屉"（2585 个窗口，约 59 步）比"开中抽屉"（6677 个窗口，约 141 步）短得多，两者示教风格差异大。
+- 切分点由 `scripts/compute_split_points.py` 写入 `libero_goal_states.hdf5` 中每条示教的 `split_frame` 属性；
+  `load_segments` 优先读它，没有该属性时才退回旧规则（`find_split`）。
+- 原规则"上抽屉首次达到该回合最终拉开量 90%"只是碰巧接近 LIBERO 的 14 厘米门槛，仍有 7/50 条切早 1~3 帧。
+- 切分点平均在回合 29% 处（范围 19%~34%），切分时抽屉拉开约 14.3 厘米，夹爪是张开的（示教者用手指勾住把手拉，并未夹紧）。
+
+结果：**11 条原子指令、550 个片段、59878 个训练窗口**。注意"开上抽屉"（2581 个窗口，约 59 步）比"开中抽屉"（6677 个窗口，约 141 步）短得多，两者示教风格差异大。
+
+## 指令编码（CLIP，`scripts/encode_instructions.py`）
+
+- 模型 `openai/clip-vit-base-patch32`，文本向量 L2 归一化（512 维），输出 `data/cerebel/instruction_embeddings.pt`：
+  `"train"`（11 条训练指令）、`"paraphrase"`（每条 2 个同义改写，只用于测试，绝不进训练）、`"names"`（11 个元素名字）。
+  重新运行脚本时训练指令向量逐位不变（加入 `"names"` 后已验证）。
+- 11 条指令两两余弦相似度 0.651~0.987；最相似的是"打开中层抽屉"与"打开上层抽屉"（0.987）。
+- 同义改写最近邻正确 20/22。认错的两条：
+  - "pull open the uppermost drawer" → 被认成打开中层抽屉（细粒度空间指代弱）
+  - "drop the cheese in the bowl" → 被认成把碗放到盘子上（类似词袋，分不清角色关系）
+- 元素名字之间最相似的是 "middle drawer" 与 "bottom drawer"（0.955）。
+- **结论：v0 上层只能从 11 条标准指令中选择。**后续实验：给物体/部件 token 加角色标签
+  （操作对象 / 目标位置 / 其他），由上层指定，"其他"的嵌入初始化为零以保持向后兼容。
+
+## token 接口（LIBERO-Goal 接入 Transformer 扩散策略）
+
+`LiberoGoalTokenDataset`（`data/libero_goal.py`）的样本格式与 `PushTDataset` 完全一致：
+`{"obs": {模态名: [To, ...]}, "action": [T, 7]}`，全是原始量，归一化在策略内部完成（`policy.fit_normalizer(ds.stats())`）。
+各模态由 72 维观测切出（`split_obs`），72 维布局仍是唯一的定义；模态定义在 `token_specs(cfg, object_names)`。
+
+| 模态 | 类型 | 形状 | 内容 |
+|---|---|---|---|
+| objects | set | (4, 9) | 每个物体：位置 3 + 6D 朝向 6（`--object_names` 时再拼名字向量 512） |
+| sites | set | (7, 3) | 每个标记点：位置 3（`--object_names` 时再拼名字向量 512） |
+| fixture | lowdim | (4,) | 上/中/下抽屉 + 旋钮 |
+| proprio | lowdim | (11,) | 末端位置 3 + 末端 6D 6 + 夹爪 2 |
+| instruction | lowdim | (512,) | 该窗口指令的 CLIP 向量，在 To 帧上重复；不归一化 |
+
+- **归一化**（`LinearNormalizer`）：按特征维统计，set 模态所有元素共享统计量（置换不变、元素个数可变）；
+  instruction 与名字向量不归一化（名字部分由 `ModalitySpec.norm_dims` 跳过）；
+  objects、sites、proprio、fixture 设 `min_range=0.01`：范围小于它的维度以中点为中心、按 0.01 缩放。
+  当前数据里只影响下层抽屉（全数据集只动了 1.66 毫米，否则抖动会被放大到整个 [-1, 1]，现在跨度约 0.33）。
+  没设 min_range 的键（action、Push-T 的全部键）沿用常数规则：范围 < 1e-4 视为常数，映射到约 0。
+  Push-T 的归一化统计量与修改前逐位相同。
+- **训练/验证划分**：每个来源任务随机留 2 条示教（种子 42），任务 3 以整条示教为单位留出 → 11 条指令各 2 条验证示教；
+  训练 57497 个窗口、验证 2381 个。归一化统计量只来自训练集。
+- **`--state_noise`（米，默认 0）**：只在训练集，给物体位置、标记点位置、末端位置加独立高斯噪声（每帧、每元素、每坐标独立），
+  加在归一化之前。朝向、设施关节、夹爪、动作不加。
+- **`--object_names`（默认关闭）**：objects / sites 的每个元素在位姿后拼上名字的 CLIP 向量（同一个模型，
+  名字见 `OBJECT_NAMES` / `SITE_NAMES`：black bowl、cream cheese、wine bottle、plate；cabinet top、top drawer、
+  middle drawer、bottom drawer、stove burner、stove、wine rack）。名字与位姿在同一个元素里，打乱元素顺序时一起移动。
+- **set 模态没有元素身份。**不开 `--object_names` 时，碗和奶酪的 token 只有位姿不同，策略只能靠位置区分物体；
+  在布局固定的 LIBERO-Goal 里可能走"记位置"的捷径（记住"初始在某处的那个就是碗"），换布局或换物体就会失效。
+  `--object_names` 是检验这一点的对照设置，更进一步是上面的角色标签实验。
+
+### 训练（`scripts/train_libero.py`）
+
+```bash
+mkdir -p runs/libero
+nohup python -u scripts/train_libero.py --out runs/libero/base > runs/libero/base.log 2>&1 &   # 基线
+python -u scripts/train_libero.py --out runs/libero/names --object_names                       # 元素带名字
+python -u scripts/train_libero.py --out runs/libero/noise5mm --state_noise 0.005               # 位置加 5 毫米噪声
+```
+
+- 默认超参数与 Push-T 相同（batch 64、lr 1e-4、warm-up 1000 + 余弦、d=256、编码器 2 / 解码器 6、dropout 0.1、
+  T=16 / To=2 / Ta=8、DDIM 10），`--epochs 100`、`--seed 0`；8.90M 参数（`--object_names` 9.17M）；
+  RTX 4090 上约 13 秒 / epoch（898 步），100 epoch 约 22 分钟。
+- 每 10 个 epoch 保存 `ep*.pt`，每个 epoch 覆盖 `latest.pt`；`--out` 里已有 checkpoint 时拒绝运行。
+  checkpoint 额外保存指令表 `instructions`、`instruction_embeddings`（[11, 512]）、`embedding_model`、
+  `val_loss_per_instr`；开 `--object_names` 时还有 `element_names`、`name_embeddings`。
+  评估时用 `train_libero.build_policy(args, cfg)` 重建结构，再 `load_state_dict(ck["ema"])`（归一化器可直接载入）。
+- 验证 loss 按指令分别统计，固定随机种子（每个 epoch 同样的扩散噪声和步数，曲线之间可比）；
+  每个 epoch 打印总体均值、11 条指令的平均值和最差 3 条（`#编号`，编号表在日志开头）。
+- **这一版没有环境评估**，验证 loss 只用来确认训练正常。
+
+### 测试结果（`tests/test_libero_token.py`）
+
+- 打乱 objects / sites 元素顺序：预测动作最大差异 1.4e-6（两种设置都通过）；对照：物体平移 5 厘米差异约 0.1，
+  只交换碗和奶酪的名字向量差异 6e-3（名字确实被用到）。
+- 32 个样本过拟合 3000 步：loss 0.85 → 0.041，EMA 采样动作与示教平均误差约 0.056（归一化单位），两种设置相近。
+- 样本中的 instruction 向量与 `instruction_embeddings.pt` 逐位相同。
 
 ## Push-T 基线（Transformer 扩散策略）
 
@@ -148,6 +253,8 @@ env = 每回合最大覆盖率的均值，成功率 ± 标准误 √(p(1-p)/n)�
 - 两个版本训练设置相同：300 epoch、batch 64、lr 1e-4（warm-up 1000 步 + 余弦衰减）、d=256、编码器 2 层 / 解码器 6 层、
   dropout 0.1、T=16 / To=2 / Ta=8、DDIM 10 步；图像版本开了 bf16（`--amp`），关键点版本没有。
 - 合并进 `src/` 后用新包重跑 `kp/ep0300` 的 200 回合评估，结果完全一致（0.752 / 25.0%）。
+  token 接口改动（normalizer 常数维度居中、`min_range`、`norm_dims`、逐样本 loss）之后再次重跑，仍完全一致；
+  `tests/test_smoke.py` 单独运行的输出与改动前逐字相同。
 - `runs/pusht/pusht_tdp/` 是更早一次图像训练，67 个 epoch 后中断，不是基线。
 
 ## 来自 mini_dp 的经验（同样适用于本项目）
@@ -169,14 +276,19 @@ env = 每回合最大覆盖率的均值，成功率 ± 标准误 √(p(1-p)/n)�
 
 - [x] 环境、场景探索、数据下载与回放提取、数据统计
 - [x] 72 维通用观测、任务 3 切分、窗口数据集，打包为 `src/cerebel/`
-- [ ] 预先计算 11 条指令的 CLIP 文本编码（512 维，冻结，训练时查表）
-- [ ] `policy.py`：FiLM 条件 = 扩散步 256 + 观测 2×72 + 指令 512
-- [ ] `train.py`、`evaluate.py`（评估需在环境中实时构建同样的 72 维观测，复用 extract_states 的读取逻辑）
+- [x] 实时场景适配 `envs/`（`LiberoGoalScene`、`VideoRecorder`），检查 1、2 通过；任务 3 切分点改用 open 谓词
+- [x] 预先计算 11 条指令的 CLIP 文本编码（512 维，冻结，训练时查表），以及 11 个元素名字的编码
+- [x] token 接口接入（`LiberoGoalTokenDataset` + Transformer 扩散策略），取代原先 U-Net + FiLM 的计划
+- [x] `scripts/train_libero.py`（按指令统计验证 loss，暂无环境评估）
+- [ ] 基线训练（`runs/libero/base`）
+- [ ] `evaluate.py`（用 `LiberoGoalScene` 读状态、`split_obs` 切成各模态，用 `check()` 判断完成；`--object_names` 的 checkpoint 要拼同样的名字向量）
 - [ ] 复合任务链测试：上层给出两条原子指令，中间层依次执行任务 3
 
 ## 待做的实验（按设计原则排序）
 
 - 方案 A（给全部物体）vs 方案 B（只给上层指定的"操作对象"与"目标位置"两个槽位）——检验分层分工是否可行
 - 给真值位姿加噪声，包括模拟对称物体朝向的随机跳变——检验中间层对感知误差的鲁棒性
+- `--object_names` 对照（元素带名字 vs 不带）——检验策略是否走"记位置"的捷径
+- 角色标签（操作对象 / 目标位置 / 其他，由上层指定）——见"指令编码"一节的结论
 - 措辞不同的指令（同义改写）——检验语言泛化
 - 训练中未出现的技能-对象组合（如"把奶酪放到炉灶上"）——检验技能复用

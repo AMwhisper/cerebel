@@ -20,6 +20,8 @@ class ModalitySpec:                                                 # describes 
     grid: int = 4                                                   # image only: tokens per frame = grid*grid
     crop: tuple = field(default=None)                               # image only: random crop size (h, w) in training
     normalize: bool = True                                          # lowdim/set: use min-max normalizer
+    min_range: float = None                                         # 归一化的最小范围：范围小于它的维度以中点为中心、按它缩放（None = 不设）
+    norm_dims: int = None                                           # 只归一化每个元素的前 norm_dims 维，其余原样通过（如拼在位姿后的名字向量）
 
 
 class LowDimTokenizer(nn.Module):                                   # vector (D,) -> n_tokens tokens

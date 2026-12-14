@@ -30,7 +30,8 @@ class TransformerDiffusionPolicy(nn.Module):                        # the whole 
 
     # ---------- normalization ----------
     def fit_normalizer(self, stats: dict):                          # stats: key -> raw array (..., D)
-        self.normalizer.fit(stats)                                  # must contain 'action' and normalized obs keys
+        min_range = {s.name: s.min_range for s in self.specs if s.min_range is not None}  # 按模态的最小范围
+        self.normalizer.fit(stats, min_range=min_range)             # must contain 'action' and normalized obs keys
 
     def _norm_obs(self, obs):                                       # raw obs -> network input
         out = {}                                                    # normalized copy
@@ -39,19 +40,27 @@ class TransformerDiffusionPolicy(nn.Module):                        # the whole 
                 continue                                            # skip
             x = obs[s.name][:, : self.To].float()                   # keep the first To frames
             if s.kind in ("lowdim", "set") and s.normalize:         # vector-like data
-                x = self.normalizer.normalize(s.name, x)            # per-dimension min-max
+                n = s.norm_dims                                     # 只归一化前 n 维（None = 全部）
+                if n is None or n >= x.shape[-1]:                   # 整个向量都归一化
+                    x = self.normalizer.normalize(s.name, x)        # per-dimension min-max
+                else:                                               # 前 n 维（位姿）归一化，其余（名字向量）原样通过
+                    x = torch.cat([self.normalizer.normalize(s.name, x[..., :n]), x[..., n:]], -1)
             out[s.name] = x                                         # images are expected in [0, 1] already
         return out                                                  # dict name -> tensor
 
     # ---------- training ----------
-    def compute_loss(self, batch: dict, valid: dict = None):        # batch: {'obs': {...}, 'action': (B, T, Da)}
+    def compute_loss(self, batch: dict, valid: dict = None, reduction: str = "mean"):  # batch: {'obs': {...}, 'action': (B, T, Da)}
         z, mask = self.obs_encoder(self._norm_obs(batch["obs"]), valid)  # Z_obs and padding mask
         mem, mem_mask = self.denoiser.encode(z, mask)               # encode sensors once
         a0 = self.normalizer.normalize("action", batch["action"].float())  # A^0 in [-1, 1]
         eps = torch.randn_like(a0)                                  # target noise
         k = torch.randint(0, self.scheduler.K, (a0.shape[0],), device=a0.device)  # random step per sample
         ak = self.scheduler.add_noise(a0, eps, k)                   # A^k
-        return F.mse_loss(self.denoiser(ak, k, mem, mem_mask), eps)  # || eps - eps_theta ||^2
+        pred = self.denoiser(ak, k, mem, mem_mask)                  # eps_theta
+        if reduction == "mean":                                     # 训练用：与之前完全相同的计算
+            return F.mse_loss(pred, eps)                            # || eps - eps_theta ||^2
+        assert reduction == "none", reduction                       # 逐样本：用于按指令统计验证 loss
+        return F.mse_loss(pred.float(), eps.float(), reduction="none").mean(dim=(1, 2))  # (B,)
 
     # ---------- inference ----------
     @torch.no_grad()

@@ -1,0 +1,140 @@
+"""在 LIBERO-Goal 上训练 Transformer 扩散策略（token 接口，结构与 train_pusht.py 相同）。
+
+    python -u scripts/train_libero.py --out runs/libero/tdp_v0 > runs/libero/tdp_v0.log 2>&1
+    python -u scripts/train_libero.py --out runs/libero/noise5mm --state_noise 0.005   # 位置加 5 毫米噪声
+    python -u scripts/train_libero.py --out runs/libero/names --object_names           # 元素拼上名字的 CLIP 向量
+
+观测模态见 cerebel.data.libero_goal.token_specs：objects / sites 是 set，fixture / proprio / instruction 是 lowdim。
+训练/验证按示教划分（每条指令 2 条验证示教，任务 3 整条示教留出），归一化统计量只来自训练集。
+验证 loss 按指令分别统计，固定随机种子（每个 epoch 用同样的扩散噪声和步数，曲线之间可比）；
+每个 epoch 打印总体均值、11 条指令的平均值和最差的 3 条，全部 11 个值存进 checkpoint。
+每 --save_every 个 epoch 保存 ep*.pt，每个 epoch 覆盖 latest.pt；checkpoint 里同时保存指令表和对应的 CLIP 向量。
+这一版不做环境评估：验证 loss 只用来确认训练正常，选模型要看以后的评估成功率。
+"""
+import argparse, math, os, time                                     # 标准库
+import numpy as np                                                  # 数值计算
+import torch                                                        # 张量
+from cerebel.config import Config                                   # 数据路径与时间窗口
+from cerebel.data.libero_goal import (OBJECT_NAMES, SITE_NAMES, LiberoGoalTokenDataset,  # 数据集与模态定义
+                                      load_segments, token_specs)
+from cerebel.policies.diffusion import TransformerDiffusionPolicy, EMA  # 策略
+
+
+def cosine_lr(step, total, warmup):                                 # 线性 warm-up，然后余弦衰减
+    if step < warmup:                                               # warm-up 阶段
+        return (step + 1) / warmup                                  # 0 → 1
+    p = (step - warmup) / max(1, total - warmup)                    # warm-up 之后的进度
+    return 0.5 * (1 + math.cos(math.pi * min(1.0, p)))              # 1 → 0
+
+
+def to_dev(batch, dev):                                             # 把嵌套的 batch 搬到设备上
+    return {"obs": {k: v.to(dev, non_blocking=True) for k, v in batch["obs"].items()},  # 观测
+            "action": batch["action"].to(dev, non_blocking=True)}   # 动作
+
+
+@torch.no_grad()
+def val_losses(model, vdl, val_ds, n_instr, dev):                  # 验证集逐样本 loss，按指令分组
+    model.eval()                                                    # eval 模式
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()] if dev.type == "cuda" else []):  # 不打扰训练的随机数
+        torch.manual_seed(0)                                        # 每个 epoch 同样的噪声和扩散步数
+        per = torch.cat([model.compute_loss(to_dev(b, dev), reduction="none").cpu() for b in vdl])  # (N_val,)
+    instr = torch.from_numpy(val_ds.window_instr)                   # vdl 不打乱，顺序与窗口一致
+    assert len(per) == len(instr), (len(per), len(instr))
+    by_instr = torch.stack([per[instr == k].mean() for k in range(n_instr)])  # 每条指令的平均 loss
+    return per.mean().item(), by_instr                              # 总体均值（按窗口），逐指令
+
+
+def build_policy(args, cfg):                                        # 按超参数构建策略（以后的评估脚本复用）
+    specs = token_specs(cfg, object_names=getattr(args, "object_names", False))  # 模态定义
+    return TransformerDiffusionPolicy(specs, act_dim=cfg.action_dim, n_obs_steps=args.n_obs_steps,
+                                      horizon=args.horizon, n_action_steps=args.n_action_steps, d=args.d,
+                                      n_enc=args.n_enc, n_dec=args.n_dec, p_drop=args.p_drop,
+                                      num_infer_steps=args.infer_steps)
+
+
+def main():                                                         # 入口
+    ap = argparse.ArgumentParser()                                  # 命令行
+    ap.add_argument("--epochs", type=int, default=100)              # 遍历数据的次数
+    ap.add_argument("--bs", type=int, default=64)                   # batch 大小
+    ap.add_argument("--lr", type=float, default=1e-4)               # 峰值学习率
+    ap.add_argument("--warmup", type=int, default=1000)             # warm-up 步数
+    ap.add_argument("--d", type=int, default=256)                   # token 宽度
+    ap.add_argument("--n_dec", type=int, default=6)                 # 解码器层数
+    ap.add_argument("--n_enc", type=int, default=2)                 # 观测编码器层数
+    ap.add_argument("--p_drop", type=float, default=0.1)            # dropout
+    ap.add_argument("--horizon", type=int, default=16)              # T
+    ap.add_argument("--n_obs_steps", type=int, default=2)           # To
+    ap.add_argument("--n_action_steps", type=int, default=8)        # Ta
+    ap.add_argument("--infer_steps", type=int, default=10)          # DDIM 步数
+    ap.add_argument("--state_noise", type=float, default=0.0)       # 位置噪声标准差（米），0 = 关闭，只用于训练集
+    ap.add_argument("--object_names", action="store_true")          # objects / sites 元素拼上名字的 CLIP 向量
+    ap.add_argument("--n_val_demos", type=int, default=2)           # 每条指令留几条示教做验证
+    ap.add_argument("--split_seed", type=int, default=42)           # 训练/验证划分的随机种子
+    ap.add_argument("--seed", type=int, default=0)                  # 初始化与训练的随机种子
+    ap.add_argument("--save_every", type=int, default=10)           # 每隔几个 epoch 保存一个 ep*.pt
+    ap.add_argument("--out", default="runs/libero/tdp")             # checkpoint 目录，每个实验用新的
+    ap.add_argument("--workers", type=int, default=8)               # DataLoader 进程数
+    ap.add_argument("--amp", action="store_true")                   # GPU 上用 bf16 autocast
+    args = ap.parse_args()                                          # 解析
+    if os.path.exists(os.path.join(args.out, "latest.pt")):         # 不覆盖已有实验的结果
+        raise SystemExit(f"{args.out} 里已有 checkpoint，请换一个 --out")
+    os.makedirs(args.out, exist_ok=True)                            # 输出目录
+    torch.manual_seed(args.seed); np.random.seed(args.seed)         # 固定随机种子
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")  # 设备
+
+    cfg = Config(n_obs_steps=args.n_obs_steps, horizon=args.horizon, n_action_steps=args.n_action_steps)  # 时间窗口
+    segments, instructions, _ = load_segments(cfg)                  # 只读一次数据，训练/验证共用
+    kw = dict(n_val_demos=args.n_val_demos, seed=args.split_seed, object_names=args.object_names,
+              segments=segments, instructions=instructions)
+    train_ds = LiberoGoalTokenDataset(cfg, train=True, state_noise=args.state_noise, **kw)  # 训练集（可加噪声）
+    val_ds = LiberoGoalTokenDataset(cfg, train=False, **kw)         # 验证集（不加噪声）
+    dl = torch.utils.data.DataLoader(train_ds, args.bs, shuffle=True, num_workers=args.workers,
+                                     pin_memory=True, persistent_workers=args.workers > 0, drop_last=True)  # 训练
+    vdl = torch.utils.data.DataLoader(val_ds, args.bs, shuffle=False, num_workers=min(2, args.workers))  # 验证（顺序固定）
+
+    policy = build_policy(args, cfg)                                # 构建
+    policy.fit_normalizer({k: torch.from_numpy(v) for k, v in train_ds.stats().items()})  # 只用训练集的统计量
+    policy.to(dev)                                                  # 搬到 GPU
+    ema = EMA(policy)                                               # 用于验证和保存的平均权重
+    opt = policy.make_optimizer(lr=args.lr)                         # AdamW
+    total = args.epochs * len(dl)                                   # 总步数
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: cosine_lr(s, total, args.warmup))  # 学习率
+    meta = {"instructions": list(instructions),                     # 指令表：编号 → 文本
+            "instruction_embeddings": train_ds.instr_emb,           # [n_instr, 512]，与指令表顺序一致
+            "embedding_model": train_ds.embedding_model}            # 用哪个 CLIP 模型编码的
+    if args.object_names:                                           # 名字向量也存下来，评估时原样拼进元素
+        meta["element_names"] = {"objects": list(OBJECT_NAMES), "sites": list(SITE_NAMES)}
+        meta["name_embeddings"] = train_ds.name_emb                 # {"objects": [4, 512], "sites": [7, 512]}
+    print(f"params: {sum(p.numel() for p in policy.parameters()) / 1e6:.2f}M  "
+          f"train windows: {len(train_ds)}  val windows: {len(val_ds)}  steps/epoch: {len(dl)}  "
+          f"state_noise: {args.state_noise} m  object_names: {args.object_names}", flush=True)  # 概要
+    print("按最小范围（或常数规则）放宽的维度：" + "，".join(f"{k} {n}" for k, n in policy.normalizer.n_widened.items()), flush=True)
+    for k, text in enumerate(instructions):                         # 指令表：日志里用编号指代
+        print(f"  #{k:<2d} {text}", flush=True)
+
+    step = 0                                                        # 全局步数
+    for epoch in range(args.epochs):                                # 逐 epoch
+        t0, losses = time.time(), []                                # 计时与 loss 记录
+        for batch in dl:                                            # 逐 batch
+            batch = to_dev(batch, dev)                              # 搬到设备
+            with torch.autocast("cuda", torch.bfloat16, enabled=args.amp and dev.type == "cuda"):  # 可选混合精度
+                loss = policy.compute_loss(batch)                   # 扩散 loss
+            opt.zero_grad(set_to_none=True)                         # 清梯度
+            loss.backward()                                         # 反传
+            torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)  # 梯度裁剪
+            opt.step(); sched.step(); ema.update(policy)            # 更新权重、学习率、EMA
+            losses.append(loss.item()); step += 1                   # 记录
+        vl, by_instr = val_losses(ema.model, vdl, val_ds, len(instructions), dev)  # 用 EMA 权重算验证 loss
+        worst = by_instr.argsort(descending=True)[:3].tolist()      # 最差的 3 条指令
+        print(f"ep {epoch:4d}  train {np.mean(losses):.4f}  val {vl:.4f}  "
+              f"[指令均值 {by_instr.mean():.4f}  最差 " + "  ".join(f"#{k} {by_instr[k]:.4f}" for k in worst) + "]  "
+              f"lr {sched.get_last_lr()[0]:.2e}  {time.time() - t0:.0f}s", flush=True)  # 日志
+        ck = {"policy": policy.state_dict(), "ema": ema.model.state_dict(), "args": vars(args), "epoch": epoch,
+              "val_loss": vl, "val_loss_per_instr": by_instr.tolist(), **meta}  # checkpoint 内容
+        if (epoch + 1) % args.save_every == 0:                      # 定期保留
+            torch.save(ck, os.path.join(args.out, f"ep{epoch + 1:04d}.pt"))
+        torch.save(ck, os.path.join(args.out, "latest.pt"))         # 最新
+
+
+if __name__ == "__main__":                                          # 脚本入口
+    main()                                                          # 运行
