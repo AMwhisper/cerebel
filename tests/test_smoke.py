@@ -1,10 +1,10 @@
 """Smoke tests on synthetic data: shapes, learning, missing sensors, permutation invariance, Push-T loader."""
-import os, sys, tempfile                                            # stdlib
+import os, tempfile                                                 # stdlib
 import numpy as np                                                  # arrays
 import torch                                                        # tensors
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # import package from repo root
-from transformer_dp import ModalitySpec, TransformerDiffusionPolicy, EMA  # under test
-from transformer_dp.pusht_dataset import PushTDataset               # under test
+from cerebel.interface import ModalitySpec                          # under test
+from cerebel.policies.diffusion import TransformerDiffusionPolicy, EMA  # under test
+from cerebel.data.pusht import PushTDataset                         # under test
 
 torch.manual_seed(0)                                                # reproducible
 SPECS = [ModalitySpec("image", "image", (3, 32, 32), grid=2, crop=(28, 28)),  # tiny image

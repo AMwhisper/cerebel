@@ -9,10 +9,10 @@ The chunk is aligned with the first observed frame, so executed actions start at
 import torch                                                        # tensors
 import torch.nn as nn                                               # module base
 import torch.nn.functional as F                                     # mse loss
-from .normalizer import LinearNormalizer                            # min-max to [-1, 1]
-from .noise_scheduler import NoiseScheduler                         # DDPM / DDIM
-from .obs_encoder import ObsEncoder, ModalitySpec                   # sensors -> tokens
-from .denoiser import TransformerDenoiser                           # eps_theta
+from cerebel.data.normalizer import LinearNormalizer                # min-max to [-1, 1]
+from cerebel.policies.diffusion.scheduler import NoiseScheduler     # DDPM / DDIM
+from cerebel.interface.modality import ObsEncoder, ModalitySpec     # sensors -> tokens
+from cerebel.policies.diffusion.transformer import TransformerDenoiser  # eps_theta
 
 
 class TransformerDiffusionPolicy(nn.Module):                        # the whole action generator

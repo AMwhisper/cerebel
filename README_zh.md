@@ -59,14 +59,14 @@ hf download yifengzhu-hf/LIBERO-datasets --repo-type dataset --include "libero_g
 
 python scripts/extract_states.py   # 约 500 条示教，逐帧 set_init_state 后读取物体/设施/本体状态
 python scripts/analyze_states.py   # 统计：回合长度、物体位移、倾斜角、设施关节
-python -m cerebel.data             # 数据集自检
+python -m cerebel.data.libero_goal # 数据集自检
 ```
 
 LIBERO 原始 hdf5 **不含物体位姿**，只有图像和机器人状态，物体与设施状态需要逐帧设置 79 维仿真 `states` 后读取（开环执行示教动作会累积误差）。正确的训练配对是 `states[t]` ↔ `actions[t]`，错开对齐后 10 个任务的末端位置偏差均在 0.47~0.76 毫米。
 
 ## 观测与动作
 
-72 维观测（`cerebel.data.build_obs`）对所有物体使用同一种格式：
+72 维观测（`cerebel.data.libero_goal.build_obs`）对所有物体使用同一种格式：
 
 | 下标 | 内容 |
 |---|---|
@@ -93,16 +93,27 @@ LIBERO 原始 hdf5 **不含物体位姿**，只有图像和机器人状态，物
 cerebel/
 ├── pyproject.toml
 ├── src/cerebel/
-│   ├── config.py        # 超参数；数据路径基于项目根目录
-│   ├── data.py          # 72 维观测、四元数→6D、任务 3 切分、窗口数据集
-│   ├── scheduler.py     # DDPM 调度器
-│   └── model.py         # 1D 条件 U-Net
+│   ├── config.py              # 超参数；数据路径基于项目根目录
+│   ├── interface/modality.py  # ModalitySpec：任意传感器模态 → token
+│   ├── policies/diffusion/
+│   │   ├── policy.py          # Transformer 扩散策略、EMA
+│   │   ├── transformer.py     # Transformer 去噪器
+│   │   ├── scheduler.py       # 余弦 DDPM 调度（训练）+ DDIM 采样（推理）
+│   │   └── unet.py            # 1D 条件 U-Net
+│   └── data/
+│       ├── libero_goal.py     # 72 维观测、四元数→6D、任务 3 切分、窗口数据集
+│       ├── pusht.py           # Push-T 数据集
+│       └── normalizer.py      # 按键 MinMax 归一化
 ├── scripts/
-│   ├── extract_states.py    # 回放原始示教，提取物体/设施/本体状态
-│   └── analyze_states.py    # 数据统计
-├── test/                # 探索与验证脚本
-├── data/                # 不进 git
-└── third_party/LIBERO/  # 官方仓库，仅作参考，不进 git
+│   ├── extract_states.py      # 回放原始示教，提取物体/设施/本体状态
+│   ├── analyze_states.py      # 数据统计
+│   ├── train_pusht.py         # 在 Push-T 上训练 Transformer 扩散策略
+│   └── eval_ckpt.py           # 用更多回合评估 Push-T checkpoint
+├── tests/                     # 单元测试：python tests/<文件>.py
+├── test/                      # 探索与验证脚本
+├── runs/                      # checkpoint 与日志，不进 git（runs/pusht/：Push-T 基线）
+├── data/                      # 不进 git
+└── third_party/               # LIBERO、diffusion_policy 官方仓库，仅作参考，不进 git
 ```
 
 ## 待做的实验

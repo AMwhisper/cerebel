@@ -8,7 +8,7 @@
 
     带噪动作 [B,16,2] ──> 1D U-Net（沿时间轴卷积）──> 预测噪声 [B,16,2]
 
-运行 `python model.py` 会检查输出形状、参数量、条件是否真的起作用。
+运行 `python -m cerebel.policies.diffusion.unet` 会检查输出形状、参数量、条件是否真的起作用。
 """
 import math
 
@@ -157,7 +157,7 @@ class ConditionalUnet1D(nn.Module):
 
 
 # ======================================================================
-# 检查：python model.py
+# 检查：python -m cerebel.policies.diffusion.unet
 # ======================================================================
 if __name__ == "__main__":
     from cerebel.config import Config 

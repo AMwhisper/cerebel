@@ -36,6 +36,7 @@ Cerebel 是一个分层机器人控制系统的**中间层**，名字取自小�
 - 可忽略的输出：`robosuite WARNING: No private macro file found`、`Local assets not found. Downloading...`。
 - 第一次导入 LIBERO 可能在终端询问数据集路径，直接回车即可。
 - 输出重定向到文件时用 `python -u`，否则日志被缓冲。
+- 跑 pytest 要加 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`：PYTHONPATH 里 ROS Humble 的 launch_testing 插件缺 `lark`，会让 pytest 启动失败。
 
 ## 目录结构
 
@@ -43,18 +44,35 @@ Cerebel 是一个分层机器人控制系统的**中间层**，名字取自小�
 cerebel/
 ├── pyproject.toml
 ├── src/cerebel/
-│   ├── config.py        # 超参数；ROOT = 项目根目录，数据路径基于它，不依赖当前工作目录
-│   ├── data.py          # 72 维观测、四元数→6D、任务 3 切分、窗口数据集
-│   ├── scheduler.py     # DDPM（从 mini_dp 复制，纯数学，不改）
-│   └── model.py         # 1D 条件 U-Net（从 mini_dp 复制，条件维度是参数）
+│   ├── config.py            # 超参数；ROOT = 项目根目录，数据路径基于它，不依赖当前工作目录
+│   ├── interface/           # 导出 ModalitySpec
+│   │   └── modality.py      # ModalitySpec + 各模态 tokenizer（lowdim / image / set）→ token 序列与 padding mask
+│   ├── policies/diffusion/  # 导出 TransformerDiffusionPolicy、EMA
+│   │   ├── policy.py        # TransformerDiffusionPolicy（compute_loss / predict_action）、EMA、AdamW 分组
+│   │   ├── transformer.py   # 去噪器 ε_θ：编码器（观测自注意力）+ 解码器（动作自注意力、对观测交叉注意力）
+│   │   ├── scheduler.py     # 余弦 DDPM 调度（训练）+ DDIM 采样（推理）
+│   │   └── unet.py          # 1D 条件 U-Net（从 mini_dp 复制，条件维度是参数）
+│   └── data/
+│       ├── libero_goal.py   # 72 维观测、四元数→6D、任务 3 切分、窗口数据集
+│       ├── pusht.py         # Push-T zarr 数据集（回合边缘重复首/末帧填充）
+│       └── normalizer.py    # 按键 MinMax 到 [-1, 1]，随 state_dict 保存
 ├── scripts/
 │   ├── extract_states.py    # 回放原始示教，提取物体/设施/本体状态
-│   └── analyze_states.py    # 数据统计（回合长度、物体位移、倾斜角、设施关节）
-├── test/                # 探索与验证脚本
-├── data/                # 不进 git
+│   ├── analyze_states.py    # 数据统计（回合长度、物体位移、倾斜角、设施关节）
+│   ├── train_pusht.py       # Push-T 训练（warm-up + 余弦学习率、EMA、梯度裁剪、可选环境评估）
+│   └── eval_ckpt.py         # 用更多回合单独评估 Push-T checkpoint（从同目录导入 train_pusht）
+├── tests/                   # 单元测试：python tests/<文件>.py 或 pytest tests/
+│   ├── test_smoke.py                # Transformer 扩散策略（合成数据）+ Push-T 加载器
+│   ├── test_scheduler_reference.py  # 新调度器与参考实现对照（调度数组逐位一致 + 三项数学自检）
+│   └── reference/ddpm_minidp.py     # mini_dp 的 DDPM 调度器，仅作对照，不改
+├── test/                    # 探索与验证脚本（不是单元测试）
+├── runs/                    # checkpoint 与日志，不进 git
+│   └── pusht/               # Push-T 基线：kp/、img/ 的 checkpoint 与训练/评估日志（见下文"Push-T 基线"）
+├── data/                    # 不进 git
 │   ├── LIBERO-datasets/libero_goal/*.hdf5   # 原始示教（HuggingFace: yifengzhu-hf/LIBERO-datasets）
-│   └── cerebel/libero_goal_states.hdf5      # extract_states.py 的输出
-└── third_party/LIBERO/  # 官方仓库，仅作参考，不进 git
+│   ├── cerebel/libero_goal_states.hdf5      # extract_states.py 的输出
+│   └── pusht/pusht/pusht_cchi_v7_replay.zarr  # Push-T 示教（Diffusion Policy 发布的数据）
+└── third_party/             # 官方仓库，仅作参考，不进 git：LIBERO、diffusion_policy（Push-T 环境评估时加入 PYTHONPATH）
 ```
 
 ## 数据流水线
@@ -63,7 +81,7 @@ cerebel/
 hf download yifengzhu-hf/LIBERO-datasets --repo-type dataset --include "libero_goal/*" --local-dir data/LIBERO-datasets
 python scripts/extract_states.py      # 约 500 条示教，逐帧 set_init_state 后读取状态
 python scripts/analyze_states.py
-python -m cerebel.data                # 数据集自检
+python -m cerebel.data.libero_goal    # 数据集自检
 ```
 
 LIBERO 官方下载脚本里的 utexas Box 链接已失效，必须用 HuggingFace 镜像。
@@ -88,7 +106,7 @@ LIBERO 官方下载脚本里的 utexas Box 链接已失效，必须用 HuggingFa
 - 刚体位置是坐标系原点（柜子的各刚体都在同一点），**语义位置要用标记点**。
 - 四元数为 **xyzw** 顺序（robosuite 约定）。
 
-## 72 维观测布局（`data.build_obs`）
+## 72 维观测布局（`data.libero_goal.build_obs`）
 
 | 下标 | 内容 |
 |---|---|
@@ -112,6 +130,26 @@ LIBERO 官方下载脚本里的 utexas Box 链接已失效，必须用 HuggingFa
 
 结果：**11 条原子指令、550 个片段、59878 个训练窗口**。注意"开上抽屉"（2585 个窗口，约 59 步）比"开中抽屉"（6677 个窗口，约 141 步）短得多，两者示教风格差异大。
 
+## Push-T 基线（Transformer 扩散策略）
+
+`policies/diffusion` 的 Transformer 扩散策略在 Push-T 上的验证结果（合并进 `src/` 之前在 sandbox 中训练）。
+用 `scripts/eval_ckpt.py` 评估 EMA 权重，每个 checkpoint **200 回合**（环境种子 100000~100199，采样种子默认 0）；
+env = 每回合最大覆盖率的均值，成功率 ± 标准误 √(p(1-p)/n)。checkpoint 与日志在 `runs/pusht/`（不进 git）。
+
+| 观测 | checkpoint | env | 成功率 |
+|---|---|---|---|
+| 关键点（9 个，set）+ agent_pos | `kp/ep0175` | 0.792 | 31.5% ± 3.3% |
+| | `kp/ep0275` | 0.755 | 28.5% ± 3.2% |
+| | `kp/ep0300` | 0.752 | 25.0% ± 3.1% |
+| 图像 96×96 + agent_pos | `img/ep0200` | 0.908 | 45.5% ± 3.5% |
+| | `img/ep0275` | 0.910 | 52.0% ± 3.5% |
+| | `img/ep0300` | 0.896 | 55.5% ± 3.5% |
+
+- 两个版本训练设置相同：300 epoch、batch 64、lr 1e-4（warm-up 1000 步 + 余弦衰减）、d=256、编码器 2 层 / 解码器 6 层、
+  dropout 0.1、T=16 / To=2 / Ta=8、DDIM 10 步；图像版本开了 bf16（`--amp`），关键点版本没有。
+- 合并进 `src/` 后用新包重跑 `kp/ep0300` 的 200 回合评估，结果完全一致（0.752 / 25.0%）。
+- `runs/pusht/pusht_tdp/` 是更早一次图像训练，67 个 epoch 后中断，不是基线。
+
 ## 来自 mini_dp 的经验（同样适用于本项目）
 
 - 不用训练 loss 选模型，看评估成功率（mini_dp 中 loss 持续下降但成功率约 2 万步后饱和）。
@@ -124,8 +162,8 @@ LIBERO 官方下载脚本里的 utexas Box 链接已失效，必须用 HuggingFa
 
 - 注释和 docstring 用中文，关键公式写在 docstring 里。
 - 每个模块提供 `if __name__ == "__main__":` 自检。
-- 原始数据只存原始量（四元数等），表示转换放在 `data.py`，方便更换表示而无需重新回放。
-- `data/`、`outputs*/`、`third_party/`、`*.log` 不进 git。
+- 原始数据只存原始量（四元数等），表示转换放在 `data/libero_goal.py`，方便更换表示而无需重新回放。
+- `data/`、`outputs*/`、`runs/`、`third_party/`、`*.log`、`*.pt` 不进 git。
 
 ## 当前进度与下一步
 

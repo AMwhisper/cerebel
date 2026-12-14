@@ -1,5 +1,5 @@
 # 数据与第三方代码
-data/
+/data/
 third_party/
 
 # 实验输出与日志

@@ -61,14 +61,14 @@ hf download yifengzhu-hf/LIBERO-datasets --repo-type dataset --include "libero_g
 
 python scripts/extract_states.py   # replay ~500 demos frame by frame and extract object/fixture/robot state
 python scripts/analyze_states.py   # statistics: episode length, object displacement, tilt, fixture joints
-python -m cerebel.data             # dataset self-check
+python -m cerebel.data.libero_goal # dataset self-check
 ```
 
 The raw LIBERO hdf5 files **do not contain object poses**, only images and robot state. Object and fixture state has to be recovered by replaying the 79-dim simulator `states` with `set_init_state` at every frame (open-loop replay of actions accumulates error). The correct training pair is `states[t]` ↔ `actions[t]`; the end-effector consistency error after re-alignment is 0.47–0.76 mm across all 10 tasks.
 
 ## Observation and actions
 
-The 72-dim observation (`cerebel.data.build_obs`) uses one uniform format for every object:
+The 72-dim observation (`cerebel.data.libero_goal.build_obs`) uses one uniform format for every object:
 
 | Index | Content |
 |---|---|
@@ -95,16 +95,27 @@ Result: **11 atomic instructions, 550 segments, 59,878 training windows.**
 cerebel/
 ├── pyproject.toml
 ├── src/cerebel/
-│   ├── config.py        # hyperparameters; data paths are relative to the project root
-│   ├── data.py          # 72-dim observation, quaternion → 6D, task-3 split, windowed dataset
-│   ├── scheduler.py     # DDPM scheduler
-│   └── model.py         # 1D conditional U-Net
+│   ├── config.py              # hyperparameters; data paths are relative to the project root
+│   ├── interface/modality.py  # ModalitySpec: any sensor modality → tokens
+│   ├── policies/diffusion/
+│   │   ├── policy.py          # Transformer diffusion policy, EMA
+│   │   ├── transformer.py     # Transformer denoiser
+│   │   ├── scheduler.py       # cosine DDPM schedule (training) + DDIM sampler (inference)
+│   │   └── unet.py            # 1D conditional U-Net
+│   └── data/
+│       ├── libero_goal.py     # 72-dim observation, quaternion → 6D, task-3 split, windowed dataset
+│       ├── pusht.py           # Push-T dataset
+│       └── normalizer.py      # per-key min-max normalizer
 ├── scripts/
-│   ├── extract_states.py    # replay raw demos and extract object/fixture/robot state
-│   └── analyze_states.py    # data statistics
-├── test/                # exploration and verification scripts
-├── data/                # not tracked by git
-└── third_party/LIBERO/  # official repo, reference only, not tracked by git
+│   ├── extract_states.py      # replay raw demos and extract object/fixture/robot state
+│   ├── analyze_states.py      # data statistics
+│   ├── train_pusht.py         # train the Transformer diffusion policy on Push-T
+│   └── eval_ckpt.py           # evaluate Push-T checkpoints over many episodes
+├── tests/                     # unit tests: python tests/<file>.py
+├── test/                      # exploration and verification scripts
+├── runs/                      # checkpoints and logs, not tracked by git (runs/pusht/: Push-T baseline)
+├── data/                      # not tracked by git
+└── third_party/               # LIBERO and diffusion_policy official repos, reference only, not tracked by git
 ```
 
 ## Planned experiments

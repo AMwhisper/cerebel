@@ -5,7 +5,7 @@
   2. 任务切分：任务 3 "打开上层抽屉并把碗放进去" 是复合任务，在抽屉打开的那一刻切成两条原子指令
   3. 窗口切分：和 mini_dp 一样，切成（2 帧观测，16 步动作）的窗口，每个样本附带指令编号
 
-运行 `python data.py` 会打印统计信息并做几项检查。
+运行 `python -m cerebel.data.libero_goal` 会打印统计信息并做几项检查。
 """
 import h5py
 import numpy as np
@@ -180,7 +180,7 @@ class CerebelDataset(Dataset):
 
 
 # ======================================================================
-# 检查：python data.py
+# 检查：python -m cerebel.data.libero_goal
 # ======================================================================
 if __name__ == "__main__":
     cfg = Config()

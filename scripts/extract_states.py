@@ -18,7 +18,7 @@
     <任务名>/demo_k/eef_pos             [T, 3]       末端位置
     <任务名>/demo_k/eef_quat            [T, 4]       末端朝向（四元数，xyzw）
     <任务名>/demo_k/gripper_qpos        [T, 2]       两根手指的位置
-不做任何归一化或表示转换（比如四元数 → 6D），这些留给训练时的 data.py 决定。
+不做任何归一化或表示转换（比如四元数 → 6D），这些留给训练时的 data/libero_goal.py 决定。
 """
 import argparse
 import os

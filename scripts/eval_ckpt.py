@@ -1,17 +1,17 @@
 """用更多回合单独评估训练好的 checkpoint，结果比训练中的 20 回合可靠得多。
 
-用法（在 transformer_dp 根目录下）：
+用法（在项目根目录下）：
     PYTHONPATH=~/cerebel/third_party/diffusion_policy \
-    python eval_ckpt.py --zarr "$ZARR" --ckpt runs/kp/ep0075.pt runs/kp/ep0100.pt --episodes 200
+    python scripts/eval_ckpt.py --zarr "$ZARR" --ckpt runs/pusht/kp/ep0075.pt runs/pusht/kp/ep0100.pt --episodes 200
 
-可以一次传入多个 checkpoint，也可以用通配符，如 --ckpt runs/kp/ep*.pt
+可以一次传入多个 checkpoint，也可以用通配符，如 --ckpt runs/pusht/kp/ep*.pt
 """
 import argparse, types                                              # 命令行参数、把字典变成属性对象
 import numpy as np                                                  # 数值计算
 import torch                                                        # 张量与加载 checkpoint
-import train_pusht as tp                                            # 复用训练脚本里的 SPECS 和 eval_env，保证评估方式完全一致
-from transformer_dp import TransformerDiffusionPolicy               # 策略网络
-from transformer_dp.pusht_dataset import PushTDataset               # 用于重建归一化器的结构
+import train_pusht as tp                                            # 同目录的训练脚本：复用 SPECS 和 eval_env，保证评估方式完全一致
+from cerebel.policies.diffusion import TransformerDiffusionPolicy   # 策略网络
+from cerebel.data.pusht import PushTDataset                         # 用于重建归一化器的结构
 
 
 def load_policy(path, zarr, dev):                                   # 按 checkpoint 里记录的超参数重建策略

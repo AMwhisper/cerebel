@@ -6,7 +6,7 @@
     k = K-1   → 几乎是纯噪声
     数组 alphas_cumprod[k] 就是推导里的 ᾱ_{k+1}。
 
-运行 `python scheduler.py` 会执行三项数学自检。
+运行 `python tests/reference/ddpm_minidp.py` 会执行三项数学自检。
 """
 import math
 
@@ -102,7 +102,7 @@ class DDPMScheduler:
 
 
 # ======================================================================
-# 自检：python scheduler.py
+# 自检：python tests/reference/ddpm_minidp.py
 # ======================================================================
 if __name__ == "__main__":
     torch.manual_seed(0)

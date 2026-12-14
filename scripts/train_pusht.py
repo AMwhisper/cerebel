@@ -1,15 +1,16 @@
 """Train the Transformer Diffusion Policy on Push-T.
 
 Examples:
-    python train_pusht.py --zarr data/pusht/pusht_cchi_v7_replay.zarr --obs image,agent_pos
-    python train_pusht.py --zarr ... --obs keypoint,agent_pos        # same network, different sensors
-    python train_pusht.py --zarr ... --obs image,agent_pos --eval_every 50   # needs the diffusion_policy repo on PYTHONPATH
+    python scripts/train_pusht.py --zarr data/pusht/pusht/pusht_cchi_v7_replay.zarr --obs image,agent_pos
+    python scripts/train_pusht.py --zarr ... --obs keypoint,agent_pos        # same network, different sensors
+    python scripts/train_pusht.py --zarr ... --obs image,agent_pos --eval_every 50   # needs the diffusion_policy repo on PYTHONPATH
 """
 import argparse, math, os, time, collections                       # stdlib helpers
 import numpy as np                                                  # arrays
 import torch                                                        # tensors
-from transformer_dp import ModalitySpec, TransformerDiffusionPolicy, EMA  # our policy
-from transformer_dp.pusht_dataset import PushTDataset               # Push-T loader
+from cerebel.interface import ModalitySpec                          # sensor interface
+from cerebel.policies.diffusion import TransformerDiffusionPolicy, EMA  # our policy
+from cerebel.data.pusht import PushTDataset                         # Push-T loader
 
 SPECS = {                                                           # every modality Push-T can offer
     "image": ModalitySpec("image", "image", (3, 96, 96), grid=4, crop=(84, 84)),  # 16 tokens per frame
