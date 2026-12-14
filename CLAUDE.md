@@ -251,7 +251,7 @@ nohup python -u scripts/train_libero.py --out runs/libero/names --object_names >
 python -u scripts/train_libero.py --out runs/libero/noise5mm --state_noise 0.005                                 # 位置加 5 毫米噪声
 ```
 
-`runs/libero/{base,names}_v1_fixed_placement/` 是用 v1 数据（设施摆放错误）训练到第 57 个 epoch 后停止的两组，不是基线。
+`runs/libero/{base,names}_v1_fixed_placement/` 是用 v1 数据（设施摆放错误）训练、完成 58 个 epoch 后停止的两组，不是基线；它们的原始日志被误覆盖，`runs/libero/*_v1_fixed_placement.log` 是从 checkpoint 里的验证 loss 重建的摘要。
 
 - 默认超参数与 Push-T 相同（batch 64、lr 1e-4、warm-up 1000 + 余弦、d=256、编码器 2 / 解码器 6、dropout 0.1、
   T=16 / To=2 / Ta=8、DDIM 10），`--epochs 100`、`--seed 0`；8.90M 参数（`--object_names` 9.17M）；
