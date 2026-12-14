@@ -10,7 +10,6 @@
   - 评估的裁判（仿真真值）
   - 运行时的完成判断（暂时代替以后的视觉判断，对应对照实验里的"真值"那一档）
 """
-import collections
 import os
 import re
 
@@ -19,7 +18,7 @@ from libero.libero import benchmark, get_libero_path
 from libero.libero.envs import OffScreenRenderEnv
 from libero.libero.envs.bddl_utils import robosuite_parse_problem
 
-from cerebel.data.libero_goal import COMPOSITE_TASK, SPLIT_INSTRUCTIONS, build_obs, stack_states, token_obs
+from cerebel.data.libero_goal import COMPOSITE_TASK, SPLIT_INSTRUCTIONS, ObsHistory  # noqa: F401（ObsHistory 在 data 里定义，这里保留旧的导入路径）
 
 # 顺序必须与 extract_states.py 和 data/libero_goal.py 完全一致
 OBJECTS = ["akita_black_bowl_1", "cream_cheese_1", "wine_bottle_1", "plate_1"]
@@ -58,25 +57,6 @@ def read_state(env, obs):
         "eef_quat": obs["robot0_eef_quat"].copy(),
         "gripper_qpos": obs["robot0_gripper_qpos"].copy(),
     }
-
-
-class ObsHistory:
-    """评估时的观测历史：最近 To 帧 read_state() 的原始状态。
-
-    开始时用第一帧填满，与数据集在片段开头"重复首帧"的填充方式一致。
-    obs() 走的是训练数据同一条路径：stack_states → build_obs（72 维）→ token_obs（模态字典），
-    tests/test_libero_eval_obs.py 验证两者逐位相同。
-    """
-
-    def __init__(self, first, n_obs_steps):
-        self.frames = collections.deque([first] * n_obs_steps, maxlen=n_obs_steps)
-
-    def push(self, state):
-        self.frames.append(state)
-
-    def obs(self, instr_vec, name_emb, cfg):
-        """→ {模态名: [To, ...]}，与 LiberoGoalTokenDataset 的样本格式相同（未加 batch 维）。"""
-        return token_obs(build_obs(stack_states(self.frames)), instr_vec, name_emb, cfg)
 
 
 def fixture_placement_from_xml(model_xml, root_bodies):

@@ -11,6 +11,8 @@
 
 运行 `python -m cerebel.data.libero_goal` 会打印统计信息并做几项检查。
 """
+import collections
+
 import h5py
 import numpy as np
 import torch
@@ -272,6 +274,25 @@ def token_obs(obs72, instr_vec, name_emb, cfg: Config):
 def stack_states(frames):
     """read_state() 返回的若干帧原始状态（字典的列表）→ {键: [T, ...]}，可直接交给 build_obs。"""
     return {k: np.stack([f[k] for f in frames]) for k in RAW_KEYS}
+
+
+class ObsHistory:
+    """评估时的观测历史：最近 To 帧 read_state() 的原始状态。
+
+    开始时用第一帧填满，与数据集在片段开头"重复首帧"的填充方式一致。
+    obs() 走的是训练数据同一条路径：stack_states → build_obs（72 维）→ token_obs（模态字典），
+    tests/test_libero_eval_obs.py 验证两者逐位相同。
+    """
+
+    def __init__(self, first, n_obs_steps):
+        self.frames = collections.deque([first] * n_obs_steps, maxlen=n_obs_steps)
+
+    def push(self, state):
+        self.frames.append(state)
+
+    def obs(self, instr_vec, name_emb, cfg):
+        """→ {模态名: [To, ...]}，与 LiberoGoalTokenDataset 的样本格式相同（未加 batch 维）。"""
+        return token_obs(build_obs(stack_states(self.frames)), instr_vec, name_emb, cfg)
 
 
 def split_by_demo(segments, n_val=2, seed=42):
