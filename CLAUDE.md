@@ -73,6 +73,7 @@ cerebel/
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_chain.py         # 任务链评估：写死的上层给出两条指令（任务 3、C1~C3），中间层依次执行；stalled 处理、前置条件监控、起始区域移位、done 消抖、诊断用观测变换、逐回合对照
 │   ├── compute_start_regions.py  # 每条指令的起始区域（训练片段第一帧的末端位置与朝向）→ start_regions.json
+│   ├── augment_fixtures.py  # A′ 反事实增强：只改示教里没动过的设施关节，逐帧设状态重读，检查接触与目标谓词
 │   ├── train_pusht.py       # Push-T 训练（warm-up + 余弦学习率、EMA、梯度裁剪、可选环境评估）
 │   └── eval_ckpt.py         # 用更多回合单独评估 Push-T checkpoint（从同目录导入 train_pusht）
 ├── tests/                   # 单元测试：python tests/<文件>.py 或 pytest tests/
@@ -80,6 +81,7 @@ cerebel/
 │   ├── test_scheduler_reference.py  # 新调度器与参考实现对照（调度数组逐位一致 + 三项数学自检）
 │   ├── test_libero_token.py         # LIBERO token 接口：置换不变、过拟合、指令向量、划分、噪声、名字、归一化
 │   ├── test_libero_eval_obs.py      # 评估路径的观测与数据集样本逐位相同（逐帧回放验证集，需要 LIBERO 环境）
+│   ├── test_augment_fixtures.py     # A′ 增强：不改时逐位相同、XML 独立核对、完整重读、三种拒绝、旋钮变体接收
 │   └── reference/ddpm_minidp.py     # mini_dp 的 DDPM 调度器，仅作对照，不改
 ├── test/                    # 探索与验证脚本（不是单元测试）
 ├── runs/                    # checkpoint 与日志，不进 git
@@ -91,6 +93,7 @@ cerebel/
 │   ├── cerebel/libero_goal_states_v1_fixed_placement.hdf5  # 旧数据（设施摆放错误，见下文），仅作对照
 │   ├── cerebel/instruction_embeddings.pt    # encode_instructions.py 的输出
 │   ├── cerebel/start_regions.json           # compute_start_regions.py 的输出（runtime 的起始区域检查与移位用）
+│   ├── cerebel/libero_goal_states_aug.hdf5  # augment_fixtures.py 的输出（只有训练集片段的变体）+ 同名 _stats.json
 │   └── pusht/pusht/pusht_cchi_v7_replay.zarr  # Push-T 示教（Diffusion Policy 发布的数据）
 └── third_party/             # 官方仓库，仅作参考，不进 git：LIBERO、diffusion_policy（Push-T 环境评估时加入 PYTHONPATH）
 ```
@@ -105,6 +108,7 @@ python scripts/compute_split_points.py  # 任务 3 切分点 → libero_goal_sta
 python scripts/check_libero_scene.py  # 场景适配检查（--skip_basic 跳过检查 1、2）
 python scripts/encode_instructions.py # CLIP 指令 / 改写 / 元素名字编码
 python scripts/compute_start_regions.py  # 每条指令的起始区域 → start_regions.json（只用训练集片段）
+python -u scripts/augment_fixtures.py    # A′ 反事实增强 → libero_goal_states_aug.hdf5（只用训练集片段，约 2 分钟）
 python scripts/analyze_states.py
 python -m cerebel.data.libero_goal    # 数据集自检（含 token 接口）
 ```
@@ -255,6 +259,7 @@ mkdir -p runs/libero
 nohup python -u scripts/train_libero.py --out runs/libero/base > runs/libero/base.log 2>&1 &                    # 基线：不加名字
 nohup python -u scripts/train_libero.py --out runs/libero/names --object_names > runs/libero/names.log 2>&1 &    # 对照：加物体名字
 python -u scripts/train_libero.py --out runs/libero/noise5mm --state_noise 0.005                                 # 位置加 5 毫米噪声
+nohup python -u scripts/train_libero.py --out runs/libero/names_aug --object_names --aug data/cerebel/libero_goal_states_aug.hdf5 > runs/libero/names_aug.log 2>&1 &   # A′ 反事实增强
 ```
 
 `runs/libero/{base,names}_v1_fixed_placement/` 是用 v1 数据（设施摆放错误）训练、完成 58 个 epoch 后停止的两组，不是基线；它们的原始日志被误覆盖，`runs/libero/*_v1_fixed_placement.log` 是从 checkpoint 里的验证 loss 重建的摘要。
@@ -269,6 +274,15 @@ python -u scripts/train_libero.py --out runs/libero/noise5mm --state_noise 0.005
 - 验证 loss 按指令分别统计，固定随机种子（每个 epoch 同样的扩散噪声和步数，曲线之间可比）；
   每个 epoch 打印总体均值、11 条指令的平均值和最差 3 条（`#编号`，编号表在日志开头）。
 - **这一版没有环境评估**，验证 loss 只用来确认训练正常。
+- **`--aug <变体文件>`（A′，默认不用）**：`LiberoGoalTokenDataset(aug_path=...)` 只对训练集生效。每次取样本时，从该窗口所属片段的
+  原片段和它的 K 个变体里均匀随机挑一个（`torch.randint`，每个 DataLoader worker 不同），取同一位置的窗口；动作永远来自原片段。
+  数据集长度、窗口、训练步数与不加增强时完全相同，变体不拼进数据集；验证集只用原片段，验证 loss 与基线直接可比。
+  变体观测 = 原片段原始量换上变体的 `site_pos`、`fixture_qpos` 再走 `build_obs`（`variant_obs`）；`load_variants` 按（任务, 示教, 起点）
+  对上训练集片段，划分参数必须与数据集相同，对不上就报错（不会混进验证示教）。不给 `aug_path` 时不消耗随机数，样本与之前逐位相同。
+  - 1969 个变体，526/528 个训练片段有变体（每个 0~6 个），按窗口平均取到原片段的概率 0.23。
+  - 归一化统计量包含变体，但变体的取值都在原数据范围内，10 个归一化缓冲区与不加增强时完全相同。
+  - 冒烟（各 1 个 epoch，`--object_names`）：不加增强时第 0 个 epoch 与 `runs/libero/names` 基线的第 0 个 epoch 逐字相同
+    （train 0.3408，val 0.1179）；加增强 train 0.3416，val 0.1186；速度相同（两组同时跑约 15 秒 / epoch）。
 
 ### 测试结果（`tests/test_libero_token.py`）
 
@@ -343,10 +357,11 @@ python -u scripts/run_chain.py --on_stall retry    # 最早的一版：stalled �
 python -u scripts/run_chain.py --chain C1 --reposition   # 组合任务 C1 / C2 / C3；切换指令时不在起始区域就先移位
 python -u scripts/run_chain.py --done_hold 1             # 关掉 done 消抖（谓词第一次成立就交接）
 python -u scripts/run_chain.py --chain C2 --reposition --zero_knob   # 诊断：放碗时策略看到的炉灶旋钮置 0
+python -u scripts/run_chain.py --chain C1 --reposition --reset_unmoved   # 诊断：每条指令训练中没动过的关节，策略看到训练值
 python -u scripts/run_chain.py ... --compare_to <另一次的 results.json>   # 逐回合对照
 ```
 
-默认输出目录 `<ckpt 目录>/chain[_C1]_<名字>_n<回合>_s<种子>_<report|retry>[_precond][_repo][_hold<N>][_zeroknob]/`
+默认输出目录 `<ckpt 目录>/chain[_C1]_<名字>_n<回合>_s<种子>_<report|retry>[_precond][_repo][_hold<N>][_zeroknob][_resetunmoved]/`
 （`_hold<N>` 只在 N ≠ 1 时出现），已有 `results.json` 时拒绝覆盖。
 **默认：stalled 只报告（report-only）；`run_chain.py` 的 done 消抖默认 10 步（`runtime` 库默认 1）；
 前置条件监控（`--preconditions`）与移位（`--reposition`）保留，默认关闭。**
@@ -536,6 +551,90 @@ python -u scripts/run_chain.py ... --compare_to <另一次的 results.json>   # 
   失败的 2 个回合（ep 35、39）都是超时。这是诊断，不是修复：策略依赖一个与"放碗"无关的设施状态，
   训练里没见过的组合（炉灶开着时放碗）就会失效。这与"方案 A（给全部物体）vs 方案 B（只给相关槽位）"直接相关。
 
+**没动过的关节换成训练值（`--reset_unmoved`，`--zero_knob` 的推广）**：启动时从训练片段（与训练相同的划分）算出每条指令
+"从来没动过的关节"——每个训练片段里变化范围都小于 5 毫米（滑动关节）/ 0.05 弧度（转动关节，类型从 MuJoCo 模型读）——
+以及它们在训练数据里的取值（所有帧的均值）；执行该指令时策略看到的这些关节换成训练值，完成判断与评估仍用真实状态。
+不针对具体关节，规则完全来自数据。结果在 `runs/libero/names/chain_C{1,2}_ep0100_n50_s0_report_repo_resetunmoved/`（日志同名 `.log`），
+`--reposition --done_hold 1`，与不加诊断的同设置对比：
+
+| 组合 | 被换的关节（阶段 2 的指令） | 不换：整条链 / 阶段 2 | 换成训练值：整条链 / 阶段 2 | 单独评估之积 |
+|---|---|---|---|---|
+| C1 打开中层抽屉 → 打开炉灶 | 三个抽屉（中层抽屉此时是拉开的） | 40/50 / 40/47 | **48/50 = 96.0%** / **48/48** | 92.1% |
+| C2 打开炉灶 → 把碗放到炉灶上 | 三个抽屉 + 旋钮（旋钮此时是开的） | 1/50 / 1/49 | **47/50 = 94.0%** / **47/49** | 98.0% |
+
+- **问题是系统性的，不是 C2 独有**：训练数据里除了"把碗放进上层抽屉"（上层抽屉开着），所有片段第一帧的 4 个设施关节都是 0，
+  而且非目标关节在片段内几乎不动。任何改变了设施的技能后面接别的技能，后一个技能都会看到没见过的设施状态。
+  C1 阶段 2 原来的 85%（单独评估 98%）也是这个原因：看到中层抽屉开着。
+- C2 与 `--zero_knob` 的结果 50/50 逐回合相同（两个阶段都没动抽屉，抽屉的真实值就是 0）。
+- C1 阶段 1 不再与单独评估逐回合相同（28/50）："打开中层抽屉"的训练数据里上层抽屉最多被碰动 1.7 毫米，训练值是均值 0.39 毫米，
+  与真实值的微小差别让扩散采样走了不同的轨迹；阶段 1 48/50（单独评估 47/50，失败回合 ep 11、40 两边都有）。
+- 这仍是诊断：真实系统里"没动过的关节"是训练集的统计，换值等于让策略忽略这些关节的真实状态。正式修复见"下一步"里的 A′
+  （逐帧设状态生成反事实数据，让策略自己学会不依赖无关状态）。
+
+### 相关性的粒度（3b 设计"相关物体列表"接口时要用）
+
+从 MuJoCo 运动链（标记点 → 所在刚体 → 链上的关节；关节 → 所在刚体 → 根刚体）可以统一推出"谓词参数 → 相关 token"，不用手写表。
+这与 LIBERO 自己判断 open 时用的 `object_sites_dict[区域].joints` 一致。
+
+| 谓词参数 | 相关 token |
+|---|---|
+| 可动物体（如 `akita_black_bowl_1`） | 该物体 |
+| 区域 / 标记点（如 `flat_stove_1_cook_region`） | 该标记点 + 它运动链上的关节 |
+| 整个设施（如 `flat_stove_1`） | 根刚体是它的全部标记点与关节 |
+
+- 抽屉区域的运动链上正好是各自的抽屉关节；`flat_stove_1_cook_region` 挂在 `flat_stove_1_burner` 上，链上没有关节；
+  旋钮关节 `flat_stove_1_button` 在另一个刚体 `flat_stove_1_button` 上。
+- **粒度必须是部件级**：按上表，"把碗放到炉灶上"`on(碗, flat_stove_1_cook_region)` 的相关 token 是 {碗, cook_region}，旋钮不在里面；
+  如果上层只给到整个设施（"炉灶"），旋钮就算相关，C2 的问题不会消失。BDDL 的参数恰好是部件级，
+  所以"用 BDDL 模拟完美上层"比大模型自然给出的列表更精确——3b 的接口必须允许部件级（区域、标记点、关节）。
+- 缺口："把盘子推到炉灶前"的目标 `main_table_stove_front_region` 是桌面上的区域，不在 7 个标记点里，这条指令的目标在观测中不存在。
+- 两个同类物体都相关时（"把奶酪放进碗里"），相关性列表本身分不清角色，仍需要名字或角色标签。
+
+### 反事实数据增强（A′，`scripts/augment_fixtures.py`）
+
+目的：让策略自己不依赖与任务无关的设施状态（`--reset_unmoved` 只是诊断）。不开环重放动作（已验证会累积误差），而是逐帧设状态：
+- 对每个训练片段，找出片段内变化小于 5 毫米（滑动关节）/ 0.05 弧度（转动关节）的设施关节；在数据集里该关节出现过的范围内
+  均匀抽 2 个新值（整个片段用同一个值，**每个变体只改一个关节**）。下层抽屉在所有示教里只动过 1.7 毫米，没有可抽的值，不增强。
+- 先恢复示教的设施摆放，再逐帧：设原状态、记录与"被改关节带动的刚体"接触的机器人 / 物体；改关节（qpos = 新值，qvel = 0）、
+  forward、再记录接触，读标记点与设施关节。
+- 拒绝条件（主原因按此优先级）：**原有支撑接触**（原始帧里任何物体或机器人碰着被改的刚体——改了会悬空或穿透）、
+  **新增接触**（改后撞上机器人或物体）、**目标谓词**（改后片段第一帧目标为真，或片段结束时为假）。
+- 变体只存 `site_pos`、`fixture_qpos`，其余字段和动作取原片段（被改关节只带动设施自己的刚体，与它接触的样本都已拒绝）。
+- 所有 geom 的 margin 为 0，接触表里的都是真接触；判断"接触"不另设阈值。
+
+**测试**（`tests/test_augment_fixtures.py`，6 项通过）：不改关节时与原提取逐位相同；改中层抽屉后标记点与 `verify_extraction.py`
+只用 XML 文本算的位置差 0.0000 毫米，且只有中层抽屉区域移动；走 LIBERO `set_state` + `read_state` 完整重读，物体 / 末端 / 夹爪与原片段、
+标记点 / 设施关节与变体都逐位相同；碗在抽屉里时改抽屉 → 原有支撑接触；构造"抽屉拉开会撞上碗" → 新增接触；
+"打开中层抽屉"里把中层抽屉改成关着 → 目标谓词；放碗片段改旋钮 → 接收。
+
+**结果**（528 个训练片段，2 分钟，日志 `runs/libero/augment_fixtures.log`，统计 `data/cerebel/libero_goal_states_aug_stats.json`）：
+接收 1969/2772 = 71.0%，共 1969 个变体，每个片段 2~6 个（平均 3.74）。拒绝的主原因：新增接触 739、原有支撑接触 64、目标谓词 0；
+接触对象：机器人 711、碗 232、酒瓶 74、奶酪 23。每条指令 × 每个关节（接收 / 尝试；"动过" = 该片段里这个关节被动过，不增强）：
+
+| # | 指令 | 上层抽屉 | 中层抽屉 | 旋钮 |
+|---|---|---|---|---|
+| 0 | 打开中层抽屉 | 2/96，最大拉开 1 厘米 | 动过 | 96/96 |
+| 1 | 把碗放到炉灶上 | 66/96，最大拉开 10 厘米 | 66/96，最大拉开 10 厘米 | 96/96 |
+| 2 | 把酒瓶放到柜顶 | 22/94，最大拉开 14 厘米 | 89/94，最大拉开 16 厘米 | 94/94 |
+| 3 | 打开上层抽屉 | 动过 | 96/96，最大拉开 16 厘米 | 96/96 |
+| 4 | 把碗放进上层抽屉 | 动过 | 76/96，最大拉开 15 厘米 | 96/96 |
+| 5 | 把碗放到柜顶 | 38/96，最大拉开 8 厘米 | 51/96，最大拉开 13 厘米 | 96/96 |
+| 6 | 把盘子推到炉灶前 | 14/96，最大拉开 3 厘米 | 8/96，最大拉开 2 厘米 | 96/96 |
+| 7 | 把奶酪放进碗里 | 22/96，最大拉开 8 厘米 | 30/96，最大拉开 10 厘米 | 96/96 |
+| 8 | 打开炉灶 | 96/96，最大拉开 16 厘米 | 96/96，最大拉开 16 厘米 | 动过 |
+| 9 | 把碗放到盘子上 | 30/94，最大拉开 7 厘米 | 30/94，最大拉开 5 厘米 | 94/94 |
+| 10 | 把酒瓶放到酒架上 | 88/96，最大拉开 16 厘米 | 93/96，最大拉开 16 厘米 | 96/96 |
+
+- **旋钮在所有没动它的指令里 100% 接收**（旋钮小，不在任何轨迹上）。
+- **抽屉大开的变体只在不经过柜子的指令里被接收**：机械臂要经过柜子附近的指令，拉开的抽屉会撞上手臂，接收的最大拉开量只有 2~13 厘米
+  （上表）；"打开中层抽屉"里改上层抽屉几乎全被拒绝（2/96：手臂碰着上层抽屉，或拉开的上层抽屉挡住手臂）。
+  这是 A′ 的固有局限：同一组动作在抽屉大开时做不出来，需要新示教或由上层先关抽屉。
+- 诊断用到的两种情况都有覆盖：C1 第二步（打开炉灶，中层抽屉拉开）——"打开炉灶 × 中层抽屉"96/96，其中 19% 拉开 ≥ 14 厘米；
+  C2 第二步（把碗放到炉灶上，炉灶开着）——"把碗放到炉灶上 × 旋钮"96/96，其中 24% ≥ 0.7 弧度。
+- 2 个片段因原片段本身不满足目标谓词而跳过（`put_the_wine_bottle_on_top_of_the_cabinet/demo_22`、`put_the_bowl_on_the_plate/demo_49`）：
+  states 只存到最后一个动作之前，这两条示教的目标在执行完最后一个动作后才成立（已逐条验证）。
+- 局限：每个变体只改一个关节，多个设施同时不在默认状态的组合不在增强数据里。
+
 ## Push-T 基线（Transformer 扩散策略）
 
 `policies/diffusion` 的 Transformer 扩散策略在 Push-T 上的验证结果（合并进 `src/` 之前在 sandbox 中训练）。
@@ -599,7 +698,11 @@ env = 每回合最大覆盖率的均值，成功率 ± 标准误 √(p(1-p)/n)�
 - [x] 3a 任意两个原子技能串联：起始区域、移位（`--reposition`）、C1~C3。不移位时阶段 2 全部失败；移位后 C1 80%、C3 34%、C2 2%
 - [x] C2：炉灶旋钮的状态是阶段 2 失败的原因（只把策略看到的旋钮置 0，1/50 → 47/50）
 - [x] 放置类技能的交接时机：done 消抖 10 步（`run_chain.py` 默认），C3 34% → 58%，任务 3 无影响
-- [ ] 策略依赖与任务无关的设施状态（C2 的旋钮）：方案 B（只给相关槽位）、或训练时让无关状态多样化
+- [x] 诊断推广（`--reset_unmoved`）：没动过的关节换成训练值后 C1 阶段 2 40/47 → 48/48，C2 1/49 → 47/49；问题是系统性的
+- [x] A′ 阶段 1：增强脚本与测试（接收 71%，1969 个变体，见"反事实数据增强"）
+- [x] A′ 阶段 2：接入训练（`--aug`；每次从原片段与它的变体里均匀挑一个；验证集只用原片段），测试与冒烟训练通过
+- [ ] A′：正式训练 `runs/libero/names_aug` 并评估（单独评估、任务 3、C1~C3，`--done_hold 1` 与默认 10 两组）
+- [ ] C（相关性屏蔽）放在 A′ 之后；接口按"相关性的粒度"一节设计（部件级）
 
 ## 待做的实验（按设计原则排序）
 

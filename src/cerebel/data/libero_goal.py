@@ -26,6 +26,7 @@ SPLIT_INSTRUCTIONS = ("open the top drawer of the cabinet",
                       "put the bowl in the top drawer of the cabinet")
 TOP_DRAWER = 0          # fixture_qpos 的第 0 维是上层抽屉（顺序见 extract_states.py 的 JOINTS）
 EMBEDDINGS_PATH = ROOT / "data/cerebel/instruction_embeddings.pt"   # scripts/encode_instructions.py 的输出
+AUG_PATH = ROOT / "data/cerebel/libero_goal_states_aug.hdf5"          # scripts/augment_fixtures.py 的输出（A′ 反事实变体）
 
 # set 元素的名字（--object_names 时把名字的 CLIP 向量拼进元素）。顺序必须与 build_obs 的布局
 # （即 extract_states.py / envs/libero_goal.py 的 OBJECTS、SITES）一致。
@@ -334,6 +335,45 @@ def load_name_embeddings(path=EMBEDDINGS_PATH):
              "sites": torch.stack([names[n] for n in SITE_NAMES]).float()}, emb["model"])
 
 
+def variant_obs(raw, start, n, site_pos, fixture_qpos):
+    """一个反事实变体的 [n, 72] 观测：原片段的原始量换上变体的 site_pos、fixture_qpos，再走 build_obs。
+
+    raw：提取文件里该示教的组（或 {键: 数组} 字典）。变体只改设施关节和随之移动的标记点
+    （scripts/augment_fixtures.py 已排除任何与被改刚体接触的机器人与物体），其余原始量取原片段。
+    """
+    d = {k: raw[k][start:start + n] for k in RAW_KEYS}
+    d["site_pos"], d["fixture_qpos"] = site_pos, fixture_qpos
+    return build_obs(d)
+
+
+def load_variants(cfg: Config, segments, aug_path, n_val_demos, split_seed):
+    """读 scripts/augment_fixtures.py 的变体，按片段组织。
+
+    segments：数据集自己的（训练集）片段。变体按（任务, 示教, 片段起点）对上片段；变体文件的划分参数必须与数据集相同，
+    且每个变体都必须对得上——验证示教的变体（如果有）会在这里报错，不会混进训练。
+    返回 (var_obs72 [M, 72]，var_start：每个片段一个列表，第 c 个变体在 var_obs72 里的起点)。
+    """
+    key = {(s["task"], s["demo"], s["start"]): k for k, s in enumerate(segments)}
+    var_start, chunks, m = [[] for _ in segments], [], 0
+    with h5py.File(aug_path, "r") as f, h5py.File(cfg.states_path, "r") as ext:
+        split = (int(f.attrs["n_val_demos"]), int(f.attrs["split_seed"]))
+        assert split == (n_val_demos, split_seed), f"变体文件的划分 {split} 与数据集 {(n_val_demos, split_seed)} 不同"
+        for task in f:
+            for demo in f[task]:
+                for name, g in f[task][demo].items():
+                    k = key.get((task, demo, int(g.attrs["start"])))
+                    assert k is not None, f"变体 {task}/{demo}/{name} 对不上训练集片段"
+                    n = len(segments[k]["obs"])
+                    assert int(g.attrs["length"]) == n, (task, demo, name)
+                    for v in sorted(g, key=lambda x: int(x[1:])):   # v0, v1, ...
+                        chunks.append(variant_obs(ext[task][demo], segments[k]["start"], n,
+                                                  g[v]["site_pos"][()], g[v]["fixture_qpos"][()]))
+                        var_start[k].append(m)
+                        m += n
+    var_obs72 = np.concatenate(chunks) if chunks else np.zeros((0, cfg.obs_dim), np.float32)
+    return var_obs72, var_start
+
+
 class LiberoGoalTokenDataset(Dataset):
     """LIBERO-Goal 接入 token 接口。样本格式与 PushTDataset 完全一致：
 
@@ -349,10 +389,15 @@ class LiberoGoalTokenDataset(Dataset):
 
     object_names=True：objects 变成 [To, 4, 9+512]、sites 变成 [To, 7, 3+512]，
     每个元素的位姿后面拼上它名字的 CLIP 向量（见 OBJECT_NAMES / SITE_NAMES）。stats() 只含位姿部分。
+
+    aug_path（只对训练集生效）：scripts/augment_fixtures.py 的反事实变体。每次取样本时，从"该窗口所属片段的原片段
+    和它的 K 个变体"里均匀随机挑一个（torch 随机数，每个 DataLoader worker 不同），取同样位置的窗口；动作永远来自原片段。
+    数据集长度、窗口、训练步数都与不加增强时相同；变体不拼进数据集。stats() 包含变体（min-max 只看范围）。
+    不给 aug_path 时不消耗随机数，样本与之前完全相同。验证集永远只用原片段。
     """
 
     def __init__(self, cfg: Config, train=True, n_val_demos=2, seed=42, state_noise=0.0, object_names=False,
-                 segments=None, instructions=None, embeddings_path=EMBEDDINGS_PATH):
+                 segments=None, instructions=None, embeddings_path=EMBEDDINGS_PATH, aug_path=None):
         if segments is None:
             segments, instructions, _ = load_segments(cfg)
         train_segs, val_segs = split_by_demo(segments, n_val_demos, seed)
@@ -370,13 +415,19 @@ class LiberoGoalTokenDataset(Dataset):
         self.action = np.concatenate([s["action"] for s in self.segments])
         self.obs_idx, self.act_idx, self.window_seg = window_indices([len(s["obs"]) for s in self.segments], self.cfg)
         self.window_instr = np.array([self.segments[k]["instr"] for k in self.window_seg])
+        self.seg_start = np.cumsum([0] + [len(s["obs"]) for s in self.segments])[:-1]   # 每个片段在 obs72 里的起点
+        self.var_obs72, self.var_start, self.n_variants = None, None, None
+        if train and aug_path is not None:                     # 反事实变体：只用于训练集
+            self.var_obs72, self.var_start = load_variants(cfg, self.segments, aug_path, n_val_demos, seed)
+            self.n_variants = np.array([len(v) for v in self.var_start])
 
     def stats(self):
         """归一化统计用的原始数据（只来自本划分）。
 
         set 模态摊平成 [N*M, c]：所有元素共享按特征维的统计量。instruction 不在其中（不归一化）。
         """
-        src = split_obs(self.obs72, self.cfg)
+        obs = self.obs72 if self.var_obs72 is None else np.concatenate([self.obs72, self.var_obs72])
+        src = split_obs(obs, self.cfg)
         return {"action": self.action,
                 "objects": src["objects"].reshape(-1, src["objects"].shape[-1]),
                 "sites": src["sites"].reshape(-1, src["sites"].shape[-1]),
@@ -387,7 +438,13 @@ class LiberoGoalTokenDataset(Dataset):
         return len(self.obs_idx)
 
     def __getitem__(self, i):
-        obs = token_obs(self.obs72[self.obs_idx[i]], self.instr_emb[self.window_instr[i]], self.name_emb, self.cfg)
+        src, idx = self.obs72, self.obs_idx[i]
+        if self.var_obs72 is not None:                         # 原片段与它的 K 个变体里均匀挑一个：0 = 原片段
+            k = self.window_seg[i]
+            c = int(torch.randint(0, self.n_variants[k] + 1, ()))
+            if c > 0:                                          # 窗口在片段内的位置不变，换成第 c 个变体的帧
+                src, idx = self.var_obs72, self.var_start[k][c - 1] + (idx - self.seg_start[k])
+        obs = token_obs(src[idx], self.instr_emb[self.window_instr[i]], self.name_emb, self.cfg)
         if self.state_noise > 0:                                # torch 的随机数在每个 DataLoader worker 里种子不同
             for x in (obs["objects"][..., :3], obs["sites"][..., :3], obs["proprio"][..., :3]):  # 物体、标记点、末端位置
                 x += torch.randn_like(x) * self.state_noise    # 名字向量在位姿之后，不受影响

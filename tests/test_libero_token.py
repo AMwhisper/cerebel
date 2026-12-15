@@ -7,18 +7,20 @@
   b. 32 个样本过拟合 3000 步，loss 明显下降、采样动作接近示教（两种设置）
   c. 样本中的 instruction 向量与 instruction_embeddings.pt 里对应指令的向量完全相同
   以及：训练/验证划分、状态噪声、名字向量、归一化（set 共享统计量、instruction 与名字不归一化、
-  常数维度居中、min_range）、逐样本 loss
+  常数维度居中、min_range）、逐样本 loss、A′ 反事实变体（拼法、取样、验证集不受影响、统计量）
+  （反事实变体的测试需要 scripts/augment_fixtures.py 生成的 data/cerebel/libero_goal_states_aug.hdf5）
 """
 import functools
 import time
 
+import h5py
 import numpy as np
 import torch
 from torch.utils.data import default_collate
 
 from cerebel.config import Config
-from cerebel.data.libero_goal import (COMPOSITE_TASK, EMBEDDINGS_PATH, MIN_RANGE, OBJECT_NAMES, SITE_NAMES,
-                                      LiberoGoalTokenDataset, load_segments, token_specs, window_indices)
+from cerebel.data.libero_goal import (AUG_PATH, COMPOSITE_TASK, EMBEDDINGS_PATH, MIN_RANGE, OBJECT_NAMES, SITE_NAMES,
+                                      LiberoGoalTokenDataset, load_segments, token_specs, variant_obs, window_indices)
 from cerebel.data.normalizer import LinearNormalizer
 from cerebel.policies.diffusion import TransformerDiffusionPolicy, EMA
 
@@ -256,6 +258,62 @@ def test_per_sample_loss():                                         # reduction=
     torch.manual_seed(3); per = p.compute_loss(batch, reduction="none")
     assert per.shape == (64,)
     assert torch.allclose(per.mean(), mean, rtol=1e-5), (per.mean(), mean)
+
+
+@functools.lru_cache(maxsize=None)
+def aug_data():
+    """带反事实变体的训练集 / 验证集（与 data() 用同一份片段）。"""
+    assert AUG_PATH.exists(), f"先运行 scripts/augment_fixtures.py 生成 {AUG_PATH}"
+    cfg, segments, instructions, _, _ = data()
+    kw = dict(segments=segments, instructions=instructions, aug_path=AUG_PATH)
+    return LiberoGoalTokenDataset(cfg, train=True, **kw), LiberoGoalTokenDataset(cfg, train=False, **kw)
+
+
+def test_aug_variant_obs_reproduces_original():                      # 变体的拼法：换回原片段自己的量时逐位相同
+    cfg, segments, *_ = data()
+    picks = [next(s for s in segments if s["task"] != COMPOSITE_TASK),
+             next(s for s in segments if s["task"] == COMPOSITE_TASK and s["start"] > 0)]   # 普通片段、任务 3 第二段
+    with h5py.File(cfg.states_path, "r") as f:
+        for s in picks:
+            raw, a, n = f[s["task"]][s["demo"]], s["start"], len(s["obs"])
+            obs = variant_obs(raw, a, n, raw["site_pos"][a:a + n], raw["fixture_qpos"][a:a + n])
+            assert obs.dtype == s["obs"].dtype and np.array_equal(obs, s["obs"]), (s["task"], s["demo"], a)
+
+
+def test_aug_sampling():                                              # 原片段与变体均匀取；只有设施与标记点会变
+    _, _, _, tr, va = data()
+    tr_aug, va_aug = aug_data()
+    assert len(tr_aug) == len(tr) and np.array_equal(tr_aug.obs_idx, tr.obs_idx) and np.array_equal(tr_aug.act_idx, tr.act_idx)
+    assert va_aug.var_obs72 is None and len(va_aug) == len(va)       # 验证集不用变体
+    for i in (0, len(va) // 2, len(va) - 1):
+        a, b = va[i], va_aug[i]
+        assert all(torch.equal(a["obs"][k], b["obs"][k]) for k in a["obs"]) and torch.equal(a["action"], b["action"])
+    torch.manual_seed(0); tr[0]; r1 = torch.rand(1)                  # 不加增强时不消耗随机数
+    torch.manual_seed(0); r2 = torch.rand(1)
+    assert torch.equal(r1, r2)
+    nv = tr_aug.n_variants
+    i = int(np.flatnonzero(nv[tr_aug.window_seg] >= 3)[0])            # 一个有 ≥ 3 个变体的窗口
+    k, K = tr_aug.window_seg[i], int(nv[tr_aug.window_seg[i]])
+    ref = tr[i]
+    torch.manual_seed(0)
+    seen = {}
+    for _ in range(60 * (K + 1)):
+        x = tr_aug[i]
+        for m in ("objects", "proprio", "instruction"):               # 物体、本体、指令永远与原片段相同
+            assert torch.equal(x["obs"][m], ref["obs"][m]), m
+        assert torch.equal(x["action"], ref["action"])               # 动作永远来自原片段
+        dj = (x["obs"]["fixture"] != ref["obs"]["fixture"]).any(0)   # 哪些设施关节不同
+        assert dj.sum() <= 1, dj                                      # 每个变体只改一个关节
+        key = tuple(x["obs"]["fixture"].flatten().tolist())
+        seen[key] = seen.get(key, 0) + 1
+    assert len(seen) == K + 1, (len(seen), K)                         # 原片段和 K 个变体都取到了
+    counts = np.array(list(seen.values()))
+    assert counts.min() > 0.5 * counts.mean(), counts                 # 大致均匀
+    st, st_aug = tr.stats(), tr_aug.stats()
+    assert st_aug["fixture"].shape[0] == st["fixture"].shape[0] + len(tr_aug.var_obs72)   # 统计量包含变体
+    assert np.array_equal(st_aug["action"], st["action"])
+    print(f"  反事实变体：{nv.sum()} 个，{(nv > 0).sum()}/{len(nv)} 个训练片段有变体；窗口 {i}（片段 {k}，K={K}）"
+          f"取样分布 {sorted(counts.tolist())}")
 
 
 if __name__ == "__main__":                                          # 不依赖 pytest 也能运行

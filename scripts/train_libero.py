@@ -3,9 +3,12 @@
     python -u scripts/train_libero.py --out runs/libero/tdp_v0 > runs/libero/tdp_v0.log 2>&1
     python -u scripts/train_libero.py --out runs/libero/noise5mm --state_noise 0.005   # 位置加 5 毫米噪声
     python -u scripts/train_libero.py --out runs/libero/names --object_names           # 元素拼上名字的 CLIP 向量
+    python -u scripts/train_libero.py --out runs/libero/names_aug --object_names --aug data/cerebel/libero_goal_states_aug.hdf5
 
 观测模态见 cerebel.data.libero_goal.token_specs：objects / sites 是 set，fixture / proprio / instruction 是 lowdim。
 训练/验证按示教划分（每条指令 2 条验证示教，任务 3 整条示教留出），归一化统计量只来自训练集。
+--aug：A′ 反事实变体（scripts/augment_fixtures.py）。训练集每次取样本时从原片段和它的变体里均匀挑一个，
+数据集长度与训练步数不变；验证集只用原片段，验证 loss 可以与不加增强的基线直接比较。
 验证 loss 按指令分别统计，固定随机种子（每个 epoch 用同样的扩散噪声和步数，曲线之间可比）；
 每个 epoch 打印总体均值、11 条指令的平均值和最差的 3 条，全部 11 个值存进 checkpoint。
 每 --save_every 个 epoch 保存 ep*.pt，每个 epoch 覆盖 latest.pt；checkpoint 里同时保存指令表和对应的 CLIP 向量。
@@ -70,6 +73,7 @@ def main():                                                         # 入口
     ap.add_argument("--object_names", action="store_true")          # objects / sites 元素拼上名字的 CLIP 向量
     ap.add_argument("--n_val_demos", type=int, default=2)           # 每条指令留几条示教做验证
     ap.add_argument("--split_seed", type=int, default=42)           # 训练/验证划分的随机种子
+    ap.add_argument("--aug", default=None)                          # A′ 反事实变体文件（只用于训练集），None = 不增强
     ap.add_argument("--seed", type=int, default=0)                  # 初始化与训练的随机种子
     ap.add_argument("--save_every", type=int, default=10)           # 每隔几个 epoch 保存一个 ep*.pt
     ap.add_argument("--out", default="runs/libero/tdp")             # checkpoint 目录，每个实验用新的
@@ -86,7 +90,7 @@ def main():                                                         # 入口
     segments, instructions, _ = load_segments(cfg)                  # 只读一次数据，训练/验证共用
     kw = dict(n_val_demos=args.n_val_demos, seed=args.split_seed, object_names=args.object_names,
               segments=segments, instructions=instructions)
-    train_ds = LiberoGoalTokenDataset(cfg, train=True, state_noise=args.state_noise, **kw)  # 训练集（可加噪声）
+    train_ds = LiberoGoalTokenDataset(cfg, train=True, state_noise=args.state_noise, aug_path=args.aug, **kw)  # 训练集（可加噪声、增强）
     val_ds = LiberoGoalTokenDataset(cfg, train=False, **kw)         # 验证集（不加噪声）
     dl = torch.utils.data.DataLoader(train_ds, args.bs, shuffle=True, num_workers=args.workers,
                                      pin_memory=True, persistent_workers=args.workers > 0, drop_last=True)  # 训练
@@ -108,6 +112,11 @@ def main():                                                         # 入口
     print(f"params: {sum(p.numel() for p in policy.parameters()) / 1e6:.2f}M  "
           f"train windows: {len(train_ds)}  val windows: {len(val_ds)}  steps/epoch: {len(dl)}  "
           f"state_noise: {args.state_noise} m  object_names: {args.object_names}", flush=True)  # 概要
+    if train_ds.var_obs72 is not None:                              # 增强概况
+        nv = train_ds.n_variants
+        print(f"反事实变体 {args.aug}：{nv.sum()} 个，{(nv > 0).sum()}/{len(nv)} 个训练片段有变体，"
+              f"每个片段 {nv.min()}~{nv.max()} 个（平均 {nv.mean():.2f}）；取到原片段的概率按窗口平均 "
+              f"{np.mean(1 / (nv[train_ds.window_seg] + 1)):.2f}", flush=True)
     print("按最小范围（或常数规则）放宽的维度：" + "，".join(f"{k} {n}" for k, n in policy.normalizer.n_widened.items()), flush=True)
     for k, text in enumerate(instructions):                         # 指令表：日志里用编号指代
         print(f"  #{k:<2d} {text}", flush=True)
