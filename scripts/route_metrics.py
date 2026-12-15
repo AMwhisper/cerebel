@@ -3,6 +3,7 @@
     python -u scripts/route_metrics.py --demos                       # 指令 #0"打开中层抽屉"的训练示教
     python -u scripts/route_metrics.py --chains a/results.json b/results.json ...   # run_chain.py 的结果
     python -u scripts/route_metrics.py --demos --chains ...          # 一起出交叉表
+    python -u scripts/route_metrics.py --table runs/libero/names runs/libero/names_aug ...   # 多个模型的 C3 汇总表
 
 两个指标：
   (a) 几何：末端第一次进入"柜面外侧 5 厘米"的那一步（从策略开始 / 示教片段开始算），记录
@@ -21,6 +22,7 @@
 import argparse
 import collections
 import json
+import os
 
 import h5py
 import numpy as np
@@ -250,6 +252,43 @@ def analyze_chain(path):
     return out
 
 
+TABLE_SETTINGS = [                                                  # --table：每种设置按顺序找第一个存在的结果目录
+    ("hold 1", ["chain_C3_ep0100_n50_s0_report_repo_route", "chain_C3_ep0100_n50_s0_report_repo"]),
+    ("hold 10", ["chain_C3_ep0100_n50_s0_report_repo_hold10_route", "chain_C3_ep0100_n50_s0_report_repo_hold10"]),
+    ("hold 1 + 物体诊断", ["chain_C3_ep0100_n50_s0_report_repo_resetobjs"]),
+    ("hold 10 + 物体诊断", ["chain_C3_ep0100_n50_s0_report_repo_hold10_resetobjs"]),
+]
+
+
+def table(model_dirs):
+    """多个模型的 C3 汇总：每种设置下，"移位后酒瓶还在架上 / 已经掉下"两种情况的阶段 2 成功率与早接触比例。
+
+    有逐步记录（contacts、route_geom）的结果优先；只有旧结果时早接触记为"—"。早接触 = 阶段 2 策略开始后不到 EARLY 步碰到柜子。
+    """
+    print(f"| 模型 | 设置 | 结果目录 | 酒瓶在架上：阶段 2 成功 | 早接触 | 已掉下：阶段 2 成功 | 早接触 |")
+    print("|---|---|---|---|---|---|---|")
+    for md in model_dirs:
+        for name, cands in TABLE_SETTINGS:
+            found = [f"{md}/{c}" for c in cands if os.path.exists(f"{md}/{c}/results.json")]
+            if not found:
+                print(f"| {os.path.basename(md)} | {name} | （没有） | | | | |")
+                continue
+            loaded = [(f, json.load(open(f"{f}/results.json"))) for f in found]
+            f, R = next(((f, R) for f, R in loaded if all("route_geom" in e for e in R["episodes"])), loaded[0])
+            s2 = [e for e in R["episodes"] if e["stages"][1]["reached"]]
+            cells = []
+            for bottle in (True, False):
+                g = [e for e in s2 if e["first_goal_after_reposition"] is bottle]
+                ok = sum(e["stages"][1]["done"] for e in g)
+                if all(e.get("route_geom") for e in g):
+                    early = sum(e["first_contact_stage2_policy"].get(e["route_geom"]["fixture"], {}).get("step", 10 ** 9)
+                                - e["policy2_start"] < EARLY for e in g)
+                    cells += [f"{ok}/{len(g)}", f"{early}/{len(g)}"]
+                else:
+                    cells += [f"{ok}/{len(g)}", "—"]
+            print(f"| {os.path.basename(md)} | {name} | `{os.path.basename(f)}` | " + " | ".join(cells) + " |")
+
+
 def summarize(name, recs):
     """打印：两种路线标签的比例、交叉表、Δz / 偏航偏差 / 第一次接触的分布。"""
     print(f"\n== {name}：{len(recs)} 段")
@@ -273,8 +312,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--demos", action="store_true")
     ap.add_argument("--chains", nargs="*", default=[])
+    ap.add_argument("--table", nargs="*", default=[])               # 模型目录（含 ep0100.pt 与 chain_C3_* 结果）
     ap.add_argument("--out", default=None)                          # 把逐段 / 逐回合的记录存成 json
     args = ap.parse_args()
+    if args.table:
+        table(args.table)
     dump = {}
     if args.demos:
         recs = analyze_demos()
