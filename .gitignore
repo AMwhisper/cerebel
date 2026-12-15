@@ -25,3 +25,7 @@ dist/
 # Claude Code 本地设置
 .claude/settings.local.json
 runs/
+
+# 本地打包与目录清单（分享用，不进 git）
+/cerebel_src.zip
+/tree.txt
