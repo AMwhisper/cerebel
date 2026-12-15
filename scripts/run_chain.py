@@ -8,6 +8,7 @@
     python -u scripts/run_chain.py ... --compare_to <另一次的 results.json>   # 逐回合对照
     python -u scripts/run_chain.py --chain C3 --reposition --done_hold 1    # 关掉消抖（旧行为：谓词一成立就交接）
     python -u scripts/run_chain.py --chain C2 --reposition --zero_knob      # 诊断：放碗时策略看到的旋钮置 0
+    python -u scripts/run_chain.py --chain C1 --reposition --reset_unmoved  # 诊断：每条指令没动过的关节，策略看到训练值
 
 计划（--chain）：
   task3  "open the top drawer of the cabinet" → "put the bowl in the top drawer of the cabinet"（前置条件：上层抽屉 open）
@@ -30,6 +31,10 @@
            runtime 库本身默认 1）。上层和评估方都不受影响。
   诊断     --zero_knob：执行"put the bowl on the stove"时，策略看到的炉灶旋钮置 0（训练数据里这条指令的旋钮全是 0）。
            只改策略输入，完成判断、停滞检测、评估都用真实状态。这是检验 C2 失败原因的诊断，不是修复。
+           --reset_unmoved：--zero_knob 的推广，不针对具体关节。启动时从训练片段（与训练相同的划分）算出每条指令
+           "从来没动过的关节"——每个训练片段里变化范围都小于 5 毫米（滑动关节）/ 0.05 弧度（转动关节，类型从 MuJoCo 模型读）——
+           以及它们在训练数据里的取值（所有帧的均值）。执行某条指令时，策略看到的这些关节换成训练值；同样只改策略输入。
+           两个诊断不能同时开。
   起始区域 切换到下一条指令时，总是记录末端离该指令起始区域（data/cerebel/start_regions.json，
            scripts/compute_start_regions.py）的距离；--reposition 时超过阈值就先用固定的 OSC 动作移过去（runtime.Repositioner）。
 评估方另外记录（上层和中间层都看不到）：移位前后第一条指令的完成谓词；任务 3 里阶段 2 上层抽屉 open 谓词由真变假
@@ -43,7 +48,7 @@ import numpy as np                                                  # 数值计�
 import torch                                                        # 策略推理
 from eval_libero import load_policy                                 # 同目录：按 checkpoint 重建策略、载入 EMA 权重
 from cerebel.config import ROOT
-from cerebel.data.libero_goal import SPLIT_INSTRUCTIONS
+from cerebel.data.libero_goal import SPLIT_INSTRUCTIONS, load_segments, split_by_demo, split_obs
 from cerebel.envs.libero_goal import JOINTS, OPEN_TOP_DRAWER, LiberoGoalScene, instruction_specs
 from cerebel.envs.render import VideoRecorder
 from cerebel.runtime import (MAX_INSTR_STEPS, REGION_K, REGION_MIN, STALL_DIST, STALL_WINDOW, TICK_EVERY, Cerebel,
@@ -62,6 +67,7 @@ REGIONS_PATH = ROOT / "data/cerebel/start_regions.json"
 HOLD = 10                                                           # 事件或上层命令发生时画面停留的帧数（0.5 秒）
 KNOB = JOINTS.index("flat_stove_1_button")                          # fixture_qpos 里炉灶旋钮的下标
 KNOB_ZERO_FOR = "put the bowl on the stove"                         # --zero_knob 只在执行这条指令时生效
+UNMOVED_TOL = {"slide": 0.005, "hinge": 0.05}                       # --reset_unmoved：变化小于它算"没动过"（米 / 弧度）
 
 
 def zero_knob(state, instruction):
@@ -72,6 +78,47 @@ def zero_knob(state, instruction):
     state["fixture_qpos"] = state["fixture_qpos"].copy()
     state["fixture_qpos"][KNOB] = 0.0
     return state
+
+
+def joint_kinds(scene):
+    """JOINTS 里每个关节的类型，从 MuJoCo 模型读出：'slide'（滑动，米）/ 'hinge'（转动，弧度）。"""
+    m = scene.env.env.sim.model
+    kinds = {2: "slide", 3: "hinge"}                                # mjJNT_SLIDE、mjJNT_HINGE
+    return [kinds[int(m.jnt_type[m.joint_name2id(j)])] for j in JOINTS]
+
+
+def unmoved_joints(cfg, n_val_demos, split_seed, kinds):
+    """训练片段里每条指令"从来没动过的关节"和它们的训练取值。
+
+    没动过 = 这条指令的每个训练片段里，该关节的变化范围 max − min 都小于 UNMOVED_TOL[关节类型]。
+    训练取值 = 这些片段所有帧里该关节的均值（另记最小值、最大值和片段内最大变化范围）。
+    划分与 train_libero.py 相同，只用训练集。返回 {指令: {关节下标: {"joint", "value", "min", "max", "max_range"}}}。
+    """
+    segments, instructions, _ = load_segments(cfg)
+    train, _ = split_by_demo(segments, n_val_demos, split_seed)
+    out = {}
+    for k, text in enumerate(instructions):
+        q = [split_obs(s["obs"], cfg)["fixture"] for s in train if s["instr"] == k]   # 每段 [T, 关节数]
+        rng = np.max([x.max(0) - x.min(0) for x in q], axis=0)
+        allq = np.concatenate(q)
+        out[text] = {j: {"joint": JOINTS[j], "value": float(allq[:, j].mean()), "min": float(allq[:, j].min()),
+                         "max": float(allq[:, j].max()), "max_range": float(rng[j])}
+                     for j in range(len(JOINTS)) if rng[j] < UNMOVED_TOL[kinds[j]]}
+    return out
+
+
+def reset_unmoved(table):
+    """观测变换：执行某条指令时，把它"从来没动过的关节"换成训练取值。只改策略输入，返回新字典、不改真实状态。"""
+    def transform(state, instruction):
+        fixed = table.get(instruction)
+        if not fixed:
+            return state
+        state = dict(state)
+        state["fixture_qpos"] = state["fixture_qpos"].copy()
+        for j, v in fixed.items():
+            state["fixture_qpos"][j] = v["value"]
+        return state
+    return transform
 
 
 def intervened(e):
@@ -113,6 +160,7 @@ def main():
     ap.add_argument("--regions", default=str(REGIONS_PATH))               # scripts/compute_start_regions.py 的输出
     ap.add_argument("--done_hold", type=int, default=10)                 # 完成谓词连续成立几步才报告 done（1 = 不消抖）
     ap.add_argument("--zero_knob", action="store_true")                   # 诊断：放碗时策略看到的旋钮置 0
+    ap.add_argument("--reset_unmoved", action="store_true")               # 诊断：没动过的关节，策略看到训练值
     ap.add_argument("--video_every", type=int, default=10)                # 每 N 个回合录 1 个（失败的全部录）
     ap.add_argument("--focus", default="")                                # 单独列出这些回合的结局，如 0,41
     ap.add_argument("--compare_to", default=None)                         # 另一次运行的 results.json，逐回合对照
@@ -124,7 +172,9 @@ def main():
     plan = CHAINS[args.chain]
     name = os.path.splitext(os.path.basename(args.ckpt))[0]
     tag = (args.on_stall + ("_precond" if args.preconditions else "") + ("_repo" if args.reposition else "")
-           + (f"_hold{args.done_hold}" if args.done_hold != 1 else "") + ("_zeroknob" if args.zero_knob else ""))
+           + (f"_hold{args.done_hold}" if args.done_hold != 1 else "") + ("_zeroknob" if args.zero_knob else "")
+           + ("_resetunmoved" if args.reset_unmoved else ""))
+    assert not (args.zero_knob and args.reset_unmoved), "--zero_knob 与 --reset_unmoved 不能同时开"
     prefix = "chain" if args.chain == "task3" else f"chain_{args.chain}"
     out = args.out or os.path.join(os.path.dirname(args.ckpt), f"{prefix}_{name}_n{args.episodes}_s{args.seed}_{tag}")
     if os.path.exists(os.path.join(out, "results.json")):           # 不覆盖已有结果
@@ -156,6 +206,14 @@ def main():
     max_total = 1000 - scene.settle_steps                           # LIBERO 环境 1000 步上限（含落稳的 10 步）
     assert len(plan) * args.max_steps + (4 * repositioner.max_phase_steps if repositioner else 0) <= max_total
 
+    unmoved = None                                                  # --reset_unmoved：每条指令没动过的关节与训练值
+    if args.reset_unmoved:
+        unmoved = unmoved_joints(cfg, a.n_val_demos, a.split_seed, joint_kinds(scene))
+        for t, _ in plan:
+            print(f"  没动过的关节（{t}）：" + ("、".join(f"{v['joint']}={v['value']:.4g}（训练 {v['min']:.3g}~{v['max']:.3g}，"
+                                                         f"片段内最大变化 {v['max_range']:.3g}）" for v in unmoved[t].values()) or "无"))
+    transform = zero_knob if args.zero_knob else reset_unmoved(unmoved) if args.reset_unmoved else None
+
     def grasped():                                                  # 评估方的记录：夹爪两侧指垫是否都接触到碗
         e = scene.env.env
         return bool(e._check_grasp(gripper=e.robots[0].gripper, object_geoms=e.objects_dict["akita_black_bowl_1"]))
@@ -167,6 +225,7 @@ def main():
           f"{'移位 ' + json.dumps(repositioner.params()) if repositioner else '只记录、不移位'}；"
           f"停滞检测 W={args.stall_window} 步、D={args.stall_dist * 100:g} 厘米；单条指令上限 {args.max_steps} 步；"
           f"done 消抖 {args.done_hold} 步；{'诊断：放碗时旋钮置 0；' if args.zero_knob else ''}"
+          f"{'诊断：没动过的关节换成训练值；' if args.reset_unmoved else ''}"
           f"{args.episodes} 回合，种子 {args.seed}；输出 {out}", flush=True)
 
     episodes, t_all = [], time.time()
@@ -178,7 +237,7 @@ def main():
         mid = Cerebel(policy, cfg, encode=encode, is_done=lambda t: scene.check(goal_of[t]), name_emb=name_emb,
                       stall=StallDetector(window=args.stall_window, dist=args.stall_dist),
                       max_instr_steps=args.max_steps, device=dev, start_regions=regions, repositioner=repositioner,
-                      done_hold=args.done_hold, obs_transform=zero_knob if args.zero_knob else None)
+                      done_hold=args.done_hold, obs_transform=transform)
         planner = ScriptedPlanner({task: plan}, on_stall=args.on_stall, max_retries=args.max_retries,
                                   check=scene.check if args.preconditions else None,   # 上层的感知：v0 用仿真谓词
                                   restore=RESTORE, max_inserts=args.max_inserts)
@@ -410,7 +469,7 @@ def main():
               "repositioner": repositioner.params() if repositioner else None, "reposition_summary": repo_summary,
               "success_rate": p, "successes": k, "n": n, "stderr": float(np.sqrt(p * (1 - p) / n)), "stages": stage_res,
               "first_goal_lost_after_stage2": lost1, "stalls": {"events": n_stalls, "episodes": stall_eps},
-              "compare": compare, "episodes": episodes}
+              "reset_unmoved": unmoved, "compare": compare, "episodes": episodes}
     with open(os.path.join(out, "results.json"), "w") as f:
         json.dump(report, f, ensure_ascii=False, indent=1)
     print(f"结果已保存到 {os.path.join(out, 'results.json')}")
