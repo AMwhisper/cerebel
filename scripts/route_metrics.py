@@ -257,6 +257,8 @@ TABLE_SETTINGS = [                                                  # --table：
     ("hold 10", ["chain_C3_ep0100_n50_s0_report_repo_hold10_route", "chain_C3_ep0100_n50_s0_report_repo_hold10"]),
     ("hold 1 + 物体诊断", ["chain_C3_ep0100_n50_s0_report_repo_resetobjs"]),
     ("hold 10 + 物体诊断", ["chain_C3_ep0100_n50_s0_report_repo_hold10_resetobjs"]),
+    ("hold 1 + 物体诊断（只换位置）", ["chain_C3_ep0100_n50_s0_report_repo_resetobjs_pos"]),
+    ("hold 1 + 物体诊断（只换朝向）", ["chain_C3_ep0100_n50_s0_report_repo_resetobjs_rot"]),
 ]
 
 

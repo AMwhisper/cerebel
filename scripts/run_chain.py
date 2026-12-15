@@ -47,6 +47,8 @@ geom 中心沿拉开方向（关节轴 × 关节范围均值的符号，刚体�
 诊断 --reset_unmoved_objects：启动时从训练片段算出每条指令"从来没被移动过的物体"（每个训练片段里相对片段第一帧的最大位移
 都小于 1 厘米；被碰到的物体会动 1.5 厘米以上，没碰到的最多 0.7 厘米）；执行该指令时策略看到的这些物体的位姿换成本回合第一帧的位姿。
 只改策略输入；可以与 --reset_unmoved 或 --zero_knob 同时用（先换关节，再换物体）。
+--reset_unmoved_objects 可带一个值：both（默认，不带值时也是它）= 位置和朝向都换；pos = 只换位置、朝向保持真实值；
+rot = 只换朝向、位置保持真实值。输出目录后缀 _resetobjs（both）、_resetobjs_pos、_resetobjs_rot。
 输出：整条链与各阶段的成功率，与单独评估成功率之积对比；失败的阶段、事件、步数；第二阶段开始时离起始区域的距离；
 移位的步数与结果。结果存成 JSON，视频每 --video_every 个回合录 1 个，失败的全部录下来。
 """
@@ -131,8 +133,12 @@ def unmoved_objects(cfg, n_val_demos, split_seed):
     return out
 
 
-def reset_objects(table, first):
-    """观测变换：执行某条指令时，把它"从来没被移动过的物体"的位姿换成本回合第一帧（first）的位姿。只改策略输入。"""
+def reset_objects(table, first, mode="both"):
+    """观测变换：执行某条指令时，把它"从来没被移动过的物体"的位姿换成本回合第一帧（first）的位姿。只改策略输入。
+
+    mode：both = 位置和朝向都换；pos = 只换位置；rot = 只换朝向（obj_quat，xyzw）。
+    """
+    assert mode in ("both", "pos", "rot"), mode
     def transform(state, instruction):
         fixed = table.get(instruction)
         if not fixed:
@@ -140,7 +146,10 @@ def reset_objects(table, first):
         state = dict(state)
         state["obj_pos"], state["obj_quat"] = state["obj_pos"].copy(), state["obj_quat"].copy()
         for i in fixed:
-            state["obj_pos"][i], state["obj_quat"][i] = first["obj_pos"][i], first["obj_quat"][i]
+            if mode in ("both", "pos"):
+                state["obj_pos"][i] = first["obj_pos"][i]
+            if mode in ("both", "rot"):
+                state["obj_quat"][i] = first["obj_quat"][i]
         return state
     return transform
 
@@ -206,7 +215,8 @@ def main():
     ap.add_argument("--done_hold", type=int, default=10)                 # 完成谓词连续成立几步才报告 done（1 = 不消抖）
     ap.add_argument("--zero_knob", action="store_true")                   # 诊断：放碗时策略看到的旋钮置 0
     ap.add_argument("--reset_unmoved", action="store_true")               # 诊断：没动过的关节，策略看到训练值
-    ap.add_argument("--reset_unmoved_objects", action="store_true")       # 诊断：没被移动过的物体，策略看到本回合第一帧的位姿
+    ap.add_argument("--reset_unmoved_objects", nargs="?", const="both", default=None,   # 诊断：没被移动过的物体，策略看到
+                    choices=("both", "pos", "rot"))                       # 本回合第一帧的位姿（both / 只换位置 / 只换朝向）
     ap.add_argument("--video_every", type=int, default=10)                # 每 N 个回合录 1 个（失败的全部录）
     ap.add_argument("--focus", default="")                                # 单独列出这些回合的结局，如 0,41
     ap.add_argument("--compare_to", default=None)                         # 另一次运行的 results.json，逐回合对照
@@ -219,7 +229,8 @@ def main():
     name = os.path.splitext(os.path.basename(args.ckpt))[0]
     tag = (args.on_stall + ("_precond" if args.preconditions else "") + ("_repo" if args.reposition else "")
            + (f"_hold{args.done_hold}" if args.done_hold != 1 else "") + ("_zeroknob" if args.zero_knob else "")
-           + ("_resetunmoved" if args.reset_unmoved else "") + ("_resetobjs" if args.reset_unmoved_objects else ""))
+           + ("_resetunmoved" if args.reset_unmoved else "") + (("_resetobjs" + ("" if args.reset_unmoved_objects == "both" else "_" + args.reset_unmoved_objects))
+              if args.reset_unmoved_objects else ""))
     assert not (args.zero_knob and args.reset_unmoved), "--zero_knob 与 --reset_unmoved 不能同时开"
     prefix = "chain" if args.chain == "task3" else f"chain_{args.chain}"
     out = args.out or os.path.join(os.path.dirname(args.ckpt), f"{prefix}_{name}_n{args.episodes}_s{args.seed}_{tag}")
@@ -282,7 +293,7 @@ def main():
           f"停滞检测 W={args.stall_window} 步、D={args.stall_dist * 100:g} 厘米；单条指令上限 {args.max_steps} 步；"
           f"done 消抖 {args.done_hold} 步；{'诊断：放碗时旋钮置 0；' if args.zero_knob else ''}"
           f"{'诊断：没动过的关节换成训练值；' if args.reset_unmoved else ''}"
-          f"{'诊断：没被移动过的物体换成本回合第一帧的位姿（阈值 %g 厘米）；' % (OBJ_UNMOVED_TOL * 100) if args.reset_unmoved_objects else ''}"
+          f"{'诊断：没被移动过的物体换成本回合第一帧的%s（阈值 %g 厘米）；' % ({'both': '位姿', 'pos': '位置（朝向保持真实值）', 'rot': '朝向（位置保持真实值）'}[args.reset_unmoved_objects], OBJ_UNMOVED_TOL * 100) if args.reset_unmoved_objects else ''}"
           f"{args.episodes} 回合，种子 {args.seed}；输出 {out}", flush=True)
 
     episodes, t_all = [], time.time()
@@ -295,7 +306,8 @@ def main():
                       stall=StallDetector(window=args.stall_window, dist=args.stall_dist),
                       max_instr_steps=args.max_steps, device=dev, start_regions=regions, repositioner=repositioner,
                       done_hold=args.done_hold,
-                      obs_transform=compose(transform, reset_objects(unmoved_objs, state) if unmoved_objs else None))
+                      obs_transform=compose(transform, reset_objects(unmoved_objs, state, args.reset_unmoved_objects)
+                                            if unmoved_objs else None))
         planner = ScriptedPlanner({task: plan}, on_stall=args.on_stall, max_retries=args.max_retries,
                                   check=scene.check if args.preconditions else None,   # 上层的感知：v0 用仿真谓词
                                   restore=RESTORE, max_inserts=args.max_inserts)
