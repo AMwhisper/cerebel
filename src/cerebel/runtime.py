@@ -22,6 +22,11 @@
     超过 max(region_k × rms 半径, region_min) 且给了 repositioner 时，先用固定的 OSC 动作把末端移到起始区域
     （Repositioner：夹爪张开，抬升 → 水平移动 → 下降 → 调整朝向，不学习），完成后报告 reposition 事件，再开始执行指令。
     移位的步数不计入这条指令的步数。回合的第一条指令不检查。
+  - done 消抖（done_hold）：完成谓词连续成立 done_hold 步才报告 done（默认 1 = 第一次成立就报告，与之前完全相同）。
+    谓词中途变假，计数清零。作用：物体刚放上去还在晃时不急着交接（C3 的酒瓶放上酒架后又掉下来）。
+  - 观测变换（obs_transform）：只改变策略看到的观测，不改变完成判断、停滞检测、起始区域检查用的真实状态。
+    签名 obs_transform(state, instruction) → state，必须返回新字典、不改原状态。默认 None（不变换）。
+    v0 只用于诊断实验（如把旋钮置 0，检验 C2 失败是否因为旋钮超出训练范围），不是修复手段。
   - timeout：一条指令执行满 max_instr_steps 步。重新下达（retry）、被打断后回来（resume）都不重置这条指令的计数。
   - stalled：报告一次后停滞检测从当前状态重新计时（仍然不动时每 W 步再报告一次）。
   - 同一步里同时满足时，done 优先于 timeout，timeout 优先于 stalled。
@@ -33,7 +38,7 @@ import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
 
-from cerebel.data.libero_goal import ObsHistory
+from cerebel.data.libero_goal import ObsHistory, build_obs, stack_states, token_obs
 
 # 停滞检测的默认参数，由 scripts/calibrate_stall.py 在 550 段示教上校准（示教都是成功的，任何触发都是误报）：
 # W ∈ {20, 40, 60}、D ∈ {0.5, 1, 2} 厘米中，W = 20 在三个 D 下都有误报（1 / 2 / 21 段），W = 40、60 全部为 0；
@@ -43,6 +48,7 @@ STALL_DIST = 0.02          # D：末端在 W 步内的移动范围（米）
 STALL_OBJ_TOL = 0.01       # 物体位置"没有明显变化"：每个物体 W 步内的移动范围 < 1 厘米
 STALL_JOINT_TOL = 0.01     # 设施关节"没有明显变化"：每个关节 W 步内 max − min < 0.01（抽屉为米，旋钮为弧度）
 MAX_INSTR_STEPS = 300      # 单条指令的步数上限（与 eval_libero.py 的回合上限相同）
+DONE_HOLD = 1              # 完成谓词连续成立几步才报告 done；1 = 不消抖（与之前的行为完全相同）
 TICK_EVERY = 20            # 上层慢环的周期：每 20 步（20 Hz 下 1 秒）调用一次 on_tick
 REGION_K = 3.0             # 起始区域：距离阈值 = max(REGION_K × rms 半径, REGION_MIN)
 REGION_MIN = 0.03          #   rms 半径 = √(σx² + σy² + σz²)，来自 scripts/compute_start_regions.py
@@ -205,15 +211,18 @@ class Cerebel:
 
     def __init__(self, policy, cfg, encode, is_done, name_emb=None, stall=None,
                  max_instr_steps=MAX_INSTR_STEPS, device="cpu", start_regions=None, repositioner=None,
-                 region_k=REGION_K, region_min=REGION_MIN):
+                 region_k=REGION_K, region_min=REGION_MIN, done_hold=DONE_HOLD, obs_transform=None):
         """start_regions：{指令: {"pos_mean", "rms_radius", "quat_mean_xyzw", ...}}（scripts/compute_start_regions.py），
-        给了才检查起始区域；repositioner：给了才在区域外时移位（否则只记录距离）。"""
+        给了才检查起始区域；repositioner：给了才在区域外时移位（否则只记录距离）。
+        done_hold：完成谓词连续成立几步才报告 done；obs_transform：只作用于策略输入的观测变换（见模块说明）。"""
+        assert done_hold >= 1, done_hold
         self.policy, self.cfg, self.encode, self.is_done = policy, cfg, encode, is_done
         self.name_emb, self.device = name_emb, torch.device(device)
         self.stall = stall or StallDetector()
         self.max_instr_steps = max_instr_steps
         self.start_regions, self.repositioner = start_regions, repositioner
         self.region_k, self.region_min = region_k, region_min
+        self.done_hold, self.obs_transform = done_hold, obs_transform
 
     def reset(self, state, seed):
         """回合开始：观测历史用第一帧填满；seed 决定扩散采样的噪声。"""
@@ -223,6 +232,7 @@ class Cerebel:
         self.queue = collections.deque()
         self.instruction, self.instr_vec = None, None
         self.step = self.instr_step = self.retries = 0
+        self.done_count = 0                                 # 完成谓词已经连续成立了几步（消抖用）
         self.saved = {}                                     # 被打断的指令 → (已执行步数, 重新下达次数)
         self.repositioning = False
         self.start_checks = []                              # 每次切换到新指令时的起始区域检查（含移位结果）
@@ -249,6 +259,7 @@ class Cerebel:
         self.instr_step, self.retries = steps, retries
         self.queue.clear()
         self.stall.reset(self.state)
+        self.done_count = 0                                 # 换了指令，消抖重新计数
         self.repositioning = False
         if switching and self.start_regions is not None:
             chk = self.check_start(text)
@@ -263,10 +274,18 @@ class Cerebel:
         if self.repositioning:
             return self.repositioner.action(self.state)
         if not self.queue:
-            obs = {m: v[None].to(self.device) for m, v in self.hist.obs(self.instr_vec, self.name_emb, self.cfg).items()}
+            obs = {m: v[None].to(self.device) for m, v in self.policy_obs().items()}
             chunk = self.policy.predict_action(obs, generator=self.gen)["action"][0].cpu().numpy()   # (Ta, 7)
             self.queue.extend(chunk)
         return self.queue.popleft()
+
+    def policy_obs(self):
+        """策略输入的模态字典（未加 batch 维）。没有 obs_transform 时与 ObsHistory.obs 是同一条路径、逐位相同；
+        有的话，对历史里的每一帧按"当前指令"做变换后再走同一条路径（变换在取用时做，历史里存的始终是真实状态）。"""
+        if self.obs_transform is None:
+            return self.hist.obs(self.instr_vec, self.name_emb, self.cfg)
+        frames = [self.obs_transform(f, self.instruction) for f in self.hist.frames]
+        return token_obs(build_obs(stack_states(frames)), self.instr_vec, self.name_emb, self.cfg)
 
     def observe(self, state):
         """动作执行后的新状态 → 事件或 None。"""
@@ -285,7 +304,8 @@ class Cerebel:
             return Event("reposition", self.instruction, self.step, 0, self.retries, dict(chk))
         self.instr_step += 1
         stalled = self.stall.push(state)
-        kind = ("done" if self.is_done(self.instruction) else
+        self.done_count = self.done_count + 1 if self.is_done(self.instruction) else 0   # 消抖：中途变假就清零
+        kind = ("done" if self.done_count >= self.done_hold else
                 "timeout" if self.instr_step >= self.max_instr_steps else
                 "stalled" if stalled else None)
         if kind == "stalled":
@@ -553,5 +573,53 @@ if __name__ == "__main__":
                   repositioner=Repositioner(0.05, 0.5), stall=StallDetector(window=1000))
     out = run_episode(ScriptedPlanner({"task": ["a", "b"]}), mid, "task", kstate(), 0, kin_step)
     assert [e["kind"] for e in out["events"]] == ["done", "done"] and not mid.start_checks[0]["outside"]
+
+    # 8. done 消抖：a 的完成谓词在第 11 步成立、第 12 步变假（物体晃了一下）、第 13 步起一直成立。
+    #    done_hold=1：第 11 步就报告（与之前相同）；done_hold=3：第 12 步清零，第 13、14、15 步连续成立 → 第 15 步报告
+    flicker = lambda n: n >= 11 and n != 12
+    for hold, expect in ((1, 11), (3, 15)):
+        x["n"] = 0
+        mid = Cerebel(FakePolicy(), cfg, encode=enc.__getitem__, is_done=lambda t: flicker(x["n"]), done_hold=hold,
+                      stall=StallDetector(window=1000))
+        out = run_episode(ScriptedPlanner({"task": ["a"]}), mid, "task", state(0), 0, moving)
+        assert [(e["kind"], e["step"]) for e in out["events"]] == [("done", expect)], (hold, out["events"])
+
+    # 9. 观测变换只改变策略看到的观测：b 执行时把旋钮（fixture 第 4 维）置 0；完成判断用的仍是真实状态
+    class SpyPolicy(FakePolicy):                        # 记录每次采样时策略看到的旋钮值（两帧历史）
+        def __init__(self):
+            super().__init__()
+            self.knob = []
+
+        def predict_action(self, obs, generator=None):
+            self.knob.append(obs["fixture"][0, :, 3].tolist())
+            return super().predict_action(obs, generator)
+
+    def zero_knob(st, instruction):
+        if instruction != "b":
+            return st
+        st = dict(st)                                   # 新字典 + 新数组，不改真实状态
+        st["fixture_qpos"] = st["fixture_qpos"].copy()
+        st["fixture_qpos"][3] = 0.0
+        return st
+
+    seen_true = []
+    spy = SpyPolicy()
+    x["n"] = 0
+    mid = Cerebel(spy, cfg, encode=enc.__getitem__, stall=StallDetector(window=1000), obs_transform=zero_knob,
+                  is_done=lambda t: (seen_true.append(float(mid.state["fixture_qpos"][3])) or True) and x["n"] >= 10)
+    out = run_episode(ScriptedPlanner({"task": ["a", "b"]}), mid, "task", state(0, joint=0.8), 0,
+                      lambda a: (x.__setitem__("n", x["n"] + 1), state(0.001 * x["n"], joint=0.8))[1])
+    # a 在第 10 步完成：a 采样了 2 块（第 0、8 步），切换到 b 后采样 1 块，b 随即完成
+    assert len(spy.knob) == 3, spy.knob
+    assert np.allclose(spy.knob[:2], 0.8), spy.knob             # a：不变换
+    assert np.allclose(spy.knob[2], 0.0), spy.knob              # b：历史里两帧都被置 0（包括 a 时期留下的那帧）
+    assert all(v == 0.8 for v in seen_true)                       # 完成判断看到的是真实的旋钮值
+    mid_plain = Cerebel(FakePolicy(), cfg, encode=enc.__getitem__, is_done=lambda t: False)
+    mid_plain.reset(state(0, joint=0.8), 0)
+    mid_plain.set_instruction("a")
+    ref = mid_plain.hist.obs(mid_plain.instr_vec, None, cfg)
+    got = mid_plain.policy_obs()
+    assert all(torch.equal(ref[k], got[k]) for k in ref)          # 没有变换时与 ObsHistory.obs 逐位相同
     print("runtime 自检通过：停滞检测；done 交接（丢弃动作块、保留历史）；stalled 的 retry / report 两种处理；"
-          "前置条件监控（插入、回到原指令、步数接着算、最多插入 2 次）；timeout；起始区域检查与移位")
+          "前置条件监控（插入、回到原指令、步数接着算、最多插入 2 次）；timeout；起始区域检查与移位；"
+          "done 消抖；观测变换只作用于策略输入")

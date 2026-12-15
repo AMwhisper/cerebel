@@ -6,6 +6,8 @@
     python -u scripts/run_chain.py --chain C1 [--reposition]         # 组合任务 C1 / C2 / C3，可开起始区域移位
     python -u scripts/run_chain.py --episodes 5                      # 快速跑通
     python -u scripts/run_chain.py ... --compare_to <另一次的 results.json>   # 逐回合对照
+    python -u scripts/run_chain.py --chain C3 --reposition --done_hold 1    # 关掉消抖（旧行为：谓词一成立就交接）
+    python -u scripts/run_chain.py --chain C2 --reposition --zero_knob      # 诊断：放碗时策略看到的旋钮置 0
 
 计划（--chain）：
   task3  "open the top drawer of the cabinet" → "put the bowl in the top drawer of the cabinet"（前置条件：上层抽屉 open）
@@ -24,6 +26,10 @@
            --on_stall retry：重新下达同一条指令一次，再次 stalled 判失败。
   前置条件 --preconditions：上层每 --tick_every 步检查一次当前计划步骤的前置条件（v0 用仿真谓词，即真值；以后换成视觉判断），
            不成立就插入恢复它的指令，完成后回到原指令；每个回合最多插入 --max_inserts 次。
+  消抖     --done_hold N：完成谓词连续成立 N 步才报告 done（本脚本默认 10，见 C3/任务 3 的对照；
+           runtime 库本身默认 1）。上层和评估方都不受影响。
+  诊断     --zero_knob：执行"put the bowl on the stove"时，策略看到的炉灶旋钮置 0（训练数据里这条指令的旋钮全是 0）。
+           只改策略输入，完成判断、停滞检测、评估都用真实状态。这是检验 C2 失败原因的诊断，不是修复。
   起始区域 切换到下一条指令时，总是记录末端离该指令起始区域（data/cerebel/start_regions.json，
            scripts/compute_start_regions.py）的距离；--reposition 时超过阈值就先用固定的 OSC 动作移过去（runtime.Repositioner）。
 评估方另外记录（上层和中间层都看不到）：移位前后第一条指令的完成谓词；任务 3 里阶段 2 上层抽屉 open 谓词由真变假
@@ -38,7 +44,7 @@ import torch                                                        # 策略推�
 from eval_libero import load_policy                                 # 同目录：按 checkpoint 重建策略、载入 EMA 权重
 from cerebel.config import ROOT
 from cerebel.data.libero_goal import SPLIT_INSTRUCTIONS
-from cerebel.envs.libero_goal import OPEN_TOP_DRAWER, LiberoGoalScene, instruction_specs
+from cerebel.envs.libero_goal import JOINTS, OPEN_TOP_DRAWER, LiberoGoalScene, instruction_specs
 from cerebel.envs.render import VideoRecorder
 from cerebel.runtime import (MAX_INSTR_STEPS, REGION_K, REGION_MIN, STALL_DIST, STALL_WINDOW, TICK_EVERY, Cerebel,
                              Repositioner, ScriptedPlanner, StallDetector, run_episode)
@@ -54,6 +60,18 @@ CHAINS = {                                                          # 上层的�
 RESTORE = [(OPEN_TOP_DRAWER, OPEN)]                                 # 前置条件不成立时插入的指令
 REGIONS_PATH = ROOT / "data/cerebel/start_regions.json"
 HOLD = 10                                                           # 事件或上层命令发生时画面停留的帧数（0.5 秒）
+KNOB = JOINTS.index("flat_stove_1_button")                          # fixture_qpos 里炉灶旋钮的下标
+KNOB_ZERO_FOR = "put the bowl on the stove"                         # --zero_knob 只在执行这条指令时生效
+
+
+def zero_knob(state, instruction):
+    """诊断用的观测变换：执行 KNOB_ZERO_FOR 时，把策略看到的旋钮置 0。返回新字典，不改真实状态。"""
+    if instruction != KNOB_ZERO_FOR:
+        return state
+    state = dict(state)
+    state["fixture_qpos"] = state["fixture_qpos"].copy()
+    state["fixture_qpos"][KNOB] = 0.0
+    return state
 
 
 def intervened(e):
@@ -93,6 +111,8 @@ def main():
     ap.add_argument("--max_inserts", type=int, default=2)                 # 每个回合最多插入几次
     ap.add_argument("--reposition", action="store_true")                  # 切换指令时不在起始区域就先移位（默认关闭）
     ap.add_argument("--regions", default=str(REGIONS_PATH))               # scripts/compute_start_regions.py 的输出
+    ap.add_argument("--done_hold", type=int, default=10)                 # 完成谓词连续成立几步才报告 done（1 = 不消抖）
+    ap.add_argument("--zero_knob", action="store_true")                   # 诊断：放碗时策略看到的旋钮置 0
     ap.add_argument("--video_every", type=int, default=10)                # 每 N 个回合录 1 个（失败的全部录）
     ap.add_argument("--focus", default="")                                # 单独列出这些回合的结局，如 0,41
     ap.add_argument("--compare_to", default=None)                         # 另一次运行的 results.json，逐回合对照
@@ -103,7 +123,8 @@ def main():
     policy, a, cfg, ck = load_policy(args.ckpt, dev)
     plan = CHAINS[args.chain]
     name = os.path.splitext(os.path.basename(args.ckpt))[0]
-    tag = args.on_stall + ("_precond" if args.preconditions else "") + ("_repo" if args.reposition else "")
+    tag = (args.on_stall + ("_precond" if args.preconditions else "") + ("_repo" if args.reposition else "")
+           + (f"_hold{args.done_hold}" if args.done_hold != 1 else "") + ("_zeroknob" if args.zero_knob else ""))
     prefix = "chain" if args.chain == "task3" else f"chain_{args.chain}"
     out = args.out or os.path.join(os.path.dirname(args.ckpt), f"{prefix}_{name}_n{args.episodes}_s{args.seed}_{tag}")
     if os.path.exists(os.path.join(out, "results.json")):           # 不覆盖已有结果
@@ -145,6 +166,7 @@ def main():
           f"起始区域：阈值 max({REGION_K:g} × rms 半径, {REGION_MIN * 100:g} 厘米)，"
           f"{'移位 ' + json.dumps(repositioner.params()) if repositioner else '只记录、不移位'}；"
           f"停滞检测 W={args.stall_window} 步、D={args.stall_dist * 100:g} 厘米；单条指令上限 {args.max_steps} 步；"
+          f"done 消抖 {args.done_hold} 步；{'诊断：放碗时旋钮置 0；' if args.zero_knob else ''}"
           f"{args.episodes} 回合，种子 {args.seed}；输出 {out}", flush=True)
 
     episodes, t_all = [], time.time()
@@ -155,16 +177,23 @@ def main():
         state = scene.reset(init, seed=seed)                        # env.reset（设施按种子随机）→ 初始状态 → 10 步落稳
         mid = Cerebel(policy, cfg, encode=encode, is_done=lambda t: scene.check(goal_of[t]), name_emb=name_emb,
                       stall=StallDetector(window=args.stall_window, dist=args.stall_dist),
-                      max_instr_steps=args.max_steps, device=dev, start_regions=regions, repositioner=repositioner)
+                      max_instr_steps=args.max_steps, device=dev, start_regions=regions, repositioner=repositioner,
+                      done_hold=args.done_hold, obs_transform=zero_knob if args.zero_knob else None)
         planner = ScriptedPlanner({task: plan}, on_stall=args.on_stall, max_retries=args.max_retries,
                                   check=scene.check if args.preconditions else None,   # 上层的感知：v0 用仿真谓词
                                   restore=RESTORE, max_inserts=args.max_inserts)
         rec = VideoRecorder(scene, cameras=("agentview", "robot0_eye_in_hand"))
         mon = {"event": "-", "upper": "-", "drawer_at_switch": None, "open": True, "pushbacks": [],
-               "min_drawer": None, "checks": [], "first_after_repo": None}
+               "min_drawer": None, "checks": [], "first_after_repo": None, "first_true1": None}
 
         def on_step(ev, cmds):
             drawer = -100 * float(mid.state["fixture_qpos"][0])      # 上层抽屉拉开量（厘米）
+            # 评估方：阶段 1 谓词第一次成立的步数（= 单独评估判成功的那一步）。本步有事件时上层可能已经切到下一条指令，
+            # 所以"这一步执行的是不是第一条指令"按事件所属的指令判断；没有事件时按当前阶段判断
+            ran_first = (ev.instruction == plan[0][0] if ev is not None
+                         else planner.stage == 0 and not mid.repositioning and mid.instruction == plan[0][0])
+            if mon["first_true1"] is None and ran_first and scene.check(goal_of[plan[0][0]]):
+                mon["first_true1"] = mid.step
             if ev is not None:
                 mon["event"] = f"{ev.kind} @ {ev.step} ({ev.instruction[:24]}..., instr step {ev.instr_step})"
                 if ev.kind == "reposition":                         # 移位后第一条指令的完成谓词是否仍成立
@@ -210,7 +239,7 @@ def main():
         e = {"episode": ep, "seed": seed, "start": f"init_states[{ep % len(scene.init_states)}]",
              "success": bool(success), "finish": r["finish"], "steps": r["steps"], "events": r["events"],
              "commands": r["commands"], "trace": planner.trace, "start_checks": mid.start_checks,
-             "first_goal_after_reposition": mon["first_after_repo"],
+             "first_goal_after_reposition": mon["first_after_repo"], "stage1_first_true": mon["first_true1"],
              "end": {"predicates": {t: bool(scene.check(goal_of[t])) for t, _ in plan},
                      "eef_pos": np.round(mid.state["eef_pos"], 4).tolist()}}
         if args.chain == "task3":
@@ -335,20 +364,29 @@ def main():
         R = json.load(open(single))
         per = {x["text"]: x for x in R["per_instruction"]}
         rates = [per[t]["success_rate"] for t, _ in plan]
-        # 阶段 1 上层没有干预（retry）的回合，应与单独评估同一种子的回合结果、步数完全相同
+        # 阶段 1 上层没有干预（retry）的回合，应与单独评估同一种子的回合逐步相同。单独评估在谓词第一次成立时判成功，
+        # 所以比的是"谓词第一次成立的那一步"，不是 done 的那一步（消抖会让 done 晚 done_hold-1 步或更多）
         single1 = {x["seed"]: x for x in per[plan[0][0]]["episodes"]}
         same = diff = 0
         for e in episodes:
             end1 = e["stages"][0]["steps"] if e["stages"][0]["done"] else e["steps"]
             if any(c["mode"] == "retry" and c["step"] <= end1 for c in e["commands"]) or e["seed"] not in single1:
                 continue
-            s1 = single1[e["seed"]]
-            same += (e["stages"][0]["done"], end1) == (s1["success"], s1["steps"])
-            diff += (e["stages"][0]["done"], end1) != (s1["success"], s1["steps"])
+            s1, ft = single1[e["seed"]], e["stage1_first_true"]
+            key = (ft is not None, ft if ft is not None else end1)
+            same += key == (s1["success"], s1["steps"])
+            diff += key != (s1["success"], s1["steps"])
         compare["single"] = {"path": single, "rates": rates, "product": float(np.prod(rates)),
                              "stage1_matches": same, "stage1_differs": diff}
         print(f"\n单独评估：{' × '.join(f'#{texts.index(t)} {q:.0%}' for (t, _), q in zip(plan, rates))} = {np.prod(rates):.1%}；整条链 {p:.1%}")
-        print(f"核对：阶段 1 上层未干预的回合与单独评估 #{k_first} 同种子回合一致 {same}，不一致 {diff}")
+        print(f"核对：阶段 1 上层未干预的回合与单独评估 #{k_first} 同种子回合一致 {same}，不一致 {diff}（比的是谓词第一次成立的那一步）")
+    # 消抖的效果：阶段 1 谓词第一次成立后，是否连续成立 done_hold 步（不连续 = 闪烁，被消抖挡下）
+    ft_eps = [e for e in episodes if e["stage1_first_true"] is not None]
+    flicker = [e["episode"] for e in ft_eps if not e["stages"][0]["done"]
+               or e["stages"][0]["steps"] != e["stage1_first_true"] + args.done_hold - 1]
+    never = [e["episode"] for e in ft_eps if not e["stages"][0]["done"]]
+    print(f"阶段 1 谓词成立过 {len(ft_eps)} 回合；成立后没有一口气连续 {args.done_hold} 步（闪烁）{len(flicker)} 回合 {flicker}；"
+          f"其中最终没报 done {len(never)} 回合 {never}")
     if args.compare_to:
         ref = {e["episode"]: e for e in json.load(open(args.compare_to))["episodes"]}
         both = [e for e in episodes if e["episode"] in ref]
