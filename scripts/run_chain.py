@@ -37,12 +37,16 @@
            两个诊断不能同时开。
   起始区域 切换到下一条指令时，总是记录末端离该指令起始区域（data/cerebel/start_regions.json，
            scripts/compute_start_regions.py）的距离；--reposition 时超过阈值就先用固定的 OSC 动作移过去（runtime.Repositioner）。
-评估方另外记录（上层和中间层都看不到）：移位前后第一条指令的完成谓词；任务 3 里阶段 2 上层抽屉 open 谓词由真变假
-（"抽屉被推回"）的时刻、拉开量、夹爪里有没有碗（robosuite 的 _check_grasp：两侧指垫都接触到碗）。
+评估方另外记录（上层和中间层都看不到，不影响它们的行为）：移位前后第一条指令的完成谓词；任务 3 里阶段 2 上层抽屉
+open 谓词由真变假（"抽屉被推回"）的时刻、拉开量、夹爪里有没有碗（robosuite 的 _check_grasp：两侧指垫都接触到碗）；
+每一步的末端位置与朝向、所在阶段、这一步是移位器（r）还是策略（p）在动（在执行动作之前判断）；
+每一步机械臂（含夹爪）与各设施 geom 的接触。geom 标签 = "刚体名:geom 名"，抽屉把手另标"(把手)"：带滑动关节的设施刚体里，
+geom 中心沿拉开方向（关节轴 × 关节范围均值的符号，刚体坐标系）距最外侧 geom 不到 HANDLE_DEPTH 的那些（把手横杆与两根支柱；
+前面板在横杆后 2.7 厘米）。汇总按"移位后第一条指令的谓词是否仍成立 × 阶段 2 成败"分组统计接触。
 输出：整条链与各阶段的成功率，与单独评估成功率之积对比；失败的阶段、事件、步数；第二阶段开始时离起始区域的距离；
 移位的步数与结果。结果存成 JSON，视频每 --video_every 个回合录 1 个，失败的全部录下来。
 """
-import argparse, json, os, time                                      # 标准库
+import argparse, collections, json, os, time                         # 标准库
 
 import numpy as np                                                  # 数值计算
 import torch                                                        # 策略推理
@@ -68,6 +72,7 @@ HOLD = 10                                                           # 事件或�
 KNOB = JOINTS.index("flat_stove_1_button")                          # fixture_qpos 里炉灶旋钮的下标
 KNOB_ZERO_FOR = "put the bowl on the stove"                         # --zero_knob 只在执行这条指令时生效
 UNMOVED_TOL = {"slide": 0.005, "hinge": 0.05}                       # --reset_unmoved：变化小于它算"没动过"（米 / 弧度）
+HANDLE_DEPTH = 0.025                                                # 抽屉刚体里距最外侧 geom 这么近以内的 geom 记为把手（米）
 
 
 def zero_knob(state, instruction):
@@ -119,6 +124,65 @@ def reset_unmoved(table):
             state["fixture_qpos"][j] = v["value"]
         return state
     return transform
+
+
+def contact_tables(scene):
+    """机械臂与设施接触检查用的表，从 MuJoCo 模型推出（仿真重建后刚体、geom 编号不变）。
+
+    返回 (robot：机器人根刚体子树的刚体编号集合，fixture_of：设施刚体编号 → 设施名，label：设施 geom 编号 → 标签)。
+    标签 "刚体名:geom 名"，把手加 "(把手)"（定义见模块说明）。
+    """
+    e = scene.env.env
+    m = e.sim.model
+
+    def chain(b):
+        out = [b]
+        while b != 0:
+            b = int(m.body_parentid[b])
+            out.append(b)
+        return out
+
+    chains = [chain(b) for b in range(m.nbody)]
+    subtree = lambda b0: {b for b in range(m.nbody) if b0 in chains[b]}
+    robot = subtree(m.body_name2id(e.robots[0].robot_model.root_body))
+    fixture_of = {b: name for name, obj in e.fixtures_dict.items() for b in subtree(m.body_name2id(obj.root_body))}
+    collide = lambda g: bool(m.geom_contype[g] or m.geom_conaffinity[g])
+    handle = set()
+    for j in range(m.njnt):
+        b = int(m.jnt_bodyid[j])
+        if int(m.jnt_type[j]) != 2 or b not in fixture_of:          # 只看设施上的滑动关节（抽屉）
+            continue
+        open_dir = m.jnt_axis[j] * np.sign(m.jnt_range[j].mean())   # 拉开方向（刚体坐标系）
+        gs = [g for g in range(m.ngeom) if int(m.geom_bodyid[g]) == b and collide(g)]
+        proj = {g: float(open_dir @ m.geom_pos[g]) for g in gs}
+        handle |= {g for g in gs if proj[g] >= max(proj.values()) - HANDLE_DEPTH}
+    label = {g: f"{m.body_id2name(int(m.geom_bodyid[g]))}:{m.geom_id2name(g) or g}{'(把手)' if g in handle else ''}"
+             for g in range(m.ngeom) if int(m.geom_bodyid[g]) in fixture_of}
+    return robot, fixture_of, label
+
+
+def part(label):
+    """接触标签 → 部件（刚体名，把手另标）："wooden_cabinet_1_cabinet_top:wooden_cabinet_1_g18(把手)" → "…cabinet_top(把手)"。"""
+    return label.split(":")[0] + ("(把手)" if label.endswith("(把手)") else "")
+
+
+def first_contacts(contacts, fixture_of_label, since=None, actor=None):
+    """逐步接触记录 → 每个设施第一次接触：{"step", "actor", "parts"（那一步接触的部件）, "steps"（从那一步起连续接触的步数）}。
+
+    contacts：[[步, 阶段, 执行者, [标签...]], ...]（只有有接触的步）；since / actor：只看这一步之后 / 这个执行者的接触。
+    """
+    out = {}
+    rows = [c for c in contacts if (since is None or c[0] > since) and (actor is None or c[2] == actor)]
+    for fx in sorted({fixture_of_label(l) for c in rows for l in c[3]}):
+        hit = [c for c in rows if any(fixture_of_label(l) == fx for l in c[3])]
+        s0 = hit[0][0]
+        steps = {c[0] for c in hit}
+        n = 0
+        while s0 + n in steps:
+            n += 1
+        out[fx] = {"step": s0, "actor": hit[0][2], "parts": sorted({part(l) for l in hit[0][3] if fixture_of_label(l) == fx}),
+                   "steps": n}
+    return out
 
 
 def intervened(e):
@@ -214,6 +278,9 @@ def main():
                                                          f"片段内最大变化 {v['max_range']:.3g}）" for v in unmoved[t].values()) or "无"))
     transform = zero_knob if args.zero_knob else reset_unmoved(unmoved) if args.reset_unmoved else None
 
+    robot_bodies, fixture_of, geom_label = contact_tables(scene)     # 评估方的接触记录用
+    label_fixture = {l: fixture_of[int(scene.env.env.sim.model.geom_bodyid[g])] for g, l in geom_label.items()}
+
     def grasped():                                                  # 评估方的记录：夹爪两侧指垫是否都接触到碗
         e = scene.env.env
         return bool(e._check_grasp(gripper=e.robots[0].gripper, object_geoms=e.objects_dict["akita_black_bowl_1"]))
@@ -243,10 +310,34 @@ def main():
                                   restore=RESTORE, max_inserts=args.max_inserts)
         rec = VideoRecorder(scene, cameras=("agentview", "robot0_eye_in_hand"))
         mon = {"event": "-", "upper": "-", "drawer_at_switch": None, "open": True, "pushbacks": [],
-               "min_drawer": None, "checks": [], "first_after_repo": None, "first_true1": None}
+               "min_drawer": None, "checks": [], "first_after_repo": None, "first_true1": None,
+               "actor": None, "traj": [], "contacts": [], "policy2_start": None}
+
+        def env_step(action):                                       # 执行之前记下这一步是移位器还是策略在动
+            mon["actor"] = "r" if mid.repositioning else "p"
+            return scene.step(action)
 
         def on_step(ev, cmds):
             drawer = -100 * float(mid.state["fixture_qpos"][0])      # 上层抽屉拉开量（厘米）
+            # 评估方：逐步记录末端轨迹、执行者、机械臂与设施的接触（只读仿真，不影响行为）
+            stage = min(planner.stage, len(plan) - 1)
+            mon["traj"].append([mid.step, stage, mon["actor"], *np.round(mid.state["eef_pos"], 4).tolist(),
+                                *np.round(mid.state["eef_quat"], 4).tolist()])
+            d, m = scene.env.env.sim.data, scene.env.env.sim.model
+            touched = set()
+            for c in d.contact[:d.ncon]:
+                b1, b2 = int(m.geom_bodyid[c.geom1]), int(m.geom_bodyid[c.geom2])
+                if b1 in robot_bodies and b2 in fixture_of:
+                    touched.add(geom_label[c.geom2])
+                elif b2 in robot_bodies and b1 in fixture_of:
+                    touched.add(geom_label[c.geom1])
+            if touched:
+                mon["contacts"].append([mid.step, stage, mon["actor"], sorted(touched)])
+            if ev is not None and ev.kind == "reposition":           # 阶段 2 的策略从下一步开始
+                mon["policy2_start"] = mid.step
+            elif mon["policy2_start"] is None and cmds and any(c.kind == "instruct" and c.instruction == plan[1][0]
+                                                                and c.mode == "new" for c in cmds) and not mid.repositioning:
+                mon["policy2_start"] = mid.step                     # 没有移位：切换的那一步之后就是策略
             # 评估方：阶段 1 谓词第一次成立的步数（= 单独评估判成功的那一步）。本步有事件时上层可能已经切到下一条指令，
             # 所以"这一步执行的是不是第一条指令"按事件所属的指令判断；没有事件时按当前阶段判断
             ran_first = (ev.instruction == plan[0][0] if ev is not None
@@ -289,7 +380,7 @@ def main():
             for _ in range(HOLD if hold else 1):                    # 事件或上层命令：停留 0.5 秒并加红框
                 rec.capture(lines, highlight=hold)
 
-        r = run_episode(planner, mid, task, state, seed, scene.step, tick_every=args.tick_every,
+        r = run_episode(planner, mid, task, state, seed, env_step, tick_every=args.tick_every,
                         max_total_steps=max_total, on_step=on_step)
         success = all(scene.check(g) for g in final_goals)
         for _ in range(rec.fps):                                    # 结尾停留 1 秒
@@ -309,6 +400,12 @@ def main():
                             bowl_rel_top_region_cm=np.round(100 * (mid.state["obj_pos"][0] - mid.state["site_pos"][1]), 1).tolist(),
                             bowl_grasped=grasped())
         e["stages"] = stage_stats(e, len(plan))
+        e["traj"] = mon["traj"]                                     # [步, 阶段, 执行者 r/p, 末端位置 3, 末端四元数 xyzw 4]
+        e["contacts"] = mon["contacts"]                             # [步, 阶段, 执行者, [设施 geom 标签...]]（只记有接触的步）
+        e["policy2_start"] = mon["policy2_start"]                   # 阶段 2 的策略从这一步之后开始动（移位结束的那一步）
+        e["first_contact"] = first_contacts(mon["contacts"], label_fixture.get)
+        e["first_contact_stage2_policy"] = (first_contacts(mon["contacts"], label_fixture.get, since=mon["policy2_start"],
+                                                           actor="p") if mon["policy2_start"] is not None else {})
         if ep % args.video_every == 0 or not success:
             e["video"] = str(rec.save(os.path.join(out, "videos", f"chain_ep{ep:02d}_{'succ' if success else 'fail'}.mp4")))
         del rec
@@ -391,6 +488,33 @@ def main():
                      and e["start_checks"][0]["dist_after"] > e["start_checks"][0]["threshold"]]
             if stuck:
                 print(f"  没到达起始区域的回合（回合, 移位后距离厘米）：{stuck}")
+
+    # 机械臂与设施的接触（评估方记录）：进入阶段 2 的回合，按"移位后第一条指令的谓词是否仍成立 × 阶段 2 成败"分组
+    s2 = [e for e in episodes if e["stages"][1]["reached"] and e["policy2_start"] is not None]
+    if s2:
+        fixtures = sorted({fx for e in s2 for fx in e["first_contact_stage2_policy"]} |
+                          {fx for e in s2 for fx in e["first_contact"]})
+        print(f"\n机械臂与设施的接触（阶段 2 策略阶段 = 移位结束之后；r = 移位器，p = 策略）：进入阶段 2 的 {len(s2)} 回合")
+        for fx in fixtures:
+            print(f"  {fx}：")
+            for key in (True, False, None):
+                for ok in (True, False):
+                    grp = [e for e in s2 if e["first_goal_after_reposition"] is key and e["stages"][1]["done"] is ok]
+                    if not grp:
+                        continue
+                    hit = [e["first_contact_stage2_policy"][fx] | {"rel": e["first_contact_stage2_policy"][fx]["step"] - e["policy2_start"]}
+                           for e in grp if fx in e["first_contact_stage2_policy"]]
+                    repo = sum(any(c[2] == "r" and any(label_fixture.get(l) == fx for l in c[3]) for c in e["contacts"]) for e in grp)
+                    parts = collections.Counter(p_ for h in hit for p_ in h["parts"])
+                    head = {True: "移位后第一条指令仍成立", False: "移位后第一条指令已不成立", None: "没有移位"}[key]
+                    line = (f"    {head}、阶段 2 {'成功' if ok else '失败'}：{len(grp)} 回合，策略阶段碰到 {len(hit)}"
+                            f"，移位时碰到 {repo}")
+                    if hit:
+                        rel = np.array([h["rel"] for h in hit])
+                        dur = np.array([h["steps"] for h in hit])
+                        line += (f"；第一次接触在策略开始后第 {np.median(rel):.0f} 步（中位数，{rel.min()}~{rel.max()}），"
+                                 f"连续 {np.median(dur):.0f} 步（{dur.min()}~{dur.max()}）；第一次接触的部件 {dict(parts)}")
+                    print(line)
 
     if monitor is not None:                                         # 任务 3：阶段 2 里抽屉被推回
         pb = [e for e in episodes if e["pushbacks"]]
