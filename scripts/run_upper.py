@@ -11,7 +11,7 @@
 与 run_chain.py 相同的部分：场景、起点（第一条指令所属任务的官方初始状态）、回合种子
 （--seed + 1000 × 第一条指令的编号 + 回合号）、中间层的构造（停滞检测、done 消抖、起始区域与移位）。
 不同的只有上层：LLMPlanner 不知道计划，只看到 --goal 的文字、技能库（checkpoint 会的全部原子指令）、事件和画面。
-成功仍按仿真真值判断，与 run_chain 相同：C1~C3 = 结束时链里每条指令的完成谓词都成立；任务 3 = 完整 BDDL 目标。
+成功仍按仿真真值判断，与 run_chain 相同：C1~C4 = 结束时链里每条指令的完成谓词都成立；任务 3 = 完整 BDDL 目标。
 另外统计"上层自己宣布的结局"（finish / cannot / budget / invalid / error）与真值的对照。
 
 上层的画面：--cams 的相机（默认正面 agentview），--size 像素；每 --frame_every 步存一帧，每次调用送最近 --n_frames 帧，
@@ -33,6 +33,7 @@ DEFAULT_GOALS = {                                                   # 上层看�
     "C1": "Open the middle drawer of the cabinet and turn on the stove.",
     "C2": "Turn on the stove and put the bowl on it.",
     "C3": "Put the wine bottle on the rack, then open the middle drawer of the cabinet.",
+    "C4": "Turn on the stove, then open the middle drawer of the cabinet.",
 }
 HOLD = 10                                                           # 事件或上层决定时画面停留的帧数（0.5 秒）
 
