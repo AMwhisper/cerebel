@@ -79,6 +79,7 @@ cerebel/
 │   ├── compute_start_regions.py  # 每条指令的起始区域（训练片段第一帧的末端位置与朝向）→ start_regions.json
 │   ├── augment_fixtures.py  # A′ 反事实增强：只改示教里没动过的设施关节，逐帧设状态重读，检查接触与目标谓词
 │   ├── augment_objects.py   # 物体状态增强：只改片段里没被移动过的一个物体（投放 / 其他技能终态 + 物理放稳），逐帧检查接触、支撑与目标谓词
+│   ├── filter_object_variants.py  # 从物体变体文件里删掉一类变体（留一法），其余原样复制并逐个核对
 │   ├── train_pusht.py       # Push-T 训练（warm-up + 余弦学习率、EMA、梯度裁剪、可选环境评估）
 │   └── eval_ckpt.py         # 用更多回合单独评估 Push-T checkpoint（从同目录导入 train_pusht）
 ├── tests/                   # 单元测试：python tests/<文件>.py 或 pytest tests/
@@ -117,6 +118,8 @@ python scripts/encode_instructions.py # CLIP 指令 / 改写 / 元素名字编�
 python scripts/compute_start_regions.py  # 每条指令的起始区域 → start_regions.json（只用训练集片段）
 python -u scripts/augment_fixtures.py    # A′ 反事实增强 → libero_goal_states_aug.hdf5（只用训练集片段，约 2 分钟）
 python -u scripts/augment_objects.py     # 物体状态增强 → libero_goal_states_objaug.hdf5（只用训练集片段，约 6 分钟）
+python scripts/filter_object_variants.py --out data/cerebel/libero_goal_states_objaug_loo_combo.hdf5 --instructions "open the middle drawer of the cabinet"   # 留一法：组合
+python scripts/filter_object_variants.py --out data/cerebel/libero_goal_states_objaug_loo_state.hdf5   # 留一法：状态
 python scripts/analyze_states.py
 python -m cerebel.data.libero_goal    # 数据集自检（含 token 接口）
 ```
@@ -272,6 +275,7 @@ nohup python -u scripts/train_libero.py --out runs/libero/names_s1 --object_name
 nohup python -u scripts/train_libero.py --out runs/libero/names_aug_s1 --object_names --aug data/cerebel/libero_goal_states_aug.hdf5 --seed 1 > runs/libero/names_aug_s1.log 2>&1 &
 nohup python -u scripts/train_libero.py --out runs/libero/names_objaug --object_names --aug data/cerebel/libero_goal_states_objaug.hdf5 > runs/libero/names_objaug.log 2>&1 &   # 物体增强（加 --seed 1 → names_objaug_s1）
 nohup python -u scripts/train_libero.py --out runs/libero/names_aug_objaug --object_names --aug data/cerebel/libero_goal_states_aug.hdf5 data/cerebel/libero_goal_states_objaug.hdf5 > runs/libero/names_aug_objaug.log 2>&1 &   # A′ + 物体（加 --seed 1 → names_aug_objaug_s1）
+# 留一法：物体变体文件换成 libero_goal_states_objaug_loo_{combo,state}.hdf5 → runs/libero/names_aug_objaug_loo{combo,state}[_s1]
 ```
 
 `runs/libero/{base,names}_v1_fixed_placement/` 是用 v1 数据（设施摆放错误）训练、完成 58 个 epoch 后停止的两组，不是基线；它们的原始日志被误覆盖，`runs/libero/*_v1_fixed_placement.log` 是从 checkpoint 里的验证 loss 重建的摘要。
@@ -368,7 +372,7 @@ python -m cerebel.runtime                          # 自检：假环境 + 假策
 python -u scripts/run_chain.py                     # A：stalled 只报告（默认），names/ep0100.pt，50 回合（约 2.5 分钟）
 python -u scripts/run_chain.py --preconditions     # B：A + 上层每 20 步检查前置条件
 python -u scripts/run_chain.py --on_stall retry    # 最早的一版：stalled 后重新下达一次
-python -u scripts/run_chain.py --chain C1 --reposition   # 组合任务 C1 / C2 / C3；切换指令时不在起始区域就先移位
+python -u scripts/run_chain.py --chain C1 --reposition   # 组合任务 C1 / C2 / C3 / C4；切换指令时不在起始区域就先移位
 python -u scripts/run_chain.py --done_hold 1             # 关掉 done 消抖（谓词第一次成立就交接）
 python -u scripts/run_chain.py --chain C2 --reposition --zero_knob   # 诊断：放碗时策略看到的炉灶旋钮置 0
 python -u scripts/run_chain.py --chain C1 --reposition --reset_unmoved   # 诊断：每条指令训练中没动过的关节，策略看到训练值
@@ -589,6 +593,24 @@ python -u scripts/traj_classify.py [--selftest | --validate_only]        # C3 �
   与真实值的微小差别让扩散采样走了不同的轨迹；阶段 1 48/50（单独评估 47/50，失败回合 ep 11、40 两边都有）。
 - 这仍是诊断：真实系统里"没动过的关节"是训练集的统计，换值等于让策略忽略这些关节的真实状态。正式修复见"下一步"里的 A′
   （逐帧设状态生成反事实数据，让策略自己学会不依赖无关状态）。
+
+**C4（反向的 C1：打开炉灶 → 打开中层抽屉）**（2026-12-16；`--chain C4 --reposition`，hold 10，50 回合，场景与起点用"turn on the stove"
+所属任务的官方初始状态）。起因：接 GPT 上层（`scripts/run_upper.py`，中间层 names）的 C1 ep 3 里，上层在"打开中层抽屉"第一次 stalled
+时改去开炉灶，之后回头拉抽屉七八次都失败；推测与 C2 是同一个问题、方向相反——"打开中层抽屉"的训练数据里炉灶都是关的。
+预测与判据事先定下（阶段 2 对同一模型单独评估 #0，Fisher 双侧 p < 0.05）：names 显著更低；names + `--reset_unmoved`、A′、A′ + 物体都不显著更低。
+结果在各模型目录的 `chain_C4_ep0100_n50_s0_report_repo_hold10[_resetunmoved]/`，日志同名 `.log`。
+
+| 组 | 阶段 1 | 阶段 2 | 整条链 | 单独评估 #0 | p | 阶段 1 核对 |
+|---|---|---|---|---|---|---|
+| names | 49/50 | **0/49** | 0/50 | 47/50 | 5e-25（显著更低） | 50/50 |
+| names + `--reset_unmoved` | 49/50 | 47/49 | 46/50 | 47/50 | 1 | 50/50 |
+| A′（names_aug） | 50/50 | 47/50 | 47/50 | 49/50 | 0.62 | 50/50 |
+| A′ + 物体（names_aug_objaug） | 50/50 | 46/50 | 46/50 | 49/50 | 0.36 | 50/50 |
+
+- **三条预测都成立，推测得到支持**：炉灶开着时，基线"打开中层抽屉"0/49；只把策略看到的没动过的关节换成训练值就回到 47/49；
+  A′（"打开中层抽屉 × 旋钮"的变体 96/96 被接受）和 A′ + 物体都不受影响。阶段 2 开始时旋钮 0.29~1.62 弧度（中位约 1.3），炉灶确实开着。
+- 失败分类（`c3_world.episode` 的规则）：names 49 个失败里拉开不足 13、中层抽屉处没拉开 26、离开柜子 10、**停在上层抽屉 0**、早接触 0——
+  与 GPT 上层那次"卡在上层把手上"的症状不同：这里策略到了中层把手，但拉不开或只拉开一部分。其余三组共失败 9 个，也没有停在上层抽屉。
 
 ### 相关性的粒度（3b 设计"相关物体列表"接口时要用）
 
@@ -959,7 +981,55 @@ C3 在各自的 `chain_C3_ep0100_n50_s0_report_repo_world/`；8 个模型按高�
 - 事先没定、值得注意：#6"把盘子推到炉灶前"加物体增强后两种子合并 names 83 → 76/100、A′ 86 → 73/100（后者 p 约 0.03，
   但这是 11 条指令里挑出来的，有多重比较）。
 - 说明：S2 直接用了"酒瓶放到酒架"示教的终态，覆盖的正是 C3 的状态；这说明针对性的物体增强有效，不说明对没覆盖的组合
-  （如碗在抽屉里）也有效。每组"酒瓶在酒架上"只有 23~31 个回合。
+  （如碗在抽屉里）也有效。每组"酒瓶在酒架上"只有 23~31 个回合。（留一法见下：删掉这类变体后仍然有效。）
+
+**A′ + 物体增强的回归检查**（2026-12-16；能否接班成为默认模型。判据事先定下：阶段 2 成功率两种子合并，A′ + 物体比 A′ 低且
+Fisher 双侧 p < 0.05 记为"回退"）。设置同"A′ 评估结果"（C1、C2 开 `--reposition`，任务 3 不开；hold 1 与 hold 10）；
+A′ 种子 0 用已有结果，种子 1（`names_aug_s1`）与 A′ + 物体两个种子是这次跑的（各模型目录下 `chain_C1_*`、`chain_C2_*`、`chain_ep0100_*`，
+日志同名 `.log`）。新跑的 12 组阶段 1 都与各自单独评估 50/50 逐回合一致。每格：阶段 2 成功 / 进入阶段 2。
+
+| 链 | 设置 | A′ 种子 0 | A′ 种子 1 | A′+物体 种子 0 | A′+物体 种子 1 | A′ 合并 | A′+物体 合并 | p | 判定 |
+|---|---|---|---|---|---|---|---|---|---|
+| C1 | hold 1 | 49/49 | 47/47 | 49/49 | 49/49 | 96/96 | 98/98 | 1 | 无回退 |
+| C1 | hold 10 | 48/49 | 47/47 | 49/49 | 48/48 | 95/96 | 97/97 | 0.5 | 无回退 |
+| C2 | hold 1 | 48/50 | 50/50 | 48/50 | 48/50 | 98/100 | 96/100 | 0.68 | 无回退 |
+| C2 | hold 10 | 49/50 | 48/50 | 48/50 | 48/50 | 97/100 | 96/100 | 1 | 无回退 |
+| 任务 3 | hold 1 | 36/40 | 33/41 | 38/43 | 35/39 | 69/81 | 73/82 | 0.49 | 无回退 |
+| 任务 3 | hold 10 | 39/40 | 33/41 | 37/43 | 34/39 | 72/81 | 71/82 | 0.81 | 无回退 |
+
+**#6"把盘子推到炉灶前"复查**（判据事先定下：两种子合并各 400 回合，两组检验各用 α = 0.025）。每个模型 200 回合 = 已有的单独评估
+（`--seed 0`）+ `--seed 100 / 200 / 300` 各 50 回合（只评 #6，`eval_ep0100_n50_s{100,200,300}_i6/`）：`eval_libero.py` 的回合种子 =
+`--seed` + 1000 × 指令编号 + 回合号，同时决定设施摆放和扩散噪声，初始状态按回合号取同样的 50 个；用 100、200、300 而不是 1、2、3，
+是为了不与 `--seed 0` 的回合种子重叠。
+
+| 配置 | 种子 0 模型 | 种子 1 模型 | 合并 |
+|---|---|---|---|
+| names | 178/200 | 156/200 | 334/400 = 83.5% |
+| names + 物体 | 159/200 | 148/200 | 307/400 = 76.8% |
+| A′ | 182/200 | 156/200 | 338/400 = 84.5% |
+| A′ + 物体 | 139/200 | 147/200 | 286/400 = 71.5% |
+
+- **两组都确认变差**：names + 物体对 names p = 0.021，A′ + 物体对 A′ p = 1.2e-5（都 < 0.025）。原因还没查。
+- 同一配置两个训练种子之间差别也大（names 178 对 156，A′ 182 对 156）。
+
+**留一法：物体增强对没见过的组合是否有效**（判据事先定下；"酒瓶在酒架上"变体 = 物体是酒瓶、支撑集含酒架、放稳后高于 1.10 米，S1、S2 一视同仁）
+- 文件（`scripts/filter_object_variants.py` 从 `libero_goal_states_objaug.hdf5` 过滤，不重新生成，其余变体逐个相同）：
+  - LOO-组合 `libero_goal_states_objaug_loo_combo.hdf5`：只删"打开中层抽屉"片段里的这类变体（31 个），剩 2621 个；
+  - LOO-状态 `libero_goal_states_objaug_loo_state.hdf5`：删掉全部指令里的这类变体（295 个），剩 2357 个。
+  - 源文件里这类变体按指令：#0 31、#3 53、#8 37、#5 43、#7 36、#6 34、#9 34、#1 27，其余 0（#10 里酒瓶是目标物体，#2、#4 不增强酒瓶）。
+- 训练：A′ + LOO-组合、A′ + LOO-状态，各种子 0、1（`runs/libero/names_aug_objaug_loo{combo,state}[_s1]`），超参数与 `names_aug_objaug` 相同；
+  10 个归一化缓冲区与基线逐位相同。最终验证 loss：LOO-组合 0.0414、0.0439，LOO-状态 0.0413、0.0444。
+  C3 阶段 1 与各自单独评估 50/50 逐回合一致。按高度分组的汇总 `runs/libero/c3_world_loo.md`。
+
+| C3 第二步"酒瓶在酒架上" | 种子 0 | 种子 1 | 合并 | 对 A′ + 物体（49/50） | 对 A′（25/56） | 结论 |
+|---|---|---|---|---|---|---|
+| A′ + LOO-组合 | 27/29 | 27/27 | 54/56 = 96% | p = 1 | p = 7e-10 | **能泛化** |
+| A′ + LOO-状态 | 27/28 | 25/27 | 52/55 = 95% | p = 0.62 | p = 5e-9 | **能泛化** |
+
+- 解读：删掉"打开中层抽屉 × 酒瓶在酒架上"这个组合、甚至删掉所有指令里的"酒瓶在酒架上"状态，C3 的结果都与完整的物体增强一样。
+  起作用的不是见过这个确切状态，而是"非目标物体换到各种位置"的增强本身。
+- 失败：4 个模型第二步一共失败 5 次（拉开不足 3、中层抽屉处没拉开 1、离开柜子 1），早接触 0。
+- 单独评估两种子合并：A′ + LOO-组合 946/1100 = 86.0%，A′ + LOO-状态 943/1100 = 85.7%（A′ 85.9%，A′ + 物体 86.5%）。
 
 ## Push-T 基线（Transformer 扩散策略）
 
@@ -1039,7 +1109,11 @@ env = 每回合最大覆盖率的均值，成功率 ± 标准误 √(p(1-p)/n)�
 - [x] 物体增强的归一化：(a) `stats()` 只用原片段（缓冲区与基线逐位相同）+ (b) S1 只在原数据范围内投放，重新生成
 - [x] 训练 names + 物体增强、A′ + 物体增强，各两个种子：C3"酒瓶在酒架上"A′ + 物体 49/50（A′ 25/56，基线 56/62），
   names + 物体 59/59；单独评估 86.5% / 86.5%（names 87.9%，A′ 85.9%），都在噪声内（见"物体状态增强"的结果）
-- [ ] #6"把盘子推到炉灶前"在物体增强下变差（A′ 86 → 73/100，未预先设定的比较），需要更多回合或种子确认
+- [x] A′ + 物体增强的回归检查（C1、C2、任务 3，hold 1 / 10）：全部无回退
+- [x] #6 复查（各 400 回合）：names + 物体 76.8% 对 83.5%（p = 0.021），A′ + 物体 71.5% 对 84.5%（p = 1e-5），确认变差
+- [ ] #6 在物体增强下变差的原因
+- [x] 留一法：删掉"酒瓶在酒架上"的组合（54/56）或状态本身（52/55），C3 结果与完整物体增强相同，能泛化
+- [x] C4（打开炉灶 → 打开中层抽屉）：基线阶段 2 0/49，`--reset_unmoved` 47/49，A′ 47/50，A′ + 物体 46/50；与 C2 是同一个问题
 - [ ] C（相关性屏蔽）放在 A′ 之后；接口按"相关性的粒度"一节设计（部件级）
 
 ## 待做的实验（按设计原则排序）
