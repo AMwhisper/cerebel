@@ -12,6 +12,7 @@
 运行 `python -m cerebel.data.libero_goal` 会打印统计信息并做几项检查。
 """
 import collections
+import os
 
 import h5py
 import numpy as np
@@ -335,19 +336,28 @@ def load_name_embeddings(path=EMBEDDINGS_PATH):
              "sites": torch.stack([names[n] for n in SITE_NAMES]).float()}, emb["model"])
 
 
-def variant_obs(raw, start, n, site_pos, fixture_qpos):
-    """一个反事实变体的 [n, 72] 观测：原片段的原始量换上变体的 site_pos、fixture_qpos，再走 build_obs。
+VARIANT_KEYS = ("site_pos", "fixture_qpos", "obj_pos", "obj_quat")   # 变体可以替换的原始量
 
-    raw：提取文件里该示教的组（或 {键: 数组} 字典）。变体只改设施关节和随之移动的标记点
-    （scripts/augment_fixtures.py 已排除任何与被改刚体接触的机器人与物体），其余原始量取原片段。
+
+def variant_obs(raw, start, n, site_pos=None, fixture_qpos=None, obj_pos=None, obj_quat=None):
+    """一个反事实变体的 [n, 72] 观测：原片段的原始量换上变体给出的那些（None = 不换），再走 build_obs。
+
+    raw：提取文件里该示教的组（或 {键: 数组} 字典）。
+      A′（scripts/augment_fixtures.py）：site_pos、fixture_qpos——只改设施关节和随之移动的标记点，
+        已排除任何与被改刚体接触的机器人与物体；
+      物体增强（scripts/augment_objects.py）：obj_pos、obj_quat——只改一个没被移动过的物体，
+        已排除它与机械臂、其他物体、支撑以外的刚体接触，以及支撑件移动。
+    其余原始量取原片段。
     """
     d = {k: raw[k][start:start + n] for k in RAW_KEYS}
-    d["site_pos"], d["fixture_qpos"] = site_pos, fixture_qpos
+    for k, v in (("site_pos", site_pos), ("fixture_qpos", fixture_qpos), ("obj_pos", obj_pos), ("obj_quat", obj_quat)):
+        if v is not None:
+            d[k] = v
     return build_obs(d)
 
 
 def load_variants(cfg: Config, segments, aug_path, n_val_demos, split_seed):
-    """读 scripts/augment_fixtures.py 的变体，按片段组织。
+    """读 scripts/augment_fixtures.py 或 scripts/augment_objects.py 的变体，按片段组织。
 
     segments：数据集自己的（训练集）片段。变体按（任务, 示教, 片段起点）对上片段；变体文件的划分参数必须与数据集相同，
     且每个变体都必须对得上——验证示教的变体（如果有）会在这里报错，不会混进训练。
@@ -366,8 +376,10 @@ def load_variants(cfg: Config, segments, aug_path, n_val_demos, split_seed):
                     n = len(segments[k]["obs"])
                     assert int(g.attrs["length"]) == n, (task, demo, name)
                     for v in sorted(g, key=lambda x: int(x[1:])):   # v0, v1, ...
+                        keys = set(g[v].keys())
+                        assert keys and keys <= set(VARIANT_KEYS), f"变体 {task}/{demo}/{name}/{v} 有不认识的字段 {keys}"
                         chunks.append(variant_obs(ext[task][demo], segments[k]["start"], n,
-                                                  g[v]["site_pos"][()], g[v]["fixture_qpos"][()]))
+                                                  **{key: g[v][key][()] for key in keys}))
                         var_start[k].append(m)
                         m += n
     var_obs72 = np.concatenate(chunks) if chunks else np.zeros((0, cfg.obs_dim), np.float32)
@@ -390,7 +402,8 @@ class LiberoGoalTokenDataset(Dataset):
     object_names=True：objects 变成 [To, 4, 9+512]、sites 变成 [To, 7, 3+512]，
     每个元素的位姿后面拼上它名字的 CLIP 向量（见 OBJECT_NAMES / SITE_NAMES）。stats() 只含位姿部分。
 
-    aug_path（只对训练集生效）：scripts/augment_fixtures.py 的反事实变体。每次取样本时，从"该窗口所属片段的原片段
+    aug_path（只对训练集生效）：反事实变体文件（scripts/augment_fixtures.py 的设施变体、scripts/augment_objects.py 的
+    物体变体），一个路径或路径列表；多个文件时每个片段的变体合在一起。每次取样本时，从"该窗口所属片段的原片段
     和它的 K 个变体"里均匀随机挑一个（torch 随机数，每个 DataLoader worker 不同），取同样位置的窗口；动作永远来自原片段。
     数据集长度、窗口、训练步数都与不加增强时相同；变体不拼进数据集。stats() 包含变体（min-max 只看范围）。
     不给 aug_path 时不消耗随机数，样本与之前完全相同。验证集永远只用原片段。
@@ -418,7 +431,15 @@ class LiberoGoalTokenDataset(Dataset):
         self.seg_start = np.cumsum([0] + [len(s["obs"]) for s in self.segments])[:-1]   # 每个片段在 obs72 里的起点
         self.var_obs72, self.var_start, self.n_variants = None, None, None
         if train and aug_path is not None:                     # 反事实变体：只用于训练集
-            self.var_obs72, self.var_start = load_variants(cfg, self.segments, aug_path, n_val_demos, seed)
+            paths = [aug_path] if isinstance(aug_path, (str, os.PathLike)) else list(aug_path)
+            chunks, self.var_start, m = [], [[] for _ in self.segments], 0
+            for p in paths:                                    # 多个文件：变体按片段合在一起，下标依次错开
+                obs72, starts = load_variants(cfg, self.segments, p, n_val_demos, seed)
+                for k, st in enumerate(starts):
+                    self.var_start[k] += [m + x for x in st]
+                chunks.append(obs72)
+                m += len(obs72)
+            self.var_obs72 = np.concatenate(chunks)
             self.n_variants = np.array([len(v) for v in self.var_start])
 
     def stats(self):

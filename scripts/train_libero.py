@@ -7,7 +7,8 @@
 
 观测模态见 cerebel.data.libero_goal.token_specs：objects / sites 是 set，fixture / proprio / instruction 是 lowdim。
 训练/验证按示教划分（每条指令 2 条验证示教，任务 3 整条示教留出），归一化统计量只来自训练集。
---aug：A′ 反事实变体（scripts/augment_fixtures.py）。训练集每次取样本时从原片段和它的变体里均匀挑一个，
+--aug：反事实变体文件，可以给多个（A′ 设施变体 scripts/augment_fixtures.py、物体变体 scripts/augment_objects.py；
+多个文件时每个片段的变体合在一起）。训练集每次取样本时从原片段和它的变体里均匀挑一个，
 数据集长度与训练步数不变；验证集只用原片段，验证 loss 可以与不加增强的基线直接比较。
 验证 loss 按指令分别统计，固定随机种子（每个 epoch 用同样的扩散噪声和步数，曲线之间可比）；
 每个 epoch 打印总体均值、11 条指令的平均值和最差的 3 条，全部 11 个值存进 checkpoint。
@@ -73,7 +74,7 @@ def main():                                                         # 入口
     ap.add_argument("--object_names", action="store_true")          # objects / sites 元素拼上名字的 CLIP 向量
     ap.add_argument("--n_val_demos", type=int, default=2)           # 每条指令留几条示教做验证
     ap.add_argument("--split_seed", type=int, default=42)           # 训练/验证划分的随机种子
-    ap.add_argument("--aug", default=None)                          # A′ 反事实变体文件（只用于训练集），None = 不增强
+    ap.add_argument("--aug", nargs="+", default=None)               # 反事实变体文件（A′ 设施 / 物体增强，可给多个；只用于训练集），None = 不增强
     ap.add_argument("--seed", type=int, default=0)                  # 初始化与训练的随机种子
     ap.add_argument("--save_every", type=int, default=10)           # 每隔几个 epoch 保存一个 ep*.pt
     ap.add_argument("--out", default="runs/libero/tdp")             # checkpoint 目录，每个实验用新的
@@ -114,7 +115,7 @@ def main():                                                         # 入口
           f"state_noise: {args.state_noise} m  object_names: {args.object_names}", flush=True)  # 概要
     if train_ds.var_obs72 is not None:                              # 增强概况
         nv = train_ds.n_variants
-        print(f"反事实变体 {args.aug}：{nv.sum()} 个，{(nv > 0).sum()}/{len(nv)} 个训练片段有变体，"
+        print(f"反事实变体 {' + '.join(args.aug)}：{nv.sum()} 个，{(nv > 0).sum()}/{len(nv)} 个训练片段有变体，"
               f"每个片段 {nv.min()}~{nv.max()} 个（平均 {nv.mean():.2f}）；取到原片段的概率按窗口平均 "
               f"{np.mean(1 / (nv[train_ds.window_seg] + 1)):.2f}", flush=True)
     print("按最小范围（或常数规则）放宽的维度：" + "，".join(f"{k} {n}" for k, n in policy.normalizer.n_widened.items()), flush=True)
