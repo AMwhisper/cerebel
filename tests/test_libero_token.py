@@ -310,8 +310,7 @@ def test_aug_sampling():                                              # 原片�
     counts = np.array(list(seen.values()))
     assert counts.min() > 0.5 * counts.mean(), counts                 # 大致均匀
     st, st_aug = tr.stats(), tr_aug.stats()
-    assert st_aug["fixture"].shape[0] == st["fixture"].shape[0] + len(tr_aug.var_obs72)   # 统计量包含变体
-    assert np.array_equal(st_aug["action"], st["action"])
+    assert st_aug.keys() == st.keys() and all(np.array_equal(st_aug[k], st[k]) for k in st)   # 统计量只用原片段，与不加增强相同
     print(f"  反事实变体：{nv.sum()} 个，{(nv > 0).sum()}/{len(nv)} 个训练片段有变体；窗口 {i}（片段 {k}，K={K}）"
           f"取样分布 {sorted(counts.tolist())}")
 
