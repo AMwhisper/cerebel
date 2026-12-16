@@ -46,6 +46,7 @@ cerebel/
 ├── src/cerebel/
 │   ├── config.py            # 超参数；ROOT = 项目根目录，数据路径基于它，不依赖当前工作目录
 │   ├── runtime.py           # 上层 ↔ 中间层的事件接口（Event / Command / on_tick 慢环）、中间层 Cerebel、StallDetector、ScriptedPlanner（前置条件）、Repositioner（移到起始区域）、run_episode
+│   ├── upper/               # 大模型上层：LLMPlanner（start / on_event / on_tick → Command）、模型客户端（OpenAI / 脚本 / 回放）；python -m cerebel.upper 自检
 │   ├── interface/           # 导出 ModalitySpec
 │   │   └── modality.py      # ModalitySpec（含 normalize / min_range / norm_dims）+ 各模态 tokenizer（lowdim / image / set）→ token 序列与 padding mask
 │   ├── policies/diffusion/  # 导出 TransformerDiffusionPolicy、EMA
@@ -71,7 +72,8 @@ cerebel/
 │   ├── train_libero.py      # LIBERO-Goal 训练（token 接口；按指令统计验证 loss；不做环境评估）
 │   ├── eval_libero.py       # 在 LIBERO 环境中逐条指令评估 checkpoint：成功率、平均步数、11×11 混淆矩阵、视频、JSON
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
-│   ├── run_chain.py         # 任务链评估：写死的上层给出两条指令（任务 3、C1~C3），中间层依次执行；stalled 处理、前置条件监控、起始区域移位、done 消抖、诊断用观测变换（关节 / 物体）、逐回合对照；评估方逐步记录末端轨迹、机械臂–设施接触、设施关节与物体位姿
+│   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
+│   ├── run_chain.py         # 任务链评估：写死的上层给出两条指令（任务 3、C1~C4），中间层依次执行；stalled 处理、前置条件监控、起始区域移位、done 消抖、诊断用观测变换（关节 / 物体）、逐回合对照；评估方逐步记录末端轨迹、机械臂–设施接触、设施关节与物体位姿
 │   ├── route_metrics.py     # 路线统计（只读）：示教与链式评估第一次碰柜子的步数、贴近柜面时的高度与偏航；多个模型的 C3 汇总表；接触检查的表（run_chain 也用）
 │   ├── sensitivity_objects.py  # 敏感性分析（只做前向）："打开中层抽屉"的示教观测里只改一个无关物体，预测动作变多少
 │   ├── c3_world.py          # C3 第二步逐回合分析（只读，需要 run_chain 的 world 记录）：按酒瓶实际高度分组、失败分类
@@ -1031,6 +1033,60 @@ A′ 种子 0 用已有结果，种子 1（`names_aug_s1`）与 A′ + 物体两
 - 失败：4 个模型第二步一共失败 5 次（拉开不足 3、中层抽屉处没拉开 1、离开柜子 1），早接触 0。
 - 单独评估两种子合并：A′ + LOO-组合 946/1100 = 86.0%，A′ + LOO-状态 943/1100 = 85.7%（A′ 85.9%，A′ + 物体 86.5%）。
 
+## 大模型上层（`cerebel.upper`、`scripts/run_upper.py`）
+
+```bash
+python -m cerebel.upper                                              # 自检：不联网、不需要 LIBERO（8 组）
+python -u scripts/run_upper.py --client scripted --chain C1 --reposition --episodes 50 --video_every 10 \
+    --compare_to runs/libero/names/chain_C1_ep0100_n50_s0_report_repo_hold10/results.json   # 管线核对（不联网）
+export OPENAI_API_KEY=...                                            # 只从环境变量读，不写进代码、不提交
+python -u scripts/run_upper.py --chain C1 --reposition --episodes 5                        # 接 GPT，先跑 5 回合看费用和日志
+python -u scripts/run_upper.py --ckpt runs/libero/names_aug/ep0100.pt --chain C1 --reposition --episodes 50
+python -u scripts/run_upper.py --chain C3 --reposition --episodes 5 --goal "Put the bottle away on the rack, then pull out the middle drawer."
+```
+
+**结构**
+- `LLMPlanner`（`upper/planner.py`）实现 runtime 的 `start / on_event / on_tick`，接口与 `ScriptedPlanner` 相同。上层只看到目标文字、
+  技能库（checkpoint 会的全部原子指令）、事件和自己的画面；看不到计划、动作和中间层的数值状态。
+- 问模型的时机：回合开始（start）、done、stalled、timeout，以及可选的巡检（`--patrol_every`，每 N 次 on_tick 问一次，默认关）；
+  reposition 只记录、不问。同步调用：仿真在等回复时暂停，测的是决策质量，不含延迟。
+- 回答是结构化输出的 JSON：`decision` ∈ instruct / continue / finish / cannot，`instruction`（技能库原文或空），`reason`（一句）。
+  映射：stalled 后重选正在执行的那条 → retry（不重置步数）；其余 instruct → new（timeout 后重选同一条也是 new，拿到新的步数预算）；
+  巡检时重选同一条 = continue；finish → `upper_finish`，cannot → `upper_cannot`。
+- 保护：回答不合法（不是 JSON、字段不对、指令不在技能库、此时不能 continue）带着错误说明重问一次，仍不合法 → `upper_invalid`；
+  API 出错（客户端已按 `max_retries` 重试）→ `upper_error`；每回合最多 20 次调用、8 条指令 → `upper_budget`。
+- 客户端（`upper/clients.py`）：`OpenAIClient`（Responses API，画面以 JPEG 图片发送，可设推理强度；默认模型名 `gpt-6.3-astra`，以官方文档为准）、
+  `ScriptedClient`（不联网，决定与 `ScriptedPlanner`（stalled 只报告）相同）、`ReplayClient`（自检）。
+- 画面（`run_upper.py` 的 `Eyes`）：`--cams` 默认正面 agentview，384 像素；每 10 步存一帧，每次调用送最近 4 帧，最后一帧是调用时现渲染的。
+  渲染只读仿真，不影响行为。
+- 与 `run_chain.py` 相同：场景、起点、回合种子、中间层构造（停滞检测、done 消抖默认 10、起始区域与移位）；成功按仿真真值判断。
+  另外统计"上层自己宣布的结局 × 真值"。费用按 `--price_in 8 / --price_out 40`（美元 / 百万 token）估算，以官方价格为准。
+- 输出 `<ckpt 目录>/upper_<链>_<名字>_n<回合>_s<种子>_<模型或 scripted>[_<推理强度>][_<相机>][_repo][_hold<N>][_goal]/`，
+  `results.json` 里有每次调用的文字、原始回答、解析结果、token、耗时（不存图像）。
+- 默认目标文字（`DEFAULT_GOALS`）只有 C1~C3；`--chain C4` 要给 `--goal`，否则报错。
+
+**结果**（都是 C1，开移位，hold 10；GPT = `gpt-6.3-astra`）
+
+| 中间层 | 上层 | 回合 | 成功 | 上层结局 × 真值 | 每回合调用 | 费用 |
+|---|---|---|---|---|---|---|
+| names | ScriptedClient | 50 | 35/50 | finish / 成功 35，cannot / 失败 15 | 3.2 | — |
+| names | GPT | 5 | 3/5 | finish / 成功 3，步数用尽 / 失败 2 | 4.2 | $0.27 |
+| names | GPT，`--effort medium` | 5 | 3/5 | 同上 | 4.6 | $0.31 |
+| names | GPT，正面 + 腕部相机 | 5 | 3/5 | 同上 | 4.8 | $0.45 |
+| names_aug（A′） | GPT | 50 | **50/50** | finish / 成功 50 | 3.1 | $1.83（每回合 $0.037） |
+
+- 管线核对：ScriptedClient 的 50 个回合与 `run_chain`（names，C1 hold 10）逐回合相同（结局、步数、全部事件）。
+- names + GPT 的 5 回合（三种设置结局相同）：ep 0、1、4 成功，ep 2、3 失败，失败的回合与 ScriptedClient 相同；GPT 没有救回，
+  而是一直重试到 LIBERO 的 1000 步上限。ep 2：开炉灶两次超时，每次都重新下达。ep 3：抽屉第一次 stalled 时改去开炉灶，
+  炉灶开了以后回头拉抽屉，反复 stalled（默认设置那次中间还试了"推盘子""奶酪放进碗里"）——这是 C4 的起因（炉灶开着时基线打不开中层抽屉，见 C4）。
+- names_aug + GPT 50/50（`run_chain` 同设置 48/50）：47 个回合与 `run_chain` 逐回合相同；不同的 3 个：
+  ep 17（`run_chain` 拉抽屉超时失败）——GPT 先去开炉灶，再回来开抽屉，成功（炉灶开着时 A′ 能开抽屉，C4 中 47/50）；
+  ep 4（`run_chain` 开炉灶超时失败）——stalled 后重试、再次 stalled 时继续等、超时后重新下达，成功；
+  ep 19（`run_chain` 成功）——抽屉 stalled 时改去开炉灶，再回来开抽屉，也成功。
+- 上层宣布"完成"的回合全部为真，没有误报；所有回答都合法，没有 API 错误。每次调用中位 2.1~2.5 秒，最长 9.1 秒。
+  服务器回显的推理强度（后来的运行才记录）：不指定时为 medium；思考 token 记录为 0。
+- 小结：上层会调换技能顺序、重试，中间层就要能处理前一个技能留下的状态。A′ 中间层能（这里 50/50），基线不能（C4 的 0/49）。
+
 ## Push-T 基线（Transformer 扩散策略）
 
 `policies/diffusion` 的 Transformer 扩散策略在 Push-T 上的验证结果（合并进 `src/` 之前在 sandbox 中训练）。
@@ -1114,6 +1170,8 @@ env = 每回合最大覆盖率的均值，成功率 ± 标准误 √(p(1-p)/n)�
 - [ ] #6 在物体增强下变差的原因
 - [x] 留一法：删掉"酒瓶在酒架上"的组合（54/56）或状态本身（52/55），C3 结果与完整物体增强相同，能泛化
 - [x] C4（打开炉灶 → 打开中层抽屉）：基线阶段 2 0/49，`--reset_unmoved` 47/49，A′ 47/50，A′ + 物体 46/50；与 C2 是同一个问题
+- [x] 大模型上层 v0（`cerebel.upper`、`run_upper.py`）：ScriptedClient 与 run_chain 逐回合相同；C1 上 A′ + GPT 50/50（run_chain 48/50），基线 + GPT 3/5
+- [ ] 上层接其他链（C2~C4、任务 3）与换说法的目标；`DEFAULT_GOALS` 补上 C4
 - [ ] C（相关性屏蔽）放在 A′ 之后；接口按"相关性的粒度"一节设计（部件级）
 
 ## 待做的实验（按设计原则排序）
