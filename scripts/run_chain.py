@@ -73,6 +73,7 @@ CHAINS = {                                                          # 上层的�
     "C1": [(MID, None), (STOVE, None)],
     "C2": [(STOVE, None), ("put the bowl on the stove", None)],
     "C3": [("put the wine bottle on the rack", None), (MID, None)],
+    "C4": [(STOVE, None), (MID, None)],
 }
 RESTORE = [(OPEN_TOP_DRAWER, OPEN)]                                 # 前置条件不成立时插入的指令
 REGIONS_PATH = ROOT / "data/cerebel/start_regions.json"
