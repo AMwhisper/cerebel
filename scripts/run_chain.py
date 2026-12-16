@@ -42,7 +42,7 @@ open 谓词由真变假（"抽屉被推回"）的时刻、拉开量、夹爪里�
 每一步的末端位置与朝向、所在阶段、这一步是移位器（r）还是策略（p）在动（在执行动作之前判断）；
 每一步机械臂（含夹爪）与各设施 geom 的接触。geom 标签 = "刚体名:geom 名"，抽屉把手另标"(把手)"：带滑动关节的设施刚体里，
 geom 中心沿拉开方向（关节轴 × 关节范围均值的符号，刚体坐标系）距最外侧 geom 不到 2.5 厘米的那些（把手横杆与两根支柱；
-前面板在横杆后 2.7 厘米）。汇总按"移位后第一条指令的谓词是否仍成立 × 阶段 2 成败"分组统计接触。
+前面板在横杆后 2.7 厘米）。每一步的设施关节、夹爪两指、4 个物体的位置与朝向（world）。汇总按"移位后第一条指令的谓词是否仍成立 × 阶段 2 成败"分组统计接触。
 阶段 2 的策略开始时还记下目标抽屉所在设施的几何（route_geom），供 scripts/route_metrics.py 做路线统计。
 诊断 --reset_unmoved_objects：启动时从训练片段算出每条指令"从来没被移动过的物体"（每个训练片段里相对片段第一帧的最大位移
 都小于 1 厘米；被碰到的物体会动 1.5 厘米以上，没碰到的最多 0.7 厘米）；执行该指令时策略看到的这些物体的位姿换成本回合第一帧的位姿。
@@ -314,7 +314,7 @@ def main():
         rec = VideoRecorder(scene, cameras=("agentview", "robot0_eye_in_hand"))
         mon = {"event": "-", "upper": "-", "drawer_at_switch": None, "open": True, "pushbacks": [],
                "min_drawer": None, "checks": [], "first_after_repo": None, "first_true1": None,
-               "actor": None, "traj": [], "contacts": [], "policy2_start": None, "route_geom": None}
+               "actor": None, "traj": [], "contacts": [], "world": [], "policy2_start": None, "route_geom": None}
 
         def env_step(action):                                       # 执行之前记下这一步是移位器还是策略在动
             mon["actor"] = "r" if mid.repositioning else "p"
@@ -329,6 +329,9 @@ def main():
             touched = touched_labels(scene, robot_bodies, fixture_of, geom_label)
             if touched:
                 mon["contacts"].append([mid.step, stage, mon["actor"], sorted(touched)])
+            st = mid.state                                          # 评估方：设施关节、夹爪、物体位姿（只读）
+            mon["world"].append([mid.step, *np.round(st["fixture_qpos"], 4).tolist(), *np.round(st["gripper_qpos"], 4).tolist(),
+                                 *np.round(st["obj_pos"], 4).ravel().tolist(), *np.round(st["obj_quat"], 4).ravel().tolist()])
             if ev is not None and ev.kind == "reposition":           # 阶段 2 的策略从下一步开始
                 mon["policy2_start"] = mid.step
             elif mon["policy2_start"] is None and cmds and any(c.kind == "instruct" and c.instruction == plan[1][0]
@@ -400,6 +403,7 @@ def main():
         e["stages"] = stage_stats(e, len(plan))
         e["traj"] = mon["traj"]                                     # [步, 阶段, 执行者 r/p, 末端位置 3, 末端四元数 xyzw 4]
         e["contacts"] = mon["contacts"]                             # [步, 阶段, 执行者, [设施 geom 标签...]]（只记有接触的步）
+        e["world"] = mon["world"]                                   # [步, 设施关节 4, 夹爪 2, 物体位置 4×3, 物体四元数 xyzw 4×4]（OBJECTS 顺序）
         e["policy2_start"] = mon["policy2_start"]                   # 阶段 2 的策略从这一步之后开始动（移位结束的那一步）
         e["route_geom"] = mon["route_geom"]                         # 阶段 2 策略开始时目标抽屉所在设施的几何（route_metrics.py）
         e["first_contact"] = first_contacts(mon["contacts"], label_fixture.get)
