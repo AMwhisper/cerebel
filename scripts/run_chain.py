@@ -3,7 +3,7 @@
     python -u scripts/run_chain.py                                   # 任务 3，stalled 只报告（默认），50 回合
     python -u scripts/run_chain.py --preconditions                   # 任务 3 + 上层每 20 步检查前置条件
     python -u scripts/run_chain.py --on_stall retry                  # 最早的一版：stalled 后重新下达一次
-    python -u scripts/run_chain.py --chain C1 [--reposition]         # 组合任务 C1 / C2 / C3，可开起始区域移位
+    python -u scripts/run_chain.py --chain C1 [--reposition]         # 组合任务 C1 / C2 / C3 / C4，可开起始区域移位
     python -u scripts/run_chain.py --episodes 5                      # 快速跑通
     python -u scripts/run_chain.py ... --compare_to <另一次的 results.json>   # 逐回合对照
     python -u scripts/run_chain.py --chain C3 --reposition --done_hold 1    # 关掉消抖（旧行为：谓词一成立就交接）
@@ -16,7 +16,8 @@
   C1     "open the middle drawer of the cabinet" → "turn on the stove"
   C2     "turn on the stove" → "put the bowl on the stove"
   C3     "put the wine bottle on the rack" → "open the middle drawer of the cabinet"
-         C1~C3 的最终成功 = 两条指令的完成谓词在回合结束时同时成立
+  C4     "turn on the stove" → "open the middle drawer of the cabinet"（反向的 C1）
+         C1~C4 的最终成功 = 两条指令的完成谓词在回合结束时同时成立
   起点     第一条指令所属任务的官方 50 个初始状态（scene.init_states），设施按回合种子随机摆放（与 eval_libero.py 相同）。
   种子     回合种子 = --seed + 1000 × 第一条指令的编号 + 回合号，与 eval_libero.py 里第一条指令的回合种子相同：
            同一回合的起始状态、设施摆放、扩散采样噪声都相同，阶段 1 在上层不干预时应与单独评估逐步相同（结果里核对）。
