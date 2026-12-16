@@ -12,8 +12,9 @@
      训练片段里，物体相对片段第一帧的最大位移都 < 1 厘米。按原子指令划分（任务 3 的两段分开）。
   2. 每个（训练片段, 非目标物体）生成 --per_object 个变体，每个变体以概率 --s2_frac 用 S2，否则用 S1；
      同一种采样最多试 --max_attempts 次，直到被接受。
-       S1 投放：xy 以 --fixture_bias 的概率取某个设施根刚体附近（高斯，σ = --fixture_sigma），否则在工作区（物体与设施
-          根刚体 xy 的包围盒外扩 --margin）里均匀取；朝向 = 原朝向先随机偏航、再绕随机水平轴倾斜（≤ --tilt_max_deg）；
+       S1 投放：投放区 = 训练数据里物体出现过的 xy 范围（全部训练片段、全部物体、全部帧的并集，与 set 模态共享归一化
+          统计量的口径一致）。xy 以 --fixture_bias 的概率取某个设施根刚体附近（高斯，σ = --fixture_sigma，落到投放区外就重抽，
+          即截断高斯），否则在投放区里均匀取；朝向 = 原朝向先随机偏航、再绕随机水平轴倾斜（≤ --tilt_max_deg）；
           从高处向下打射线找到表面，物体放在表面上方（包围半径 + 1 厘米）。
        S2 其他技能终态：物体 o 在其他指令的训练片段最后一帧的位姿（只取 o 在该片段里移动过 ≥ 1 厘米的）。位姿表示在它当时
           接触的支撑设施的根刚体坐标系下（只接触桌面时用世界系；只接触别的自由物体、或悬空 / 被夹着时不用），换算到目标示教
@@ -56,10 +57,11 @@ OUT = ROOT / "data/cerebel/libero_goal_states_objaug.hdf5"
 SUPPORT_MOVE_TOL = 0.001                                            # 支撑件在片段中的位移上限（米）
 FELL_MARGIN = 0.05                                                  # 低于所有物体最低点这么多 = 掉下桌面（米）
 RAY_TOP = 3.0                                                       # 射线起点高度（米）
+DROP_DRAWS = 100                                                    # S1：设施附近的高斯最多抽几次（落在投放区外就重抽）
 REASONS = ("robot_contact", "object_contact", "fixture_contact", "support_moved", "goal_predicate")
-SAMPLE_FAIL = ("no_source", "ray_miss", "ray_robot", "unstable", "not_settled", "fell_off", "no_support",
+SAMPLE_FAIL = ("no_source", "out_of_region", "ray_miss", "ray_robot", "unstable", "not_settled", "fell_off", "no_support",
                "settle_robot", "settle_object")
-ZH = {"robot_contact": "机械臂接触", "object_contact": "物体接触", "fixture_contact": "设施部件接触",
+ZH = {"out_of_region": "设施附近抽不到投放区内的点", "robot_contact": "机械臂接触", "object_contact": "物体接触", "fixture_contact": "设施部件接触",
       "support_moved": "支撑件移动", "goal_predicate": "目标谓词", "no_source": "无可用终态", "ray_miss": "射线未命中",
       "ray_robot": "射线落在机械臂上", "unstable": "放稳时发散", "not_settled": "放不稳", "fell_off": "掉下桌面",
       "no_support": "无支撑", "settle_robot": "放稳后碰机械臂", "settle_object": "放稳后碰物体"}
@@ -229,13 +231,17 @@ class ObjectAugmenter:
         import mujoco
         self._set(flat0)
         d = self.sim.data
-        roots = [self.obj[x]["root"] for x in OBJECTS] + list(self.fixture_root.values())
-        pts = np.array([np.array(d.body_xpos[r])[:2] for r in roots])
+        lo, hi = np.asarray(args.drop_lo), np.asarray(args.drop_hi)   # 投放区：训练数据里物体出现过的 xy 范围
         if rng.random() < args.fixture_bias:
             c = np.array(d.body_xpos[list(self.fixture_root.values())[rng.integers(len(self.fixture_root))]])[:2]
-            xy = c + rng.normal(0.0, args.fixture_sigma, 2)
+            for _ in range(DROP_DRAWS):                             # 截断高斯：落到投放区外就重抽
+                xy = c + rng.normal(0.0, args.fixture_sigma, 2)
+                if np.all(xy >= lo) and np.all(xy <= hi):
+                    break
+            else:
+                return None, "out_of_region"
         else:
-            xy = rng.uniform(pts.min(0) - args.margin, pts.max(0) + args.margin)
+            xy = rng.uniform(lo, hi)
         q0 = self.placed(flat0, o, None)[1 + self.obj[o]["qadr"] + 3:1 + self.obj[o]["qadr"] + 7]
         m, dd = self.sim.model._model, self.sim.data._data
         radius = max(np.linalg.norm(dd.geom_xpos[g] - dd.xpos[self.obj[o]["root"]]) + m.geom_rbound[g] for g in self.obj[o]["geoms"])
@@ -415,7 +421,6 @@ def main():
     ap.add_argument("--tilt_max_deg", type=float, default=90.0)     # S1：最大初始倾斜
     ap.add_argument("--fixture_bias", type=float, default=0.5)      # S1：取设施附近的概率
     ap.add_argument("--fixture_sigma", type=float, default=0.05)    # S1：设施附近的高斯 σ（米）
-    ap.add_argument("--margin", type=float, default=0.05)           # S1：工作区包围盒外扩（米）
     ap.add_argument("--s2_pos_sigma", type=float, default=0.01)     # S2：位置抖动 σ（米）
     ap.add_argument("--s2_tilt_sigma_deg", type=float, default=10.0)   # S2：倾斜抖动 σ（度）
     ap.add_argument("--s2_lift", type=float, default=0.01)          # S2：抬高（米）
@@ -439,6 +444,10 @@ def main():
     train, _ = split_by_demo(segments, args.n_val_demos, args.split_seed)
     goal_of = {s["text"]: s["goal"] for s in instruction_specs()}
     unmoved = unmoved_objects(cfg, args.n_val_demos, args.split_seed)
+    allpos = np.concatenate([s["obs"][:, :36].reshape(-1, len(OBJECTS), 9)[:, :, :3].reshape(-1, 3) for s in train])   # 72 维布局
+    args.drop_lo, args.drop_hi = allpos[:, :2].min(0).tolist(), allpos[:, :2].max(0).tolist()
+    print(f"S1 投放区（训练数据里物体出现过的 xy 范围）：x {args.drop_lo[0]:.3f}~{args.drop_hi[0]:.3f}，"
+          f"y {args.drop_lo[1]:.3f}~{args.drop_hi[1]:.3f} 米", flush=True)
     t0 = time.time()
     sources, src_skipped = collect_sources(train, instructions, args)
     print("非目标物体（每条指令）：" + "；".join(f"{t[:28]}…{[v['object'] for v in unmoved[t].values()]}" for t in instructions))

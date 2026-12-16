@@ -405,7 +405,8 @@ class LiberoGoalTokenDataset(Dataset):
     aug_path（只对训练集生效）：反事实变体文件（scripts/augment_fixtures.py 的设施变体、scripts/augment_objects.py 的
     物体变体），一个路径或路径列表；多个文件时每个片段的变体合在一起。每次取样本时，从"该窗口所属片段的原片段
     和它的 K 个变体"里均匀随机挑一个（torch 随机数，每个 DataLoader worker 不同），取同样位置的窗口；动作永远来自原片段。
-    数据集长度、窗口、训练步数都与不加增强时相同；变体不拼进数据集。stats() 包含变体（min-max 只看范围）。
+    数据集长度、窗口、训练步数都与不加增强时相同；变体不拼进数据集。stats() 只用原片段：加不加增强，归一化完全相同
+    （物体变体有的在原数据范围之外，归一化后会超出 [-1, 1]）。
     不给 aug_path 时不消耗随机数，样本与之前完全相同。验证集永远只用原片段。
     """
 
@@ -443,12 +444,11 @@ class LiberoGoalTokenDataset(Dataset):
             self.n_variants = np.array([len(v) for v in self.var_start])
 
     def stats(self):
-        """归一化统计用的原始数据（只来自本划分）。
+        """归一化统计用的原始数据（只来自本划分的原片段，不含反事实变体）。
 
         set 模态摊平成 [N*M, c]：所有元素共享按特征维的统计量。instruction 不在其中（不归一化）。
         """
-        obs = self.obs72 if self.var_obs72 is None else np.concatenate([self.obs72, self.var_obs72])
-        src = split_obs(obs, self.cfg)
+        src = split_obs(self.obs72, self.cfg)
         return {"action": self.action,
                 "objects": src["objects"].reshape(-1, src["objects"].shape[-1]),
                 "sites": src["sites"].reshape(-1, src["sites"].shape[-1]),
