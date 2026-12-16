@@ -1075,7 +1075,7 @@ python -u scripts/run_upper.py --chain C3 --reposition --episodes 5 --goal "Put 
   另外统计"上层自己宣布的结局 × 真值"。费用按 `--price_in 8 / --price_out 40`（美元 / 百万 token）估算，以官方价格为准。
 - 输出 `<ckpt 目录>/upper_<链>_<名字>_n<回合>_s<种子>_<模型或 scripted>[_<推理强度>][_<相机>][_repo][_hold<N>][_goal]/`，
   `results.json` 里有每次调用的文字、原始回答、解析结果、token、耗时（不存图像）。
-- 默认目标文字（`DEFAULT_GOALS`）只有 C1~C3；`--chain C4` 要给 `--goal`，否则报错。
+- 默认目标文字（`DEFAULT_GOALS`）有 C1~C4，任务 3 用 LIBERO 自己的任务描述；`--goal` 可以换一种说法。
 
 **结果**（都是 C1，开移位，hold 10；GPT = `gpt-6.3-astra`）
 
@@ -1191,7 +1191,7 @@ env = 每回合最大覆盖率的均值，成功率 ± 标准误 √(p(1-p)/n)�
 - [x] 留一法：删掉"酒瓶在酒架上"的组合（54/56）或状态本身（52/55），C3 结果与完整物体增强相同，能泛化
 - [x] C4（打开炉灶 → 打开中层抽屉）：基线阶段 2 0/49，`--reset_unmoved` 47/49，A′ 47/50，A′ + 物体 46/50；与 C2 是同一个问题
 - [x] 大模型上层 v0（`cerebel.upper`、`run_upper.py`）：ScriptedClient 与 run_chain 逐回合相同；C1 上 A′ + GPT 50/50（run_chain 48/50），基线 + GPT 3/5
-- [ ] 上层接其他链（C2~C4、任务 3）与换说法的目标；`DEFAULT_GOALS` 补上 C4
+- [ ] 上层接其他链（C2~C4、任务 3）与换说法的目标
 - [x] 默认中间层定为 A′ + 物体增强（`names_aug_objaug/ep0100.pt`）；已知局限 #6
 - [ ] #6 变差的假设（目标区域不在观测里、借无关物体当参照）待验证
 - [ ] C（相关性屏蔽）放在 A′ 之后；接口按"相关性的粒度"一节设计（部件级）
