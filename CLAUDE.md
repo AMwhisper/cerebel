@@ -81,6 +81,7 @@ cerebel/
 │   ├── compute_start_regions.py  # 每条指令的起始区域（训练片段第一帧的末端位置与朝向）→ start_regions.json
 │   ├── augment_fixtures.py  # A′ 反事实增强：只改示教里没动过的设施关节，逐帧设状态重读，检查接触与目标谓词
 │   ├── augment_objects.py   # 物体状态增强：只改片段里没被移动过的一个物体（投放 / 其他技能终态 + 物理放稳），逐帧检查接触、支撑与目标谓词
+│   ├── augment_object_states.py  # 物体增强的第一版（开环重放原动作，输出 LIBERO 格式），只作参考；流水线用 augment_objects.py（开环重放会累积误差）
 │   ├── filter_object_variants.py  # 从物体变体文件里删掉一类变体（留一法），其余原样复制并逐个核对
 │   ├── train_pusht.py       # Push-T 训练（warm-up + 余弦学习率、EMA、梯度裁剪、可选环境评估）
 │   └── eval_ckpt.py         # 用更多回合单独评估 Push-T checkpoint（从同目录导入 train_pusht）
