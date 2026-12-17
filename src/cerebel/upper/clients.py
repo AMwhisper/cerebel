@@ -4,7 +4,8 @@
     history  之前的对话 [{"role": "user" / "assistant", "text": ...}]：只有文字，以前的画面不重复发送
     message  这一次 {"text": ..., "images": [H×W×3 uint8 RGB, ...]}
     schema   回答必须满足的 JSON schema（结构化输出）
-    usage    {"input_tokens", "output_tokens"}，拿不到时为空字典
+    usage    {"input_tokens", "output_tokens"（含思考过程）, "reasoning_tokens"（其中的思考 token）,
+              "effort_applied"（服务器回显的推理强度）}，拿不到的字段为 None；客户端不报告时为空字典
 
 OpenAIClient    OpenAI Responses API。模型名默认 gpt-6.3-astra（2026-12 查到的 API 名字，以官方文档为准）。
                 v0 把画面当作几张图片发送（input_image）；原生视频输入（input_video_reference 等字段）
