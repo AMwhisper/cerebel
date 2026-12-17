@@ -16,7 +16,10 @@
 结束状态：每个回合的 end 里记下全部物体的位置与朝向（xyzw）、设施关节；另报"按状态的成功率"：
 "put the wine bottle on the rack"以酒瓶高度 > HIGH_Z（1.10 米，c3_world.py 的分组）算完成，其余指令仍用完成谓词。
 基准成功率（谓词）照旧是主指标。
-提示词：--prompt v1（默认，最初的版本）/ v2（cerebel.upper.planner.SYSTEM_PROMPTS）。
+提示词：--prompt v2（默认：推翻中间层信号时要明说，便于统计）/ v1（最初的版本；复现 2026-12-16 之前的上层结果要加 --prompt v1）。
+  输出目录名只在 v2 时多一个 _promptv2（与旧目录一致）；脚本客户端不用提示词，目录名不带。
+上层是任务完成的最终裁判（设计决定见 CLAUDE.md"上层（大模型）"一节开头）：汇总里把上层宣布完成的回合按两个标准分类
+（两个标准都成功 / 只按状态成功 = 标准不一致 / 都失败 = 真看错），并统计上层推翻中间层信号的次数与理由（overrides）。
 
 上层的画面：--cams 的相机（默认正面 agentview），--size 像素；每 --frame_every 步存一帧，每次调用送最近 --n_frames 帧，
 最后一帧是调用时现渲染的。渲染只读仿真，不影响行为。仿真在等待回复时暂停（同步调用）。
@@ -42,9 +45,56 @@ DEFAULT_GOALS = {                                                   # 上层看�
     "C4": "Turn on the stove, then open the middle drawer of the cabinet.",
 }
 HOLD = 10                                                           # 事件或上层决定时画面停留的帧数（0.5 秒）
+FINISH_LABELS = {"both": "两个标准都成功", "state_only": "只按状态成功（标准不一致）", "neither": "都失败（真看错）",
+                 "predicate_only": "只按谓词成功"}
+OVERRIDE_LABELS = {"moved_on": "timeout / stalled 后改下别的技能", "finish_after": "timeout / stalled 后直接宣布完成",
+                   "redo_done": "重新下达已报过 done 的技能"}
 STATE_CHECKS = {                                                    # 按状态的完成判断：只替换这些指令的谓词（评估方用，上层看不到）
     "put the wine bottle on the rack": lambda st: float(st["obj_pos"][OBJECTS.index("wine_bottle_1")][2]) > HIGH_Z,
 }
+
+
+def finish_class(e):
+    """上层宣布完成（upper_finish）的回合按两个标准（谓词、按状态）分类；其他结局返回 None。"""
+    if e["finish"] != "upper_finish":
+        return None
+    return {(True, True): "both", (False, True): "state_only", (False, False): "neither",
+            (True, False): "predicate_only"}[(e["success"], e["state_success"])]
+
+
+def overrides(e):
+    """上层推翻中间层信号的记录（评估方，只读上层的决定日志、调用日志和事件，不影响行为）：
+      moved_on      timeout / stalled 之后改下别的技能（没有重试这一条）。包括"凭画面判断已完成"和"调换顺序"两种，
+                    后者不一定是在判断完成；declared 区分它们（提示词 v2 要求推翻时明说）
+      finish_after  timeout / stalled 之后直接宣布完成
+      redo_done     重新下达本回合已经报过 done 的技能（不信之前的 done）
+    declared = 理由里明说在推翻（含 "overrid"）。"""
+    done_at = {}                                                    # 技能 → 第一次报 done 的步数
+    for x in e["events"]:
+        if x["kind"] == "done":
+            done_at.setdefault(x["instruction"], x["step"])
+    out = []
+    for t in e["trace"]:
+        trig = t.get("trigger")
+        if t["what"] == "finish" and t.get("reason") == "upper_finish":
+            trig = next((c["trigger"] for c in reversed(e["calls"]) if c["step"] == t["step"]), None)
+        if t["what"] not in ("instruct", "finish") or trig is None:
+            continue
+        sig = next((x for x in e["events"] if x["step"] == t["step"] and x["kind"] == trig), None)
+        why = t.get("reason") if t["what"] == "instruct" else t.get("why")
+        kind = None
+        if trig in ("timeout", "stalled") and sig is not None:
+            if t["what"] == "finish":
+                kind = "finish_after"
+            elif t["instruction"] != sig["instruction"]:
+                kind = "moved_on"
+        if kind is None and t["what"] == "instruct" and done_at.get(t["instruction"], float("inf")) <= t["step"]:
+            kind = "redo_done"
+        if kind is not None:
+            out.append({"kind": kind, "step": t["step"], "signal": trig, "skill": sig["instruction"] if sig else None,
+                        "decision": t.get("instruction") or "finish", "reason": why,
+                        "declared": "overrid" in (why or "").lower()})
+    return out
 
 
 class Eyes:
@@ -78,7 +128,7 @@ def main():
     ap.add_argument("--client", choices=("openai", "scripted"), default="openai")
     ap.add_argument("--model", default="gpt-6.3-astra")
     ap.add_argument("--effort", default=None)                             # 推理强度（模型支持时），如 low / medium / high
-    ap.add_argument("--prompt", choices=tuple(SYSTEM_PROMPTS), default="v1")   # 上层的系统提示词版本
+    ap.add_argument("--prompt", choices=tuple(SYSTEM_PROMPTS), default="v2")   # 上层的系统提示词版本（旧结果复现用 v1）
     ap.add_argument("--episodes", type=int, default=5)
     ap.add_argument("--only", default=None)                               # 只跑这些回合号，逗号分隔，如 3,5,6（种子与完整运行相同）
     ap.add_argument("--seed", type=int, default=0)
@@ -107,7 +157,7 @@ def main():
     cam_tag = "" if args.cams == "agentview" else "_" + "+".join("wrist" if c == "robot0_eye_in_hand" else c
                                                                   for c in args.cams.split(","))
     tag = ((args.client if args.client == "scripted" else args.model) + (f"_{args.effort}" if args.effort else "")
-           + (f"_prompt{args.prompt}" if args.prompt != "v1" else "")
+           + (f"_prompt{args.prompt}" if args.client == "openai" and args.prompt != "v1" else "")
            + cam_tag + ("_repo" if args.reposition else "") + (f"_hold{args.done_hold}" if args.done_hold != 1 else "")
            + ("_goal" if args.goal else ""))
     ep_list = [int(x) for x in args.only.split(",")] if args.only else list(range(args.episodes))
@@ -205,6 +255,7 @@ def main():
                      "obj_pos": np.round(st["obj_pos"], 4).tolist(), "obj_quat_xyzw": np.round(st["obj_quat"], 4).tolist(),
                      "joints": JOINTS, "fixture_qpos": np.round(st["fixture_qpos"], 4).tolist()},
              "seconds": round(time.time() - t0, 1)}
+        e["finish_class"], e["overrides"] = finish_class(e), overrides(e)
         if not success or args.only or ep % args.video_every == 0:
             e["video"] = str(rec.save(os.path.join(out, "videos", f"ep{ep:02d}_{'succ' if success else 'fail'}.mp4")))
         episodes.append(e)
@@ -224,6 +275,16 @@ def main():
     claims3 = collections.Counter((e["finish"], e["success"], e["state_success"]) for e in episodes)
     print("上层结局 × 真值 × 按状态：" + "；".join(f"{f} / {'成功' if s else '失败'} / {'成功' if ss else '失败'}：{c}"
                                             for (f, s, ss), c in sorted(claims3.items())))
+    fin = {c: [e["episode"] for e in episodes if e["finish_class"] == c] for c in FINISH_LABELS}
+    print(f"上层宣布完成 {sum(map(len, fin.values()))} 次：" + "；".join(
+        f"{FINISH_LABELS[c]} {len(v)}" + (f" {v}" if c != "both" and v else "") for c, v in fin.items() if v or c != "predicate_only"))
+    ovr = [dict(o, episode=e["episode"]) for e in episodes for o in e["overrides"]]
+    print(f"推翻中间层信号 {len(ovr)} 次（{len({o['episode'] for o in ovr})} 个回合）：" + "；".join(
+        f"{OVERRIDE_LABELS[k]} {sum(o['kind'] == k for o in ovr)}" for k in OVERRIDE_LABELS)
+          + f"；理由里明说推翻 {sum(o['declared'] for o in ovr)}")
+    for o in ovr:
+        print(f"  ep {o['episode']:2d} 第 {o['step']} 步 {o['signal']}（{o['skill']}）→ {o['decision']}"
+              f"{'  [明说]' if o['declared'] else ''}：{o['reason']}")
     calls = [len(e["calls"]) for e in episodes]
     cost = sum(e["cost_usd"] for e in episodes)
     print(f"每回合调用 {np.mean(calls):.1f} 次（{min(calls)}~{max(calls)}）；token 输入 {sum(e['tokens']['input'] for e in episodes)}、"
@@ -247,7 +308,9 @@ def main():
               "reference_plan": plan, "success_rate": p, "successes": k, "n": n,
               "state_success_rate": ks / n, "state_successes": ks,
               "upper_claims": {f"{f}|{s}": c for (f, s), c in claims.items()},
-              "upper_claims_state": {f"{f}|{s}|{ss}": c for (f, s, ss), c in claims3.items()}, "cost_usd": round(cost, 4),
+              "upper_claims_state": {f"{f}|{s}|{ss}": c for (f, s, ss), c in claims3.items()},
+              "finish_classes": fin, "overrides": {k: sum(o["kind"] == k for o in ovr) for k in OVERRIDE_LABELS},
+              "overrides_declared": sum(o["declared"] for o in ovr), "cost_usd": round(cost, 4),
               "compare": compare, "episodes": episodes}
     with open(os.path.join(out, "results.json"), "w") as f:
         json.dump(report, f, ensure_ascii=False, indent=1)
