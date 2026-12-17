@@ -45,7 +45,7 @@ cerebel/
 ├── pyproject.toml
 ├── src/cerebel/
 │   ├── config.py            # 超参数；ROOT = 项目根目录，数据路径基于它，不依赖当前工作目录
-│   ├── runtime.py           # 上层 ↔ 中间层的事件接口（Event / Command / on_tick 慢环）、中间层 Cerebel、StallDetector、ScriptedPlanner（前置条件）、Repositioner（移到起始区域）、run_episode
+│   ├── runtime.py           # 上层 ↔ 中间层的事件接口（Event / Command / on_tick 慢环）、中间层 Cerebel、StallDetector、ScriptedPlanner（前置条件、超时后重下）、Repositioner（移到起始区域）、run_episode
 │   ├── upper/               # 大模型上层：LLMPlanner（start / on_event / on_tick → Command）、模型客户端（OpenAI / 脚本 / 回放）；python -m cerebel.upper 自检
 │   ├── interface/           # 导出 ModalitySpec
 │   │   └── modality.py      # ModalitySpec（含 normalize / min_range / norm_dims）+ 各模态 tokenizer（lowdim / image / set）→ token 序列与 padding mask
@@ -381,6 +381,7 @@ python -m cerebel.runtime                          # 自检：假环境 + 假策
 python -u scripts/run_chain.py                     # A：stalled 只报告（默认），names/ep0100.pt，50 回合（约 2.5 分钟）
 python -u scripts/run_chain.py --preconditions     # B：A + 上层每 20 步检查前置条件
 python -u scripts/run_chain.py --on_stall retry    # 最早的一版：stalled 后重新下达一次
+python -u scripts/run_chain.py --chain C3 --reposition --on_timeout reissue   # "聪明的脚本"：timeout 后以 new 模式重下同一条一次
 python -u scripts/run_chain.py --chain C1 --reposition   # 组合任务 C1 / C2 / C3 / C4；切换指令时不在起始区域就先移位
 python -u scripts/run_chain.py --done_hold 1             # 关掉 done 消抖（谓词第一次成立就交接）
 python -u scripts/run_chain.py --chain C2 --reposition --zero_knob   # 诊断：放碗时策略看到的炉灶旋钮置 0
@@ -393,7 +394,7 @@ python scripts/c3_world.py <run_chain 结果目录 ...> [--episodes]         # C
 python -u scripts/traj_classify.py [--selftest | --validate_only]        # C3 第二步轨迹归类（全部约 2 分钟，只验证约 20 秒）
 ```
 
-默认输出目录 `<ckpt 目录>/chain[_C1]_<名字>_n<回合>_s<种子>_<report|retry>[_precond][_repo][_hold<N>][_zeroknob][_resetunmoved][_resetobjs[_pos|_rot]]/`
+默认输出目录 `<ckpt 目录>/chain[_C1]_<名字>_n<回合>_s<种子>_<report|retry>[_reissue][_precond][_repo][_hold<N>][_zeroknob][_resetunmoved][_resetobjs[_pos|_rot]]/`
 （`_hold<N>` 只在 N ≠ 1 时出现），已有 `results.json` 时拒绝覆盖。
 **默认：stalled 只报告（report-only）；`run_chain.py` 的 done 消抖默认 10 步（`runtime` 库默认 1）；
 前置条件监控（`--preconditions`）与移位（`--reposition`）保留，默认关闭。**
@@ -408,7 +409,9 @@ python -u scripts/traj_classify.py [--selftest | --validate_only]        # C3 �
 - `ScriptedPlanner`：每个任务一张计划 `[(指令, 前置条件或 None)]`。
   - done → 计划的下一步；插入的指令完成后 resume 原指令。
   - stalled → `on_stall="report"`（默认）只记录、不采取行动；`"retry"` 重新下达一次，再次 stalled 判失败。
-  - timeout → 判失败。
+  - timeout → 判失败（默认，`on_timeout="finish"`）；`on_timeout="reissue"`（`run_chain.py --on_timeout reissue`）：以 new 模式
+    重新下达同一条一次（新的 300 步预算，切换时照常检查起始区域、可能移位），再次 timeout 才判失败；done 之后重新计数。
+    与 `LLMPlanner` 里"timeout 后重选同一条"的映射相同，是大模型上层的对照。回合总步数仍受 1000 步上限限制。
   - 前置条件（传入 `check` 时）：每次 `on_tick` 检查当前计划步骤的前置条件，不成立就插入 `restore` 表里能恢复它的指令，
     完成后回到原指令；每个回合最多插入 `max_inserts = 2` 次；正在执行插入的指令时不检查。
   - **前置条件的判断（上层的感知 `check`）在 v0 里用仿真谓词（真值）**，这一档以后会换成视觉判断（与完成判断 `is_done` 一样）。
@@ -1050,13 +1053,14 @@ A′ 种子 0 用已有结果，种子 1（`names_aug_s1`）与 A′ + 物体两
 ## 上层（大模型）（`cerebel.upper`、`scripts/run_upper.py`）
 
 ```bash
-python -m cerebel.upper                                              # 自检：不联网、不需要 LIBERO（8 组）
+python -m cerebel.upper                                              # 自检：不联网、不需要 LIBERO（9 组）
 python -u scripts/run_upper.py --client scripted --chain C1 --reposition --episodes 50 --video_every 10 \
     --compare_to runs/libero/names/chain_C1_ep0100_n50_s0_report_repo_hold10/results.json   # 管线核对（不联网）
 export OPENAI_API_KEY=...                                            # 只从环境变量读，不写进代码、不提交
 python -u scripts/run_upper.py --chain C1 --reposition --episodes 5                        # 接 GPT，先跑 5 回合看费用和日志
 python -u scripts/run_upper.py --ckpt runs/libero/names_aug/ep0100.pt --chain C1 --reposition --episodes 50
 python -u scripts/run_upper.py --chain C3 --reposition --episodes 5 --goal "Put the bottle away on the rack, then pull out the middle drawer."
+python -u scripts/run_upper.py --ckpt runs/libero/names_aug_objaug/ep0100.pt --seed 100 --chain C3 --reposition --episodes 50 --prompt v2   # 提示词 v2
 ```
 
 **结构**
@@ -1075,9 +1079,15 @@ python -u scripts/run_upper.py --chain C3 --reposition --episodes 5 --goal "Put 
   渲染只读仿真，不影响行为。
 - 与 `run_chain.py` 相同：场景、起点、回合种子、中间层构造（停滞检测、done 消抖默认 10、起始区域与移位）；成功按仿真真值判断。
   另外统计"上层自己宣布的结局 × 真值"。费用按 `--price_in 8 / --price_out 40`（美元 / 百万 token）估算，以官方价格为准。
-- 输出 `<ckpt 目录>/upper_<链>_<名字>_n<回合>_s<种子>_<模型或 scripted>[_<推理强度>][_<相机>][_repo][_hold<N>][_goal]/`，
+- 输出 `<ckpt 目录>/upper_<链>_<名字>_n<回合>_s<种子>_<模型或 scripted>[_<推理强度>][_prompt<版本>][_<相机>][_repo][_hold<N>][_goal]/`，
   `results.json` 里有每次调用的文字、原始回答、解析结果、token、耗时（不存图像）。
 - 默认目标文字（`DEFAULT_GOALS`）有 C1~C4，任务 3 用 LIBERO 自己的任务描述；`--goal` 可以换一种说法。
+- 提示词（`planner.SYSTEM_PROMPTS`，`--prompt`，默认 v1）：v1 是最初的版本；v2 在 v1 上改三处，全部通用：
+  (1) stalled / timeout 表示这条技能的完成检查没有通过，凭画面判断已完成时必须在理由里明说在推翻这个信号、看到了什么；
+  (2) finish 前用当前这一帧逐项核对目标里的每个子目标，理由里逐项写出；(3) 不要为了挪机械臂或挪物体，调用与目标无关、会移动其他物体的技能。
+  v2 的输出目录多一个 `_promptv2`。
+- 结束状态（评估方，上层看不到）：每个回合的 `end` 里有全部物体的位置与朝向（xyzw）、设施关节；`state_success` = "按状态的成功"：
+  "put the wine bottle on the rack"以酒瓶高度 > 1.10 米（`c3_world.HIGH_Z`）算完成，其余指令仍用完成谓词。基准成功率（谓词）照旧是主指标。
 
 **结果**（都是 C1，开移位，hold 10；GPT = `gpt-6.3-astra`）
 
@@ -1145,6 +1155,59 @@ python -u scripts/run_upper.py --chain C3 --reposition --episodes 5 --goal "Put 
   2. 宣布 finish 前没有要求逐项用当前画面核对所有子目标（C4 ep 48 凭记忆）。
   3. 没有限制用无关技能"挪机械臂 / 挪物体"（names + GPT 的 C1 ep 3、这次 C3 ep 40 high）；技能库里也没有"退回 / 放手"之类的技能。
   4. 调高推理强度几乎不产生思考 token，也不改变决定；结构化输出加一句话理由的格式可能压住了推理。
+
+**聪明脚本对照与提示词 v2（2026-12-16）**。中间层与设置同上（默认中间层，开移位，hold 10）；预测与判据事先定下（配对比较只看结局不同的回合，
+精确二项双侧 p < 0.05）；费用上限 20 美元，实际 11.84 美元。结果在 `runs/libero/names_aug_objaug/` 下：聪明脚本
+`chain_C{2,3,4}_ep0100_n50_s{0,100}_report_reissue_repo_hold10/`，GPT `upper_C{2,3,4}_ep0100_n50_s100_gpt-6.3-astra[_promptv2]_repo_hold10/`，日志同名 `.log`。
+
+聪明脚本（`run_chain.py --on_timeout reissue`：timeout 后以 new 模式重下同一条一次）对 GPT 第 1 步（种子 0，提示词 v1）：
+
+| 链 | 聪明脚本 | 普通脚本 | GPT | GPT 成功而脚本失败 / 反之 | p |
+|---|---|---|---|---|---|
+| C2 | 49/50 | 47/50 | 50/50 | 1 / 0 | 1 |
+| C3 | 28/50 | 23/50 | 25/50 | 0 / 3 | 0.25 |
+| C4 | 49/50 | 46/50 | 49/50 | 0 / 0 | 1 |
+
+- 核对：普通脚本里没有 timeout 的回合（C2 48、C3 26、C4 46 个），聪明脚本逐回合相同；有 timeout 的回合，第一次 timeout 之前的事件都相同。
+- 第 1 步 GPT 救回的 8 个回合，聪明脚本救回其中 7 个（超时后重下：C2 ep 16、32，C3 ep 14、38，C4 ep 7、9、47）；GPT 独有的只剩 C2 ep 48（看出炉灶灭了，又开一次）。
+- C3 里脚本多出的 3 个（ep 6、10、17）：放酒瓶超时后，GPT 凭画面判断"瓶子在架上"，改去开抽屉（结束时谓词为假）；脚本重下放酒瓶，完成后再开抽屉，成功。
+- 合计 GPT 好 1 个、脚本好 3 个：**扣掉"超时后重下一次"这条规则，GPT 在这三条链上没有可测出的额外价值。**
+
+v1 对 v2（种子 100：起点仍是官方 50 个初始状态，设施摆放和扩散噪声与种子 0 不同；两版回合种子相同，逐回合配对）：
+
+| 链 | v1 成功 | v2 成功 | 按状态 v1 / v2 | 误报 v1 / v2 | 配对：成功 / 误报 | 每回合调用 | 费用 v1 / v2 | 聪明脚本（补充） |
+|---|---|---|---|---|---|---|---|---|
+| C2 | 50/50 | 50/50 | 50 / 50 | 0 / 0 | 0:0 / 0:0 | 3.0 | $1.74 / $1.93 | 50/50 |
+| C3 | 38/50 | 38/50 | 49 / 49 | 12 / 12 | 0:0 / 0:0 | 3.1 | $1.84 / $2.03 | 41/50（按状态 42） |
+| C4 | 47/50 | 47/50 | 47 / 47 | 0 / 0 | 0:0 / 0:0 | 3.4 | $2.03 / $2.26 | 45/50 |
+
+- 三条预测：
+  - "v2 的误报少于 v1"**不成立**：两版都是 12 次，而且是同样的 12 个回合（C3 ep 2、5、11、19、22、24、27、32、33、37、38、44）。
+  - "v2 的成功率不显著低于 v1"成立：逐回合完全相同。
+  - "没有回合凭记忆宣布完成"**不成立**：v2 在 C4 有 10 次说"The stove was turned on but is now obscured by the arm"
+    （v1 有 21 次说"The stove was turned on first"，v2 的这 10 次都在其中）。按事先定的规则算凭记忆；
+    看过 ep 1 的最后一帧，炉灶确实被机械臂挡住，说法属实；这 31 次结束时炉灶都开着。
+- **v2 只改了理由的措辞，没改决定**：C2、C3 的 100 个回合，决定序列（步数、指令、模式、结局）逐个相同。
+  C4 47/50 相同；不同的 3 个（ep 1、28、38）只差在 stalled 后是重试还是继续，或最后回答 cannot（ep 38），结局都没变。
+  - 改动 1：timeout / stalled 后改去下一条的 11 次，v2 全部写了"I am overriding the failed completion check because ..."
+    （v1 有 8 次写了"despite the timeout"之类）；推翻信号的决定本身照旧。
+  - 改动 2：v2 的 finish 理由都逐项写出两个子目标；看不到的会说明（"obscured by the arm"）。
+  - 改动 3：种子 100 的 300 个回合两版都没用目标以外的技能，这一处无法检验。
+- **C3 的 12 次误报，11 次按状态是成功的**：结束时酒瓶在架上（高 1.158~1.168 米，倾斜 59~74°），中层抽屉开着，只是 LIBERO 的 `on` 谓词不成立。
+  - 来路：9 次是放酒瓶超时后、1 次（ep 11）是 stalled 后，GPT 推翻信号改去开抽屉；1 次（ep 44）是 done 之后谓词又变假。
+  - 唯一真看错的是 ep 5：放酒瓶报过 done，之后酒瓶掉到桌上立着（0.899 米，倾斜 0°），两版都说瓶子在架上（v2 说"upright on the rack"）。
+    最后一帧里，酒瓶立在酒架正前方的桌面上，在正面相机里与酒架重叠。
+- 补充（事先没定，只作参考）：
+  - 按状态比较，C3 GPT 49/50 对聪明脚本 42/50（GPT 好 7 个、脚本好 0 个，p = 0.016）。这 7 个回合脚本重下放酒瓶两次都超时，
+    酒瓶其实斜躺在架上；GPT 推翻信号去开了抽屉，脚本却停在第一步。按谓词则脚本多 3 个（ep 11、19、38：重下后谓词成立）。
+  - C4 GPT 比脚本多 2 个：ep 32 第三次下达才拉开（脚本只重下一次）；ep 33 stalled 后重试、第 358 步拉开（脚本只报告，最后超时两次）。
+- 思考 token 与推理强度：回显全是 medium；思考 token > 0 的调用 v1 6/472、v2 24/472，最多 32。v2 每次调用的输出多约 2 个 token，费用多约 10%。
+- 小结：
+  1. 这三条链上，GPT 的价值几乎全部可以由"超时后重下一次"的规则得到。
+  2. 提示词 v2 让理由更透明（明说推翻、明说看不到），但不改变决定。
+  3. C3 的误报本质上是完成标准不一致：谓词对斜躺在架上的酒瓶判假，画面和按状态都算在架上。改提示词解决不了，要决定
+     "上层该不该信中间层的信号"和"谓词与画面怎么对齐"。
+  4. 只有一个正面相机时，结束时炉灶常被机械臂挡住，"用当前帧核对每个子目标"在 C4 做不到（缺"退开"之类的技能或第二个视角）。
 
 ## Push-T 基线（Transformer 扩散策略）
 
@@ -1230,7 +1293,10 @@ env = 每回合最大覆盖率的均值，成功率 ± 标准误 √(p(1-p)/n)�
 - [x] C4（打开炉灶 → 打开中层抽屉）：基线阶段 2 0/49，`--reset_unmoved` 47/49，A′ 47/50，A′ + 物体 46/50；与 C2 是同一个问题
 - [x] 大模型上层 v0（`cerebel.upper`、`run_upper.py`）：ScriptedClient 与 run_chain 逐回合相同；C1 上 A′ + GPT 50/50（run_chain 48/50），基线 + GPT 3/5
 - [x] 上层测试（默认中间层 + GPT）：C2 50/50、C3 25/50、C4 49/50，与脚本无显著差别，救回 8 搞砸 0；C3 误报完成 19 次、C4 1 次；换说法第一条指令全对；做不到的目标 10/10 回答 cannot；推理强度 high 几乎不改变决定
-- [ ] 上层提示词的问题（完成标准与谓词不一致、finish 前不核对全部子目标、用无关技能挪东西、推理强度不起作用）待统一处理
+- [x] 聪明脚本对照（超时后重下一次）：GPT 第 1 步救回的 8 个里 7 个由它得到；扣掉这条规则，GPT 在 C2~C4 上没有可测出的额外价值
+- [x] 提示词 v2（三处，通用）：种子 100 上决定与 v1 几乎逐个相同，误报 12 → 12；只让理由更透明
+- [ ] 完成标准：上层该不该信中间层的信号、谓词与画面怎么对齐（C3 斜躺的酒瓶：12 次误报中 11 次按状态是成功的）
+- [ ] 单相机下结束时被挡住的子目标无法用当前帧核对（C4 的炉灶）；技能库缺"退开 / 放手"
 - [x] 默认中间层定为 A′ + 物体增强（`names_aug_objaug/ep0100.pt`）；已知局限 #6
 - [ ] #6 变差的假设（目标区域不在观测里、借无关物体当参照）待验证
 - [ ] C（相关性屏蔽）放在 A′ 之后；接口按"相关性的粒度"一节设计（部件级）
