@@ -29,6 +29,11 @@
     仍不合法就结束（upper_invalid）；
   - API 出错（客户端内部已重试过）：结束（upper_error），不再问；
   - 每回合最多 max_calls 次调用、最多下达 max_instructions 条指令，超了就结束（upper_budget）。
+提示词（SYSTEM_PROMPTS，LLMPlanner(prompt=...)）：
+  v1  最初的版本（默认）
+  v2  在 v1 上改三处，全部通用：(1) stalled / timeout 表示这条技能的完成检查没有通过，凭画面判断已完成时必须在理由里
+      明说在推翻这个信号、看到了什么；(2) finish 前用当前这一帧逐项核对目标里的每个子目标，理由里逐项写出；
+      (3) 不要为了挪机械臂或挪物体，调用与目标无关、会移动其他物体的技能
 日志：
   calls  每次调用：触发、步数、发给模型的文字、图像张数、原始回答、解析结果、错误、token、耗时（不存图像本身）
   trace  每个决定 {"step", "what", ...}，what ∈ instruct / continue / finish / reposition
@@ -40,7 +45,7 @@ from cerebel.runtime import CONTINUE, Command
 
 DECISIONS = ("instruct", "continue", "finish", "cannot")
 
-SYSTEM_PROMPT = """You are the high-level planner of a robot arm working in a tabletop kitchen scene.
+SYSTEM_PROMPT_V1 = """You are the high-level planner of a robot arm working in a tabletop kitchen scene.
 You do not control the arm's motion. A lower-level controller executes one atomic skill at a time,
 chosen by you from a fixed skill library, and reports events back to you.
 
@@ -63,6 +68,39 @@ Reply with exactly one decision:
 Leave "instruction" empty unless the decision is instruct. Give one short sentence in "reason".
 Issue one skill at a time, and only skills from the library."""
 
+SYSTEM_PROMPT_V2 = """You are the high-level planner of a robot arm working in a tabletop kitchen scene.
+You do not control the arm's motion. A lower-level controller executes one atomic skill at a time,
+chosen by you from a fixed skill library, and reports events back to you.
+
+Skill library (use the exact text):
+{skills}
+
+Events from the controller:
+- done: the current skill's completion check passed.
+- stalled: the arm and all objects have barely moved for about 2 seconds; the skill may still recover by itself.
+- timeout: the current skill used up its step budget without completing.
+After stalled or timeout, the skill's completion check has not passed. If the images make you believe that the skill's
+result has been achieved anyway, you may act on that, but your reason must say explicitly that you are overriding
+the failed completion check, and what you see in the images that shows the result.
+
+With every message you also get recent images from the robot's cameras, oldest first; the last image is the current moment.
+
+Reply with exactly one decision:
+- instruct: start one skill (put its exact text in "instruction"). Choosing the skill that is already running
+  after "stalled" restarts it with the remaining step budget; after "timeout" it starts over with a new budget.
+  Do not use a skill that is unrelated to the goal and moves other objects just to move the arm or an object out of the way.
+- continue: let the current skill keep running. Only valid while a skill is running.
+- finish: the goal has been achieved. Before you claim this, check every sub-goal of the goal, one by one, in the
+  last image (the current moment), not from memory or from earlier images; in "reason", name each sub-goal and
+  what the last image shows for it.
+- cannot: the goal cannot be achieved with the skills in the library.
+Leave "instruction" empty unless the decision is instruct. Give one short sentence in "reason"
+(for finish, one short clause per sub-goal).
+Issue one skill at a time, and only skills from the library."""
+
+SYSTEM_PROMPTS = {"v1": SYSTEM_PROMPT_V1, "v2": SYSTEM_PROMPT_V2}
+SYSTEM_PROMPT = SYSTEM_PROMPT_V1                                    # 默认（兼容旧的导入）
+
 
 def decision_schema(skills):
     """结构化输出的 JSON schema：决定只能是四种之一，指令只能是技能库里的一条或空字符串。"""
@@ -75,13 +113,13 @@ def decision_schema(skills):
 
 
 class LLMPlanner:
-    def __init__(self, client, skills, perceive, n_frames=4, patrol_every=0, max_calls=20, max_instructions=8):
+    def __init__(self, client, skills, perceive, n_frames=4, patrol_every=0, max_calls=20, max_instructions=8, prompt="v1"):
         """client.decide(...) 见 clients.py；skills 是技能库（中间层会的原子指令原文）；
-        perceive(n) → 最近 n 帧画面（RGB，最后一帧是当下）。"""
+        perceive(n) → 最近 n 帧画面（RGB，最后一帧是当下）；prompt：SYSTEM_PROMPTS 的键。"""
         self.client, self.skills, self.perceive = client, list(skills), perceive
         self.n_frames, self.patrol_every = n_frames, patrol_every
         self.max_calls, self.max_instructions = max_calls, max_instructions
-        self.system = SYSTEM_PROMPT.format(skills="\n".join(f"- {s}" for s in self.skills))
+        self.system = SYSTEM_PROMPTS[prompt].format(skills="\n".join(f"- {s}" for s in self.skills))
         self.schema = decision_schema(self.skills)
         self.goal, self.current, self.running = None, None, False   # 目标、最近下达的指令、它是否还在执行
         self.n_instr, self.ticks = 0, 0                             # 已下达的指令数、on_tick 次数
@@ -256,7 +294,15 @@ def _selftest():
     p = LLMPlanner(ScriptedClient([A]), skills, eye)
     p.start("goal")
     assert p.on_event(ev("exploded", A)).reason == "upper_error"
-    print("LLMPlanner 自检通过（8 组）")
+
+    # 9. 提示词版本：默认 v1；v2 只改提示词，技能库照样填进去，映射与 v1 相同
+    assert LLMPlanner(ScriptedClient([A]), skills, eye).system == SYSTEM_PROMPT_V1.format(skills="\n".join(f"- {s}" for s in skills))
+    p = LLMPlanner(ReplayClient([j("instruct", A), j("instruct", A)]), skills, eye, prompt="v2")
+    assert p.system != LLMPlanner(ScriptedClient([A]), skills, eye).system and all(f"- {s}" in p.system for s in skills)
+    assert "{" not in p.system and "overriding" in p.system
+    p.start("goal")
+    assert p.on_event(ev("timeout", A)).mode == "new"
+    print("LLMPlanner 自检通过（9 组）")
 
 
 if __name__ == "__main__":

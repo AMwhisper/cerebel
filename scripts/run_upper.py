@@ -13,6 +13,10 @@
 不同的只有上层：LLMPlanner 不知道计划，只看到 --goal 的文字、技能库（checkpoint 会的全部原子指令）、事件和画面。
 成功仍按仿真真值判断，与 run_chain 相同：C1~C4 = 结束时链里每条指令的完成谓词都成立；任务 3 = 完整 BDDL 目标。
 另外统计"上层自己宣布的结局"（finish / cannot / budget / invalid / error）与真值的对照。
+结束状态：每个回合的 end 里记下全部物体的位置与朝向（xyzw）、设施关节；另报"按状态的成功率"：
+"put the wine bottle on the rack"以酒瓶高度 > HIGH_Z（1.10 米，c3_world.py 的分组）算完成，其余指令仍用完成谓词。
+基准成功率（谓词）照旧是主指标。
+提示词：--prompt v1（默认，最初的版本）/ v2（cerebel.upper.planner.SYSTEM_PROMPTS）。
 
 上层的画面：--cams 的相机（默认正面 agentview），--size 像素；每 --frame_every 步存一帧，每次调用送最近 --n_frames 帧，
 最后一帧是调用时现渲染的。渲染只读仿真，不影响行为。仿真在等待回复时暂停（同步调用）。
@@ -24,10 +28,12 @@ import numpy as np                                                  # 数值计�
 import torch                                                        # 策略推理
 from eval_libero import load_policy                                 # 同目录：按 checkpoint 重建策略、载入 EMA 权重
 from run_chain import CHAINS, REGIONS_PATH, episode_key             # 同目录：链的计划（只用来定场景和真值目标）、逐回合对照
-from cerebel.envs.libero_goal import LiberoGoalScene, instruction_specs
+from c3_world import HIGH_Z                                         # 同目录：酒瓶高于它算在酒架上
+from cerebel.envs.libero_goal import JOINTS, OBJECTS, LiberoGoalScene, instruction_specs
 from cerebel.envs.render import VideoRecorder
 from cerebel.runtime import MAX_INSTR_STEPS, TICK_EVERY, Cerebel, Repositioner, StallDetector, run_episode
 from cerebel.upper import LLMPlanner, OpenAIClient, ScriptedClient
+from cerebel.upper.planner import SYSTEM_PROMPTS
 
 DEFAULT_GOALS = {                                                   # 上层看到的目标文字（任务 3 用 LIBERO 自己的任务描述）
     "C1": "Open the middle drawer of the cabinet and turn on the stove.",
@@ -36,6 +42,9 @@ DEFAULT_GOALS = {                                                   # 上层看�
     "C4": "Turn on the stove, then open the middle drawer of the cabinet.",
 }
 HOLD = 10                                                           # 事件或上层决定时画面停留的帧数（0.5 秒）
+STATE_CHECKS = {                                                    # 按状态的完成判断：只替换这些指令的谓词（评估方用，上层看不到）
+    "put the wine bottle on the rack": lambda st: float(st["obj_pos"][OBJECTS.index("wine_bottle_1")][2]) > HIGH_Z,
+}
 
 
 class Eyes:
@@ -69,6 +78,7 @@ def main():
     ap.add_argument("--client", choices=("openai", "scripted"), default="openai")
     ap.add_argument("--model", default="gpt-6.3-astra")
     ap.add_argument("--effort", default=None)                             # 推理强度（模型支持时），如 low / medium / high
+    ap.add_argument("--prompt", choices=tuple(SYSTEM_PROMPTS), default="v1")   # 上层的系统提示词版本
     ap.add_argument("--episodes", type=int, default=5)
     ap.add_argument("--only", default=None)                               # 只跑这些回合号，逗号分隔，如 3,5,6（种子与完整运行相同）
     ap.add_argument("--seed", type=int, default=0)
@@ -97,6 +107,7 @@ def main():
     cam_tag = "" if args.cams == "agentview" else "_" + "+".join("wrist" if c == "robot0_eye_in_hand" else c
                                                                   for c in args.cams.split(","))
     tag = ((args.client if args.client == "scripted" else args.model) + (f"_{args.effort}" if args.effort else "")
+           + (f"_prompt{args.prompt}" if args.prompt != "v1" else "")
            + cam_tag + ("_repo" if args.reposition else "") + (f"_hold{args.done_hold}" if args.done_hold != 1 else "")
            + ("_goal" if args.goal else ""))
     ep_list = [int(x) for x in args.only.split(",")] if args.only else list(range(args.episodes))
@@ -147,7 +158,7 @@ def main():
                       start_regions=regions, repositioner=repositioner, done_hold=args.done_hold)
         eyes = Eyes(scene, cams, args.size, args.frame_every)
         eyes.tick(0)                                                # 回合开始时的一帧
-        planner = LLMPlanner(client, skills, perceive=eyes.recent, n_frames=args.n_frames,
+        planner = LLMPlanner(client, skills, perceive=eyes.recent, n_frames=args.n_frames, prompt=args.prompt,
                              patrol_every=args.patrol_every, max_calls=args.max_calls,
                              max_instructions=args.max_instructions)
         rec = VideoRecorder(scene, cameras=("agentview", "robot0_eye_in_hand"))
@@ -174,6 +185,9 @@ def main():
         r = run_episode(planner, mid, goal, state, seed, scene.step, tick_every=TICK_EVERY,
                         max_total_steps=max_total, on_step=on_step)
         success = all(scene.check(g) for g in final_goals)
+        st = mid.state                                              # 结束状态（只读）
+        state_preds = ([bool(STATE_CHECKS[t](st)) if t in STATE_CHECKS else bool(scene.check(goal_of[t])) for t in plan]
+                       if args.chain != "task3" else [bool(success)])
         for _ in range(rec.fps):                                    # 结尾停留 1 秒
             rec.capture([f"goal: {goal}"[:110], f"{'SUCCESS' if success else 'FAIL'} (truth); upper: {r['finish']}",
                          f"{r['steps']} steps, {len(planner.calls)} calls"], highlight=True)
@@ -185,21 +199,31 @@ def main():
              "commands": r["commands"], "trace": planner.trace, "calls": planner.calls,
              "tokens": {"input": tok_in, "output": tok_out, "reasoning": tok_think},
              "cost_usd": round(tok_in / 1e6 * args.price_in + tok_out / 1e6 * args.price_out, 4),
-             "end": {"predicates": [bool(scene.check(g)) for g in final_goals],
-                     "eef_pos": np.round(mid.state["eef_pos"], 4).tolist()},
+             "state_success": all(state_preds),
+             "end": {"predicates": [bool(scene.check(g)) for g in final_goals], "state_predicates": state_preds,
+                     "eef_pos": np.round(st["eef_pos"], 4).tolist(), "objects": OBJECTS,
+                     "obj_pos": np.round(st["obj_pos"], 4).tolist(), "obj_quat_xyzw": np.round(st["obj_quat"], 4).tolist(),
+                     "joints": JOINTS, "fixture_qpos": np.round(st["fixture_qpos"], 4).tolist()},
              "seconds": round(time.time() - t0, 1)}
         if not success or args.only or ep % args.video_every == 0:
             e["video"] = str(rec.save(os.path.join(out, "videos", f"ep{ep:02d}_{'succ' if success else 'fail'}.mp4")))
         episodes.append(e)
         instrs = [t["instruction"] for t in planner.trace if t["what"] == "instruct"]
-        print(f"ep {ep:2d}  {'成功' if success else '失败'}  上层结局 {r['finish']:<14s} {r['steps']:4d} 步  "
+        print(f"ep {ep:2d}  {'成功' if success else '失败'}{'' if e['state_success'] == success else '（按状态' + ('成功' if e['state_success'] else '失败') + '）'}"
+              f"  上层结局 {r['finish']:<14s} {r['steps']:4d} 步  "
               f"调用 {len(planner.calls):2d} 次  ${e['cost_usd']:.3f}  {e['seconds']:.0f}s  指令 {instrs}", flush=True)
 
     n, k = len(episodes), sum(e["success"] for e in episodes)
     p = k / n
     print(f"\n整条任务（真值）：{k}/{n} = {p:.1%} ± {np.sqrt(p * (1 - p) / n):.1%}")
+    ks = sum(e["state_success"] for e in episodes)
+    print(f"按状态的成功率：{ks}/{n} = {ks / n:.1%}（"
+          f"{'、'.join(STATE_CHECKS) + ' 按状态判断' if any(t in STATE_CHECKS for t in plan) else '与谓词相同'}，其余谓词不变）")
     claims = collections.Counter((e["finish"], e["success"]) for e in episodes)
     print("上层结局 × 真值：" + "；".join(f"{f} / {'成功' if s else '失败'}：{c}" for (f, s), c in sorted(claims.items())))
+    claims3 = collections.Counter((e["finish"], e["success"], e["state_success"]) for e in episodes)
+    print("上层结局 × 真值 × 按状态：" + "；".join(f"{f} / {'成功' if s else '失败'} / {'成功' if ss else '失败'}：{c}"
+                                            for (f, s, ss), c in sorted(claims3.items())))
     calls = [len(e["calls"]) for e in episodes]
     cost = sum(e["cost_usd"] for e in episodes)
     print(f"每回合调用 {np.mean(calls):.1f} 次（{min(calls)}~{max(calls)}）；token 输入 {sum(e['tokens']['input'] for e in episodes)}、"
@@ -221,7 +245,9 @@ def main():
               "goal": goal, "client": client.name, "skills": skills, "system_prompt": planner.system,
               "schema": planner.schema, "scene_task": scene.task.name, "final_goals": final_goals,
               "reference_plan": plan, "success_rate": p, "successes": k, "n": n,
-              "upper_claims": {f"{f}|{s}": c for (f, s), c in claims.items()}, "cost_usd": round(cost, 4),
+              "state_success_rate": ks / n, "state_successes": ks,
+              "upper_claims": {f"{f}|{s}": c for (f, s), c in claims.items()},
+              "upper_claims_state": {f"{f}|{s}|{ss}": c for (f, s, ss), c in claims3.items()}, "cost_usd": round(cost, 4),
               "compare": compare, "episodes": episodes}
     with open(os.path.join(out, "results.json"), "w") as f:
         json.dump(report, f, ensure_ascii=False, indent=1)

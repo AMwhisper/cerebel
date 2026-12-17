@@ -318,16 +318,21 @@ class ScriptedPlanner:
 
     done      → 计划的下一步（没有了就 finish("plan_complete")）；插入的指令完成后回到被打断的指令（resume）
     stalled   → on_stall="report"：只记录，不采取行动；on_stall="retry"：重新下达同一条，最多 max_retries 次，之后判失败
-    timeout   → finish("timeout")
+    timeout   → on_timeout="finish"（默认）：finish("timeout")；on_timeout="reissue"：以 new 模式重新下达同一条（新的步数预算，
+                切换时照常检查起始区域），最多 max_reissues 次（done 之后重新计数），再次 timeout 才判失败；
+                与 LLMPlanner 里"timeout 后重选同一条"的映射相同
     on_tick   → check 不为 None 时检查当前计划步骤的前置条件（check(谓词) → bool 是上层的感知，v0 用仿真谓词）；
                 不成立就插入 restore 表里能恢复它的指令，完成后回到原指令；每个回合最多插入 max_inserts 次。
                 正在执行插入的指令时不检查。
     trace 记录上层的每个决定（阶段开始 / 完成、插入、回到原指令、前置条件不成立、停滞报告、结束），供分析用。
     """
 
-    def __init__(self, plans, on_stall="report", max_retries=1, check=None, restore=(), max_inserts=2):
+    def __init__(self, plans, on_stall="report", max_retries=1, check=None, restore=(), max_inserts=2,
+                 on_timeout="finish", max_reissues=1):
         assert on_stall in ("report", "retry"), on_stall
+        assert on_timeout in ("finish", "reissue"), on_timeout
         self.plans, self.on_stall, self.max_retries = plans, on_stall, max_retries
+        self.on_timeout, self.max_reissues = on_timeout, max_reissues
         self.check, self.restore, self.max_inserts = check, list(restore), max_inserts
 
     def _log(self, step, what, **kw):
@@ -335,7 +340,7 @@ class ScriptedPlanner:
 
     def start(self, task):
         self.plan = [(p, None) if isinstance(p, str) else tuple(p) for p in self.plans[task]]
-        self.stage, self.retries, self.inserts = 0, 0, 0
+        self.stage, self.retries, self.inserts, self.reissues = 0, 0, 0, 0
         self.stack = []                                     # 被插入的指令打断的计划指令
         self.current = self.plan[0][0]
         self.trace = []
@@ -350,6 +355,7 @@ class ScriptedPlanner:
     def on_event(self, ev):
         if ev.kind == "done":
             self.retries = 0
+            self.reissues = 0
             if self.stack:                                  # 插入的指令完成 → 回到被打断的指令
                 self.current = self.stack.pop()
                 self._log(ev.step, "resume", stage=self.stage, instruction=self.current)
@@ -374,6 +380,10 @@ class ScriptedPlanner:
                 self.retries += 1
                 self._log(ev.step, "stalled", stage=self.stage, instruction=ev.instruction, action="retry")
                 return Command("instruct", self.current, mode="retry")
+        if ev.kind == "timeout" and self.on_timeout == "reissue" and self.reissues < self.max_reissues:
+            self.reissues += 1                              # 超时后重新下达同一条（new：新的步数预算）
+            self._log(ev.step, "timeout", stage=self.stage, instruction=ev.instruction, action="reissue")
+            return Command("instruct", self.current, mode="new", reason="reissue")
         self._log(ev.step, "finish", reason=ev.kind)
         return Command("finish", reason=ev.kind)
 
@@ -536,6 +546,23 @@ if __name__ == "__main__":
 
     out = run_episode(ScriptedPlanner({"task": ["a"]}), mid, "task", state(0), 0, moving)
     assert [(e["kind"], e["step"]) for e in out["events"]] == [("timeout", 30)] and out["finish"] == "timeout"
+    # 6b. on_timeout="reissue"：第一次 timeout 后以 new 模式重新下达同一条（步数从 0 计），第二次 timeout 才结束；
+    #     a 完成后计数清零，b 也能重下一次
+    x["n"] = 0
+    mid = Cerebel(FakePolicy(), cfg, encode=enc.__getitem__, is_done=lambda t: False, max_instr_steps=30,
+                  stall=StallDetector(window=20, dist=0.01))
+    out = run_episode(ScriptedPlanner({"task": ["a"]}, on_timeout="reissue"), mid, "task", state(0), 0, moving)
+    assert [(e["kind"], e["step"], e["instr_step"]) for e in out["events"]] == [("timeout", 30, 30), ("timeout", 60, 30)]
+    assert [(c["step"], c["kind"], c["mode"], c["reason"]) for c in out["commands"]] == [
+        (0, "instruct", "new", ""), (30, "instruct", "new", "reissue"), (60, "finish", "new", "timeout")], out["commands"]
+    x["n"] = 0
+    done_a = {"a": lambda: x["n"] >= 40, "b": lambda: False}          # a 第一次超时（第 30 步），重下后第 40 步完成
+    mid = Cerebel(FakePolicy(), cfg, encode=enc.__getitem__, is_done=lambda t: done_a[t](), max_instr_steps=30,
+                  stall=StallDetector(window=20, dist=0.01))
+    out = run_episode(ScriptedPlanner({"task": ["a", "b"]}, on_timeout="reissue"), mid, "task", state(0), 0, moving)
+    assert [(e["kind"], e["instruction"], e["step"]) for e in out["events"]] == [
+        ("timeout", "a", 30), ("done", "a", 40), ("timeout", "b", 70), ("timeout", "b", 100)], out["events"]
+    assert out["finish"] == "timeout"
     # 7. 起始区域与移位：理想的假环境（末端严格按动作移动）。a 结束时末端在远处 → 切换到 b 前先移位：
     #    抬升 → 水平移动 → 调整朝向（不需要下降），报告 reposition，之后 b 的步数从 0 计；回合的第一条指令不检查
     kin = {"p": np.array([0.0, 0.0, 1.0]), "q": Rotation.identity()}
@@ -621,5 +648,5 @@ if __name__ == "__main__":
     got = mid_plain.policy_obs()
     assert all(torch.equal(ref[k], got[k]) for k in ref)          # 没有变换时与 ObsHistory.obs 逐位相同
     print("runtime 自检通过：停滞检测；done 交接（丢弃动作块、保留历史）；stalled 的 retry / report 两种处理；"
-          "前置条件监控（插入、回到原指令、步数接着算、最多插入 2 次）；timeout；起始区域检查与移位；"
+          "前置条件监控（插入、回到原指令、步数接着算、最多插入 2 次）；timeout（含超时后重下一次）；起始区域检查与移位；"
           "done 消抖；观测变换只作用于策略输入")

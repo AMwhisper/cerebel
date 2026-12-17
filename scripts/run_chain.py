@@ -3,6 +3,7 @@
     python -u scripts/run_chain.py                                   # 任务 3，stalled 只报告（默认），50 回合
     python -u scripts/run_chain.py --preconditions                   # 任务 3 + 上层每 20 步检查前置条件
     python -u scripts/run_chain.py --on_stall retry                  # 最早的一版：stalled 后重新下达一次
+    python -u scripts/run_chain.py --chain C3 --reposition --on_timeout reissue   # 超时后以 new 模式重下一次（"聪明的脚本"）
     python -u scripts/run_chain.py --chain C1 [--reposition]         # 组合任务 C1 / C2 / C3 / C4，可开起始区域移位
     python -u scripts/run_chain.py --episodes 5                      # 快速跑通
     python -u scripts/run_chain.py ... --compare_to <另一次的 results.json>   # 逐回合对照
@@ -26,6 +27,9 @@
            reposition（移到起始区域完成）。
   stalled  --on_stall report（默认）：只记录并通知上层，上层不采取行动，阶段失败只由 timeout 判定；
            --on_stall retry：重新下达同一条指令一次，再次 stalled 判失败。
+  timeout  --on_timeout finish（默认）：阶段失败，回合结束；--on_timeout reissue：以 new 模式重新下达同一条指令一次
+           （新的 --max_steps 预算，切换时照常检查起始区域、可能移位），再次 timeout 才判失败；
+           与大模型上层"timeout 后重选同一条"的映射相同，作为 run_upper.py 的对照。回合总步数仍受 LIBERO 的 1000 步上限限制。
   前置条件 --preconditions：上层每 --tick_every 步检查一次当前计划步骤的前置条件（v0 用仿真谓词，即真值；以后换成视觉判断），
            不成立就插入恢复它的指令，完成后回到原指令；每个回合最多插入 --max_inserts 次。
   消抖     --done_hold N：完成谓词连续成立 N 步才报告 done（本脚本默认 10，见 C3/任务 3 的对照；
@@ -209,6 +213,7 @@ def main():
     ap.add_argument("--stall_dist", type=float, default=STALL_DIST)       # D（米）
     ap.add_argument("--on_stall", choices=("report", "retry"), default="report")
     ap.add_argument("--max_retries", type=int, default=1)                 # retry 模式下重新下达的次数
+    ap.add_argument("--on_timeout", choices=("finish", "reissue"), default="finish")   # timeout 后：结束 / 以 new 模式重下一次
     ap.add_argument("--preconditions", action="store_true")               # 上层检查前置条件（默认关闭）
     ap.add_argument("--tick_every", type=int, default=TICK_EVERY)         # 上层慢环的周期（步）
     ap.add_argument("--max_inserts", type=int, default=2)                 # 每个回合最多插入几次
@@ -229,7 +234,8 @@ def main():
     policy, a, cfg, ck = load_policy(args.ckpt, dev)
     plan = CHAINS[args.chain]
     name = os.path.splitext(os.path.basename(args.ckpt))[0]
-    tag = (args.on_stall + ("_precond" if args.preconditions else "") + ("_repo" if args.reposition else "")
+    tag = (args.on_stall + ("_reissue" if args.on_timeout == "reissue" else "") + ("_precond" if args.preconditions else "")
+           + ("_repo" if args.reposition else "")
            + (f"_hold{args.done_hold}" if args.done_hold != 1 else "") + ("_zeroknob" if args.zero_knob else "")
            + ("_resetunmoved" if args.reset_unmoved else "") + (("_resetobjs" + ("" if args.reset_unmoved_objects == "both" else "_" + args.reset_unmoved_objects))
               if args.reset_unmoved_objects else ""))
@@ -289,7 +295,7 @@ def main():
 
     print(f"checkpoint {args.ckpt}（epoch {ck['epoch'] + 1}），object_names={name_emb is not None}")
     print(f"任务：{task}；场景 {scene.task.name}；计划 {plan}；最终目标 {final_goals}")
-    print(f"stalled：{args.on_stall}；前置条件：{'每 %d 步检查，最多插入 %d 次' % (args.tick_every, args.max_inserts) if args.preconditions else '不检查'}；"
+    print(f"stalled：{args.on_stall}；timeout：{args.on_timeout}；前置条件：{'每 %d 步检查，最多插入 %d 次' % (args.tick_every, args.max_inserts) if args.preconditions else '不检查'}；"
           f"起始区域：阈值 max({REGION_K:g} × rms 半径, {REGION_MIN * 100:g} 厘米)，"
           f"{'移位 ' + json.dumps(repositioner.params()) if repositioner else '只记录、不移位'}；"
           f"停滞检测 W={args.stall_window} 步、D={args.stall_dist * 100:g} 厘米；单条指令上限 {args.max_steps} 步；"
@@ -310,7 +316,7 @@ def main():
                       done_hold=args.done_hold,
                       obs_transform=compose(transform, reset_objects(unmoved_objs, state, args.reset_unmoved_objects)
                                             if unmoved_objs else None))
-        planner = ScriptedPlanner({task: plan}, on_stall=args.on_stall, max_retries=args.max_retries,
+        planner = ScriptedPlanner({task: plan}, on_stall=args.on_stall, max_retries=args.max_retries, on_timeout=args.on_timeout,
                                   check=scene.check if args.preconditions else None,   # 上层的感知：v0 用仿真谓词
                                   restore=RESTORE, max_inserts=args.max_inserts)
         rec = VideoRecorder(scene, cameras=("agentview", "robot0_eye_in_hand"))
@@ -334,8 +340,8 @@ def main():
             st = mid.state                                          # 评估方：设施关节、夹爪、物体位姿（只读）
             mon["world"].append([mid.step, *np.round(st["fixture_qpos"], 4).tolist(), *np.round(st["gripper_qpos"], 4).tolist(),
                                  *np.round(st["obj_pos"], 4).ravel().tolist(), *np.round(st["obj_quat"], 4).ravel().tolist()])
-            if ev is not None and ev.kind == "reposition":           # 阶段 2 的策略从下一步开始
-                mon["policy2_start"] = mid.step
+            if ev is not None and ev.kind == "reposition" and planner.stage >= 1:   # 阶段 2 的策略从下一步开始
+                mon["policy2_start"] = mid.step                     # （阶段 1 超时重下时的移位不算）
             elif mon["policy2_start"] is None and cmds and any(c.kind == "instruct" and c.instruction == plan[1][0]
                                                                 and c.mode == "new" for c in cmds) and not mid.repositioning:
                 mon["policy2_start"] = mid.step                     # 没有移位：切换的那一步之后就是策略
@@ -460,6 +466,10 @@ def main():
     n_stalls = sum(x["kind"] == "stalled" for e in episodes for x in e["events"])
     stall_eps = [e["episode"] for e in episodes if any(x["kind"] == "stalled" for x in e["events"])]
     print(f"stalled 事件 {n_stalls} 次（{len(stall_eps)} 个回合：{stall_eps}），上层处理：{args.on_stall}")
+    reissued = [(e["episode"], t["stage"] + 1) for e in episodes for t in e["trace"]
+                if t["what"] == "timeout" and t.get("action") == "reissue"]
+    if args.on_timeout == "reissue":
+        print(f"超时后重下 {len(reissued)} 次（回合, 阶段）：{reissued}")
 
     # 第二阶段开始时离起始区域的距离（每次切换都记录，不论是否移位）
     checks = [e["start_checks"][0] for e in episodes if e["start_checks"]]
