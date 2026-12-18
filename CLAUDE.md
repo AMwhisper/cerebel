@@ -1075,6 +1075,7 @@ python -u scripts/run_upper.py --chain C1 --reposition --episodes 5             
 python -u scripts/run_upper.py --ckpt runs/libero/names_aug/ep0100.pt --chain C1 --reposition --episodes 50
 python -u scripts/run_upper.py --chain C3 --reposition --episodes 5 --goal "Put the bottle away on the rack, then pull out the middle drawer."
 python -u scripts/run_upper.py --ckpt runs/libero/names_aug_objaug/ep0100.pt --seed 100 --chain C3 --reposition --episodes 50 --prompt v2   # 提示词 v2
+python -u scripts/chat_upper.py                                      # 交互模式（见下面"交互模式"）
 ```
 
 **结构**
@@ -1110,6 +1111,36 @@ python -u scripts/run_upper.py --ckpt runs/libero/names_aug_objaug/ep0100.pt --s
   - timeout / stalled 后直接宣布完成；
   - 重新下达本回合已报过 done 的技能。
   在已有结果上核对：种子 100 的 C3 为 38 / 11 / 1，推翻 11 次（v2 全部明说）；种子 0 的 C2 ep 48 记为"重新下达已报过 done 的技能"。
+
+**交互模式**（`scripts/chat_upper.py`）：在终端里输入自然语言目标，上层（GPT）选择技能、指挥中间层在 LIBERO-Goal 里执行。只用于演示，不做真值评估。
+
+```bash
+python -u scripts/chat_upper.py                         # 默认中间层（A′ + 物体增强）、gpt-6.3-astra、提示词 v2、实时窗口
+python -u scripts/chat_upper.py --no_show               # 没有显示器（如 SSH 登录）时不开窗口，只存视频
+python -u scripts/chat_upper.py --task_id 3 --init 7    # 用第 3 个任务的第 7 个官方初始状态作为起始场景（10 个任务的场景布局相同）
+```
+
+- 用法：直接输入目标（中文、英文都可以），回车执行；执行完可以接着输入下一个，场景状态保留（抽屉开着就一直开着）。
+  - `/reset [n]`：回到第 n 个官方初始状态（不给 n 就沿用当前的），换一个种子（设施摆放随之变化），并清空会话上下文；
+  - `/state`：打印仿真真值（已成立的技能谓词、设施关节），只用于调试，上层看不到；
+  - `/help`；`/quit` 或 Ctrl+D 退出；执行中按 Ctrl+C 中断当前目标，场景停在中断时的状态，可以接着输入。
+- 与 `run_upper.py` 的区别：
+  - 没有固定的任务链，也不做真值评估；上层仍是 `LLMPlanner`，中间层仍是 `Cerebel`。
+  - 每个目标新建一个 `LLMPlanner` 和一个中间层实例（中间层的内部状态清空），仿真状态在目标之间延续。
+  - 每个目标的第一条指令也检查起始区域，不在区域内就先移位（`SessionCerebel`）：机械臂停在上一个目标结束的地方，
+    不像评估回合那样从初始姿态开始。默认开移位，`--no_reposition` 关。
+  - 发给上层的目标文字后面附上本次会话之前的几个目标和上层的结局（`--context`，默认 5 个，0 = 不附），
+    方便说"再开一次""换成另一个抽屉"之类的话。
+  - 调大 LIBERO 的 1000 步上限（`--horizon`，默认 100000），方便连续下很多个目标；单个目标最多 `--max_goal_steps`（默认 1500）步。
+    这与官方评估不同，结果不能与评估比较。
+  - 种子：每个目标的扩散采样种子 = `--seed` × 1000 + 目标序号；每次 `/reset` 的种子 = `--seed` + 1000 × reset 次数。
+- 窗口：正面 + 腕部相机，叠加目标、当前技能、步数、事件和上层的决定；等待输入时也处理窗口事件，不会出现"未响应"；
+  关掉窗口后不再显示，视频照常保存；没有 `DISPLAY` 时自动关闭。中文用 PIL 加系统里的中文字体（如 `fonts-noto-cjk`）显示，
+  找不到字体就把非 ASCII 字符换成 `?`；视频叠字只能画 ASCII，中文目标在视频里写成 `goal #k`。
+- 记录：`runs/interactive/<时间>/session.jsonl` 每个目标一行（用户原话、发给上层的目标、结局与理由、步数、种子、上层的决定、
+  每次调用、费用、视频路径），随时可以中途查看；`videos/goal<k>.mp4` 每个目标一段视频。
+- 其余与 `run_upper.py` 相同：API key 只从 `OPENAI_API_KEY` 读；费用按 `--price_in 8 / --price_out 40` 估算；画面设置
+  （`--cams`、`--size`、`--frame_every`、`--n_frames`）、`--done_hold`、`--max_steps` 的默认值也相同。
 
 **结果**（都是 C1，开移位，hold 10；GPT = `gpt-6.3-astra`）
 
