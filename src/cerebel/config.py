@@ -1,8 +1,11 @@
 """Cerebel 中间层的全部超参数。"""
+import os
 from dataclasses import dataclass
-from pathlib import Path                                         # 新增：处理路径
+from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]                       # 新增：config.py → cerebel → src → 项目根目录
+# 项目根目录：数据路径都基于它（不依赖当前工作目录）。默认 config.py → cerebel → src → 项目根目录；
+# 设了环境变量 CEREBEL_ROOT（非空）时用它，比如包没有以可编辑方式安装、或数据放在别处时。
+ROOT = Path(os.environ["CEREBEL_ROOT"]).resolve() if os.environ.get("CEREBEL_ROOT") else Path(__file__).resolve().parents[2]
 REGIONS_PATH = ROOT / "data/cerebel/start_regions.json"                # 起始区域（scripts/compute_start_regions.py 的输出，运行时移位用）
 
 @dataclass

@@ -6,8 +6,32 @@ build-backend = "setuptools.build_meta"
 name = "cerebel"                                 # 包名
 version = "0.1.0"                                # 版本号
 requires-python = ">=3.10"                       # 和 cerebel 环境的 Python 版本一致
+# 依赖只写宽松的下限；精确版本以 requirements.lock.txt / environment.yml 为准（按锁文件重建环境的步骤见 CLAUDE.md）
+dependencies = [                                 # 核心：协议、控制适配层、运行时、观测、策略
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "torch>=2.1",
+]
 
 [project.optional-dependencies]
+libero = [                                       # LIBERO-Goal 环境（cerebel.envs.libero）、录视频
+    "hf-libero>=0.1.5",
+    "robosuite>=1.4,<1.5",
+    "mujoco>=3.0",
+    "h5py>=3.8",
+    "imageio>=2.30",
+    "opencv-python>=4.8",
+]
+train = [                                        # 训练数据（cerebel.data）、CLIP 指令编码（scripts/encode_instructions.py）
+    "h5py>=3.8",
+    "transformers>=4.40",
+]
+upper = [                                        # 大模型上层（cerebel.upper 的 OpenAIClient）、交互模式的窗口
+    "openai>=1.40",
+    "opencv-python>=4.8",
+    "pillow>=10",
+]
+pusht = ["zarr>=2.16,<3"]                        # Push-T 数据集（只为复现早期结果保留，不在主线上）
 dev = ["pytest>=8", "ruff>=0.15"]                # 开发：单元测试、静态检查
 
 [tool.setuptools.packages.find]
