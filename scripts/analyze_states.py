@@ -22,33 +22,38 @@ def tilt_deg(quat_xyzw):
     return np.degrees(np.arccos(r33))
 
 
-with h5py.File(PATH, "r") as f:
-    tasks = sorted(f.keys(), key=lambda k: f[k].attrs["task_id"])
+def main():
+    with h5py.File(PATH, "r") as f:
+        tasks = sorted(f.keys(), key=lambda k: f[k].attrs["task_id"])
 
-    print("=" * 100)
-    print("【回合长度】与【每个物体从开始到结束的平均位移（厘米）】")
-    print(f"{'编号':<4}{'长度 均值/最小/最大':<20}" + "".join(f"{o:>10}" for o in OBJECTS) + "    指令")
-    for t in tasks:
-        g = f[t]
-        demos = list(g.keys())
-        lens = [len(g[d]["actions"]) for d in demos]
-        disp = np.mean([np.linalg.norm(g[d]["obj_pos"][-1] - g[d]["obj_pos"][0], axis=-1)
-                        for d in demos], axis=0) * 100
-        print(f"{g.attrs['task_id']:<4}{np.mean(lens):>6.0f} / {min(lens):>3} / {max(lens):<6}"
-              + "".join(f"{x:>10.1f}" for x in disp) + f"    {g.attrs['language']}")
+        print("=" * 100)
+        print("【回合长度】与【每个物体从开始到结束的平均位移（厘米）】")
+        print(f"{'编号':<4}{'长度 均值/最小/最大':<20}" + "".join(f"{o:>10}" for o in OBJECTS) + "    指令")
+        for t in tasks:
+            g = f[t]
+            demos = list(g.keys())
+            lens = [len(g[d]["actions"]) for d in demos]
+            disp = np.mean([np.linalg.norm(g[d]["obj_pos"][-1] - g[d]["obj_pos"][0], axis=-1)
+                            for d in demos], axis=0) * 100
+            print(f"{g.attrs['task_id']:<4}{np.mean(lens):>6.0f} / {min(lens):>3} / {max(lens):<6}"
+                  + "".join(f"{x:>10.1f}" for x in disp) + f"    {g.attrs['language']}")
 
-    print("\n" + "=" * 100)
-    print("【物体倾斜角（度）】所有任务、所有帧中的 最大值 / 99 分位数")
-    all_quat = np.concatenate([f[t][d]["obj_quat"][()] for t in tasks for d in f[t]])   # [总帧数, 4, 4]
-    tilt = tilt_deg(all_quat)                                                           # [总帧数, 4]
-    for i, o in enumerate(OBJECTS):
-        print(f"  {o:<8} 最大 {tilt[:, i].max():6.1f}    99 分位 {np.percentile(tilt[:, i], 99):6.1f}")
+        print("\n" + "=" * 100)
+        print("【物体倾斜角（度）】所有任务、所有帧中的 最大值 / 99 分位数")
+        all_quat = np.concatenate([f[t][d]["obj_quat"][()] for t in tasks for d in f[t]])   # [总帧数, 4, 4]
+        tilt = tilt_deg(all_quat)                                                           # [总帧数, 4]
+        for i, o in enumerate(OBJECTS):
+            print(f"  {o:<8} 最大 {tilt[:, i].max():6.1f}    99 分位 {np.percentile(tilt[:, i], 99):6.1f}")
 
-    print("\n" + "=" * 100)
-    print("【设施关节】回合开始 → 结束 的平均值（抽屉单位米，负值为拉开；旋钮单位弧度）")
-    print(f"{'编号':<4}" + "".join(f"{j:>18}" for j in JOINTS))
-    for t in tasks:
-        g = f[t]
-        start = np.mean([g[d]["fixture_qpos"][0] for d in g], axis=0)
-        end = np.mean([g[d]["fixture_qpos"][-1] for d in g], axis=0)
-        print(f"{g.attrs['task_id']:<4}" + "".join(f"{s:>8.3f} → {e:<7.3f}" for s, e in zip(start, end)))
+        print("\n" + "=" * 100)
+        print("【设施关节】回合开始 → 结束 的平均值（抽屉单位米，负值为拉开；旋钮单位弧度）")
+        print(f"{'编号':<4}" + "".join(f"{j:>18}" for j in JOINTS))
+        for t in tasks:
+            g = f[t]
+            start = np.mean([g[d]["fixture_qpos"][0] for d in g], axis=0)
+            end = np.mean([g[d]["fixture_qpos"][-1] for d in g], axis=0)
+            print(f"{g.attrs['task_id']:<4}" + "".join(f"{s:>8.3f} → {e:<7.3f}" for s, e in zip(start, end)))
+
+
+if __name__ == "__main__":
+    main()

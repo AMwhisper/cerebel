@@ -9,7 +9,7 @@
 分组  酒瓶在阶段 2 开始时的实际高度：> HIGH_Z（1.10 米）= 仍在酒架上，否则 = 在桌上（桌面上约 0.90，酒架上约 1.16）。
       不用"移位后'把酒瓶放到酒架上'的完成谓词"分组：谓词不成立的回合里有不少酒瓶仍斜躺在酒架上。
       在酒架上时酒瓶从不是立着的：谓词成立时倾斜约 59°，不成立时约 60~90°（倾斜 = 物体 z 轴与竖直方向的夹角）。
-失败类型（依次判断，阶段 2 失败的回合）：
+失败类型（依次判断，阶段 2 失败的回合；实现在 cerebel.evaluation.failures）：
   拉开不足          中层抽屉拉开过 ≥ PULLED（2 厘米），但没到 open 门槛（约 14 厘米）
   中层抽屉处没拉开  机械臂碰中层抽屉（面板或把手）≥ TOUCH_STEPS（20 步）
   停在上层抽屉      碰上层抽屉 ≥ TOUCH_STEPS 步
@@ -25,82 +25,8 @@ import json
 import os
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 
-from cerebel.evaluation.contacts import EARLY                      # 早接触的步数门槛
-from cerebel.evaluation.metrics import HIGH_Z                       # 酒瓶高于它算在酒架上
-
-# run_chain.py 的 world 行：[步, 设施关节 4（上 / 中 / 下抽屉、旋钮）, 夹爪 2, 物体位置 4×3, 物体四元数 xyzw 4×4]
-FIX, GRIP, POS, QUAT = slice(1, 5), slice(5, 7), slice(7, 19), slice(19, 35)
-OBJ = ["bowl", "cheese", "bottle", "plate"]                         # OBJECTS 顺序
-BOTTLE = OBJ.index("bottle")
-FIRST_INSTR = "put the wine bottle on the rack"
-PULLED = 2.0                                                        # 厘米
-TOUCH_STEPS = 20
-CLOSED = 2.0                                                        # 厘米
-KINDS = ("拉开不足", "中层抽屉处没拉开", "停在上层抽屉", "离开柜子")
-
-
-def tilt_deg(q):
-    """物体 z 轴与竖直方向的夹角（度），q 为 xyzw。"""
-    return float(np.degrees(np.arccos(np.clip(Rotation.from_quat(q).as_matrix()[2, 2], -1, 1))))
-
-
-def episode(e):
-    """一个回合的阶段 2 统计；阶段 1 没完成或没进入阶段 2 时返回 None。"""
-    st = e["stages"]
-    if not (st[0]["done"] and st[1]["reached"]):
-        return None
-    p0 = e["policy2_start"]
-    W = np.array([w for w in e["world"] if w[0] >= p0])
-    T = (W[:, 0] - p0).astype(int)
-    traj = {t[0]: t for t in e["traj"]}
-    eef = np.array([traj[int(s)][3:6] for s in W[:, 0]])
-    opened = -100 * W[:, FIX]                                       # 抽屉拉开量（厘米；关节为负 = 拉开）
-    g = e["route_geom"]
-    n = np.array(g["n"])                                            # 中层抽屉的拉开方向（世界坐标）
-    q_mid = W[:, FIX][:, 1]
-    handle = np.array(g["handle"])[None] - (q_mid - q_mid[0])[:, None] * n[None]   # 把手随抽屉移动
-    d = np.linalg.norm(eef - handle, axis=1) * 100
-    i = int(np.argmin(d))
-    width = (W[:, GRIP][:, 0] - W[:, GRIP][:, 1]) * 100
-    pos = W[:, POS].reshape(-1, 4, 3)
-    quat = W[:, QUAT].reshape(-1, 4, 4)
-    dist_obj = np.linalg.norm(eef[:, None] - pos, axis=2) * 100
-    closed = np.where(width < CLOSED)[0]
-    close_at = None
-    if len(closed):
-        j = int(np.argmin(dist_obj[closed[0]]))
-        close_at = (int(T[closed[0]]), OBJ[j], round(float(dist_obj[closed[0], j]), 1))
-    touch = collections.Counter()
-    first = None
-    for c in e["contacts"]:
-        if c[0] <= p0 or c[2] != "p":                               # 只看阶段 2 策略在动的步
-            continue
-        cab = {l.split(":")[0] for l in c[3] if l.startswith("wooden_cabinet_1")}
-        if cab and first is None:
-            first = c[0] - p0
-        touch.update(cab)
-    x = dict(ep=e["episode"], success=st[1]["done"], pred=bool(e["first_goal_after_reposition"]),
-             bottle_pos=pos[0, BOTTLE], bottle_tilt=tilt_deg(quat[0, BOTTLE]),
-             mid_max=float(opened[:, 1].max()), top_max=float(opened[:, 0].max()), bot_max=float(opened[:, 2].max()),
-             handle_d=float(d[i]), handle_t=int(T[i]), handle_dz=float((eef[i, 2] - handle[i, 2]) * 100),
-             touch_mid=touch["wooden_cabinet_1_cabinet_middle"], touch_top=touch["wooden_cabinet_1_cabinet_top"],
-             first_contact=first, early=first is not None and first < EARLY,
-             closed=bool(len(closed)), close_at=close_at, width_min=float(width.min()),
-             moved={o: round(float(np.linalg.norm(pos[:, j] - pos[0, j], axis=1).max() * 100), 1) for j, o in enumerate(OBJ)})
-    x["high"] = bool(x["bottle_pos"][2] > HIGH_Z)
-    if x["success"]:
-        x["kind"] = "成功"
-    elif x["mid_max"] >= PULLED:
-        x["kind"] = "拉开不足"
-    elif x["touch_mid"] >= TOUCH_STEPS:
-        x["kind"] = "中层抽屉处没拉开"
-    elif x["touch_top"] >= TOUCH_STEPS:
-        x["kind"] = "停在上层抽屉"
-    else:
-        x["kind"] = "离开柜子"
-    return x
+from cerebel.evaluation.failures import FIRST_INSTR, KINDS, episode   # 逐回合统计与失败分类（规则见该模块）
 
 
 def load(run_dir):

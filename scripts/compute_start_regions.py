@@ -17,15 +17,9 @@ import numpy as np
 
 from cerebel.config import REGIONS_PATH, Config
 from cerebel.data.libero_goal import load_segments, split_by_demo
+from cerebel.obs.libero_goal import mean_quat              # 四元数平均（Markley）
 
 OUT = REGIONS_PATH                                                  # data/cerebel/start_regions.json
-
-
-def mean_quat(q):
-    """[N, 4] 单位四元数 → 平均四元数（Σ q qᵀ 最大特征值的特征向量），并让它与多数样本同号。"""
-    w, v = np.linalg.eigh(q.T @ q)
-    m = v[:, np.argmax(w)]
-    return m if np.sum(q @ m) >= 0 else -m
 
 
 def main():

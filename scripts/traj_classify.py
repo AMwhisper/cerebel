@@ -54,7 +54,7 @@ import h5py
 import numpy as np
 import torch
 
-from c3_world import episode as c3_episode                         # 同目录：现有的失败分类
+from cerebel.evaluation.failures import episode as c3_episode    # C3 第二步的失败分类（c3_world.py 也用它）
 from cerebel.config import ROOT, Config
 from cerebel.data.libero_goal import load_segments, split_by_demo
 from cerebel.envs.libero import fixture_placement_from_xml

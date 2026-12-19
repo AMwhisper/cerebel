@@ -32,10 +32,9 @@ import numpy as np
 import torch
 from torch.utils.data import default_collate
 
-from compute_start_regions import mean_quat                         # 同目录：四元数平均（Markley）
 from cerebel.policies.loading import load_policy                    # 按 checkpoint 重建策略、载入 EMA 权重
 from cerebel.data.libero_goal import LiberoGoalTokenDataset, load_segments, split_by_demo
-from cerebel.obs.libero_goal import quat_to_rot6d
+from cerebel.obs.libero_goal import mean_quat, quat_to_rot6d       # 四元数平均（Markley）、6D 朝向
 from cerebel.envs.libero import OBJECTS
 
 INSTRUCTION = "open the middle drawer of the cabinet"

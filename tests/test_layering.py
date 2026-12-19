@@ -12,7 +12,7 @@
   cerebel.policies  不依赖任何数据模块（cerebel.data.*）和环境；归一化器是策略自己的（policies/normalizer.py）
   cerebel.envs.libero  导入包不载入 LIBERO（场景按需加载），整个环境包都不依赖训练数据 cerebel.data
   cerebel.data.libero_goal  从环境的对象表取任务常量，但不载入 LIBERO
-  cerebel.evaluation 的 chains / metrics / contacts  不载入 LIBERO，可以离线分析已有结果
+  cerebel.evaluation 的 chains / metrics / contacts / failures  不载入 LIBERO，可以离线分析已有结果
 """
 import json
 import subprocess
@@ -39,6 +39,7 @@ RULES = {
     "cerebel.evaluation.chains": SIM + ("rclpy",),
     "cerebel.evaluation.metrics": SIM + ("rclpy",),
     "cerebel.evaluation.contacts": SIM + ("rclpy",),
+    "cerebel.evaluation.failures": SIM + ("rclpy",),
 }
 
 

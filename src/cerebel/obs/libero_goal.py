@@ -50,6 +50,13 @@ def quat_to_rot6d(q):
 RAW_KEYS = ("obj_pos", "obj_quat", "site_pos", "fixture_qpos", "eef_pos", "eef_quat", "gripper_qpos")
 
 
+def mean_quat(q):
+    """[N, 4] 单位四元数（xyzw 或 wxyz 都可以，结果顺序相同） → 平均四元数（Σ q qᵀ 最大特征值的特征向量），并让它与多数样本同号。"""
+    w, v = np.linalg.eigh(q.T @ q)
+    m = v[:, np.argmax(w)]
+    return m if np.sum(q @ m) >= 0 else -m
+
+
 def build_obs(d):
     """把原始状态拼成 [T, 72] 的观测。顺序：物体、标记点、设施关节、末端、夹爪。
 
