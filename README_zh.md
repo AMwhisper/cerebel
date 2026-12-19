@@ -46,14 +46,19 @@
 
 ## 安装
 
+环境已锁定：`environment.yml`（conda：Python 3.10.22 + 精确版本的 pip 包）和 `requirements.lock.txt`（同一组 pip 包），代码就是在这些版本上核对的。
+
 ```bash
-conda create -n cerebel python=3.10
+conda env create -n cerebel -f environment.yml   # Python 3.10.22 + 全部 pip 包，版本精确
 conda activate cerebel
-# PyTorch、numpy、scipy、h5py、imageio、opencv-python，以及 LIBERO（含 robosuite、MuJoCo；参考官方仓库）
-pip install transformers   # 计算 CLIP 指令编码
-pip install openai pillow  # 大模型上层与交互模式（可选）
-pip install -e .           # 可编辑安装，修改代码后无需重新安装
+pip install -e . --no-deps                       # 可编辑安装 cerebel 自己；版本以锁文件为准
 ```
+
+- 不用 conda 时：在 Python 3.10 环境里 `pip install -r requirements.lock.txt && pip install -e . --no-deps`。
+- PyTorch 2.10.0 来自 PyPI，Linux 版自带 CUDA 12.8，不需要额外的源。别的 CUDA 版本（`--index-url https://download.pytorch.org/whl/cuXXX`）是另一份构建，不保证逐位复现结果。
+- `pyproject.toml` 里的依赖只写宽松的下限（`pip install -e ".[libero,train,upper,dev]"`），供在别的环境里使用 cerebel；精确版本以锁文件为准。
+- 数据路径相对于项目根目录；要换根目录，设环境变量 `CEREBEL_ROOT`。
+- 重建之后用 `python -m cerebel.runtime`、`pytest tests/` 和下面的核对工具（`run_golden.sh` / `train_smoke.sh`，与在已知正常的环境里录的参考对比）检查环境。
 
 说明：
 - `robosuite WARNING: No private macro file found`、`Local assets not found. Downloading...` 可忽略；第一次导入 LIBERO 可能在终端询问数据集路径，直接回车即可。
@@ -125,12 +130,12 @@ cerebel/
 ├── src/cerebel/
 │   ├── protocols.py        # 数据类型与协议：Scene、Planner、MiddleLayer
 │   ├── control.py          # 控制适配层：动作命令 → 环境控制命令
-│   ├── runtime/            # 中间层 Cerebel、停滞检测、移位、写死的上层、运行循环
-│   ├── upper/              # 大模型上层 LLMPlanner、模型客户端、上层的画面
+│   ├── runtime/            # 中间层 Cerebel、停滞检测、移位、运行循环
+│   ├── upper/              # 上层：写死的 ScriptedPlanner、大模型 LLMPlanner、模型客户端、上层的画面
 │   ├── obs/                # 观测定义（运行时与训练数据共用）
-│   ├── policies/           # Transformer 扩散策略；按 checkpoint 重建策略
-│   ├── data/               # 训练数据集（LIBERO-Goal、Push-T）、归一化
-│   ├── evaluation/         # 任务链定义、诊断用的观测变换、评估指标
+│   ├── policies/           # Transformer 扩散策略及其归一化器；按 checkpoint 重建策略
+│   ├── data/               # 训练数据集（LIBERO-Goal；Push-T 为遗留部分）
+│   ├── evaluation/         # 任务链定义、诊断用的观测变换、评估指标、失败分类
 │   ├── interface/          # 任意传感器模态 → token
 │   └── envs/
 │       ├── libero/         # LIBERO-Goal 场景（Scene 的实现）、对象表、设施摆放、离线工具入口
@@ -148,10 +153,14 @@ cerebel/
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest tests/      # 单元测试（部分需要 LIBERO 和数据）
 scripts/refactor/run_golden.sh <目录>               # 改代码时：逐步摘要（动作与状态的哈希），与改动前对比
 scripts/refactor/train_smoke.sh <目录>              # 改代码时：短训练的逐步 loss 与权重摘要，与改动前对比
+python -m ruff check .                              # 静态检查（只用 pyflakes 规则：未定义的名字、没用到的导入等；不做格式化）
 ```
+
+## Push-T（遗留部分）
+
+Push-T 的部分——`cerebel/data/pusht.py`、`cerebel/policies/diffusion/unet.py`、`scripts/train_pusht.py`、`scripts/eval_ckpt.py`——只为复现 Transformer 扩散策略的早期结果保留，不在主线上。
 
 ## 下一步
 
-- 锁定环境（依赖版本文件），去掉重构留下的兼容层，加开发用的静态检查。
 - ROS2 传输层：核心不依赖 ROS，桥接放在单独的进程里。
 - 实验方向：中间层只拿上层指定的"操作对象"与"目标位置" vs. 拿全部物体；感知噪声的鲁棒性；同义改写的指令；训练中没出现过的技能-对象组合。

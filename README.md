@@ -49,14 +49,19 @@ High level Planner ── instruction ──▶ MiddleLayer ── motion comman
 
 ## Installation
 
+The environment is locked: `environment.yml` (conda: Python 3.10.22 + exact pip versions) and `requirements.lock.txt` (the same pip packages) are the exact versions the code is verified with.
+
 ```bash
-conda create -n cerebel python=3.10
+conda env create -n cerebel -f environment.yml   # Python 3.10.22 + all pip packages at their exact versions
 conda activate cerebel
-# PyTorch, numpy, scipy, h5py, imageio, opencv-python, and LIBERO (with robosuite and MuJoCo; see the official repo)
-pip install transformers   # CLIP instruction embeddings
-pip install openai pillow  # LLM high level and interactive mode (optional)
-pip install -e .           # editable install; code changes take effect without reinstalling
+pip install -e . --no-deps                       # editable install of cerebel itself; the lock file decides the versions
 ```
+
+- Without conda: in a Python 3.10 environment, `pip install -r requirements.lock.txt && pip install -e . --no-deps`.
+- PyTorch 2.10.0 comes from PyPI, whose Linux build ships CUDA 12.8; no extra index is needed. Other CUDA versions (`--index-url https://download.pytorch.org/whl/cuXXX`) are a different build and are not guaranteed to reproduce results bit for bit.
+- `pyproject.toml` lists the dependencies with loose lower bounds (`pip install -e ".[libero,train,upper,dev]"`), for using cerebel inside another environment; exact versions come from the lock files.
+- Data paths are relative to the project root; set `CEREBEL_ROOT` to use another root.
+- After rebuilding, check the environment with `python -m cerebel.runtime`, `pytest tests/`, and the verification tools below (`run_golden.sh` / `train_smoke.sh` compared with references recorded on a known-good environment).
 
 Notes:
 - Messages like `robosuite WARNING: No private macro file found` and `Local assets not found. Downloading...` can be ignored; the first LIBERO import may ask for a dataset path in the terminal — just press Enter.
@@ -128,12 +133,12 @@ cerebel/
 ├── src/cerebel/
 │   ├── protocols.py        # data types and protocols: Scene, Planner, MiddleLayer
 │   ├── control.py          # control adapter: motion command → environment control command
-│   ├── runtime/            # middle layer Cerebel, stall detection, repositioning, scripted high level, run loop
-│   ├── upper/              # LLM high level (LLMPlanner), model clients, the high level's camera view
+│   ├── runtime/            # middle layer Cerebel, stall detection, repositioning, run loop
+│   ├── upper/              # high level: scripted (ScriptedPlanner) and LLM (LLMPlanner), model clients, the high level's camera view
 │   ├── obs/                # observation definition (shared by the runtime and the training data)
-│   ├── policies/           # Transformer diffusion policy; rebuilding a policy from a checkpoint
-│   ├── data/               # training datasets (LIBERO-Goal, Push-T), normalizer
-│   ├── evaluation/         # task-chain definitions, diagnostic observation transforms, evaluation metrics
+│   ├── policies/           # Transformer diffusion policy and its normalizer; rebuilding a policy from a checkpoint
+│   ├── data/               # training datasets (LIBERO-Goal; Push-T, legacy)
+│   ├── evaluation/         # task-chain definitions, diagnostic observation transforms, evaluation metrics, failure classification
 │   ├── interface/          # any sensor modality → tokens
 │   └── envs/
 │       ├── libero/         # LIBERO-Goal scene (Scene implementation), object tables, fixture placement, offline-tool entry point
@@ -151,10 +156,14 @@ cerebel/
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest tests/      # unit tests (some need LIBERO and the data)
 scripts/refactor/run_golden.sh <dir>                # when changing code: per-step digests (hashes of actions and states), compared with the previous code
 scripts/refactor/train_smoke.sh <dir>               # when changing code: per-step loss and weight digests of a short training run
+python -m ruff check .                              # static check (pyflakes rules only: undefined names, unused imports, ...; no formatter)
 ```
+
+## Push-T (legacy)
+
+The Push-T parts — `cerebel/data/pusht.py`, `cerebel/policies/diffusion/unet.py`, `scripts/train_pusht.py`, `scripts/eval_ckpt.py` — are kept only to reproduce early results of the Transformer diffusion policy. They are not on the main line.
 
 ## Next steps
 
-- Lock the environment (pinned dependency files), remove the compatibility shims left by the refactor, add static checks for development.
 - ROS2 transport layer: the core does not depend on ROS; the bridge runs in a separate process.
 - Experiments: give the middle layer only the "object to manipulate" and "target location" chosen by the high level vs. all objects; robustness to perception noise; paraphrased instructions; skill–object combinations not seen in training.
