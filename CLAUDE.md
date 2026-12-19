@@ -44,23 +44,45 @@ Cerebel 是一个分层机器人控制系统的**中间层**，名字取自小�
 cerebel/
 ├── pyproject.toml
 ├── src/cerebel/
-│   ├── config.py            # 超参数；ROOT = 项目根目录，数据路径基于它，不依赖当前工作目录
-│   ├── runtime.py           # 上层 ↔ 中间层的事件接口（Event / Command / on_tick 慢环）、中间层 Cerebel、StallDetector、ScriptedPlanner（前置条件、超时后重下）、Repositioner（移到起始区域）、run_episode
-│   ├── upper/               # 大模型上层：LLMPlanner（start / on_event / on_tick → Command）、模型客户端（OpenAI / 脚本 / 回放）；python -m cerebel.upper 自检
+│   ├── config.py            # 超参数；ROOT = 项目根目录，数据路径基于它（REGIONS_PATH 等），不依赖当前工作目录
+│   ├── protocols.py         # 接口（只依赖 numpy）：State / StateSpec / ControlSpec、动作命令 PolicyAction / EefDelta / EefTarget、Event / Command、MiddleStatus；Scene / Planner / MiddleLayer 协议（见"分层与接口"）
+│   ├── control.py           # 控制适配层 ControlAdapter：中间层的动作命令 → 环境的控制命令；LIBERO_OSC_ACTIONS（现有 checkpoint 的动作空间）
+│   ├── runtime/             # 运行时；公开名字都从 cerebel.runtime 导入；python -m cerebel.runtime 自检
+│   │   ├── middle.py        # 中间层 Cerebel（满足 MiddleLayer：act → 动作命令、observe → 事件、status() 快照、check_first）
+│   │   ├── stall.py         # StallDetector 与停滞检测的默认参数
+│   │   ├── reposition.py    # Repositioner：移到起始区域的固定末端增量动作（EefDelta，米 / 弧度）
+│   │   ├── scripted.py      # 写死的上层 ScriptedPlanner（前置条件、超时后重下）
+│   │   └── loop.py          # run_episode：上层、中间层、控制适配层、环境的同步循环；循环持有环境最新返回的状态
+│   ├── upper/               # 大模型上层：LLMPlanner（满足 Planner）、模型客户端（OpenAI / 脚本 / 回放）、eyes.py（Eyes：上层的画面）；python -m cerebel.upper 自检
+│   ├── obs/
+│   │   └── libero_goal.py   # 观测定义（运行时与训练数据共用）：四元数→6D、72 维 build_obs、token_specs / split_obs / token_obs、ObsHistory、元素名字
 │   ├── interface/           # 导出 ModalitySpec
 │   │   └── modality.py      # ModalitySpec（含 normalize / min_range / norm_dims）+ 各模态 tokenizer（lowdim / image / set）→ token 序列与 padding mask
-│   ├── policies/diffusion/  # 导出 TransformerDiffusionPolicy、EMA
-│   │   ├── policy.py        # TransformerDiffusionPolicy（compute_loss / predict_action）、EMA、AdamW 分组
-│   │   ├── transformer.py   # 去噪器 ε_θ：编码器（观测自注意力）+ 解码器（动作自注意力、对观测交叉注意力）
-│   │   ├── scheduler.py     # 余弦 DDPM 调度（训练）+ DDIM 采样（推理）
-│   │   └── unet.py          # 1D 条件 U-Net（从 mini_dp 复制，条件维度是参数）
+│   ├── policies/
+│   │   ├── loading.py       # build_policy（训练与评估共用，结构一致）、load_policy（按 checkpoint 重建并载入 EMA 权重）
+│   │   └── diffusion/       # 导出 TransformerDiffusionPolicy、EMA
+│   │       ├── policy.py    # TransformerDiffusionPolicy（compute_loss / predict_action）、EMA、AdamW 分组
+│   │       ├── transformer.py   # 去噪器 ε_θ：编码器（观测自注意力）+ 解码器（动作自注意力、对观测交叉注意力）
+│   │       ├── scheduler.py # 余弦 DDPM 调度（训练）+ DDIM 采样（推理）
+│   │       └── unet.py      # 1D 条件 U-Net（从 mini_dp 复制，条件维度是参数）
 │   ├── data/
-│   │   ├── libero_goal.py   # 72 维观测、四元数→6D、任务 3 切分、窗口切分；LiberoGoalTokenDataset（token 接口）、元素名字、ObsHistory
+│   │   ├── libero_goal.py   # 训练数据：任务 3 切分、窗口切分、LiberoGoalTokenDataset（token 接口）、反事实变体的读取；观测函数取自 cerebel.obs，任务常量取自 envs.libero.specs（旧导入路径仍可用，第 2 阶段删）
 │   │   ├── pusht.py         # Push-T zarr 数据集（回合边缘重复首/末帧填充）
-│   │   └── normalizer.py    # 按键 MinMax 到 [-1, 1]（按特征维，set 元素共享），常数维度居中，可选 min_range，随 state_dict 保存
+│   │   └── normalizer.py    # 按键 MinMax 到 [-1, 1]（按特征维，set 元素共享），常数维度居中，可选 min_range，随 state_dict 保存（策略自带的归一化器）
+│   ├── evaluation/          # 评估：可以依赖训练数据和环境的对象表；中间层和上层不依赖它
+│   │   ├── chains.py        # CHAINS（任务 3、C1~C4）、RESTORE、episode_key、stage_stats、intervened
+│   │   ├── diagnostics.py   # 诊断用的观测变换及其数据规则（--zero_knob、--reset_unmoved、--reset_unmoved_objects）
+│   │   ├── metrics.py       # 按状态的成功（HIGH_Z、STATE_CHECKS）、上层宣布完成的分类（finish_class）、推翻中间层信号的统计（overrides）
+│   │   └── contacts.py      # 接触记录的整理（第一次接触、部件）、早接触门槛 EARLY
 │   └── envs/
-│       ├── libero_goal.py   # LiberoGoalScene（读状态、BDDL 谓词判断、回合 reset、设施摆放）、示教设施摆放的读取与恢复
-│       └── render.py        # VideoRecorder：离屏渲染录视频，多相机拼接，叠加文字（指令、步数、谓词等）
+│       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
+│       │   ├── scene.py     # LiberoGoalScene（reset / step / state / render / check、state_spec / control_spec、horizon）、read_state、逐步摘要 CEREBEL_TRACE
+│       │   ├── specs.py     # 物体 / 标记点 / 设施关节的名字与顺序、任务 3 的切分常量、11 条原子指令的完成谓词（instruction_specs）
+│       │   ├── fixtures.py  # 设施摆放：从示教的 model_file 读出、放回
+│       │   ├── physics.py   # LIBERO / MuJoCo 专用离线工具的入口（scene.physics）：提取、增强、接触统计用
+│       │   └── probes.py    # 评估方的只读记录：机械臂–设施接触、把手、目标抽屉、路线几何、抓取判断
+│       ├── libero_goal.py   # 兼容层：旧导入路径 cerebel.envs.libero_goal（第 2 阶段删）
+│       └── render.py        # VideoRecorder：经 Scene.render 录视频，多相机拼接，叠加文字（指令、步数、谓词等）
 ├── scripts/
 │   ├── extract_states.py    # 回放原始示教（先按 model_file 恢复设施摆放），提取物体/设施/本体状态
 │   ├── verify_extraction.py # 用独立来源验证提取结果：与旧数据对照、标记点与 XML 直接计算的位置对照、末端与原记录对照
@@ -75,7 +97,7 @@ cerebel/
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示
 │   ├── run_chain.py         # 任务链评估：写死的上层给出两条指令（任务 3、C1~C4），中间层依次执行；stalled 处理、前置条件监控、起始区域移位、done 消抖、诊断用观测变换（关节 / 物体）、逐回合对照；评估方逐步记录末端轨迹、机械臂–设施接触、设施关节与物体位姿
-│   ├── route_metrics.py     # 路线统计（只读）：示教与链式评估第一次碰柜子的步数、贴近柜面时的高度与偏航；多个模型的 C3 汇总表；接触检查的表（run_chain 也用）
+│   ├── route_metrics.py     # 路线统计（只读）：示教与链式评估第一次碰柜子的步数、贴近柜面时的高度与偏航；多个模型的 C3 汇总表；接触与几何的计算在 envs/libero/probes.py
 │   ├── sensitivity_objects.py  # 敏感性分析（只做前向）："打开中层抽屉"的示教观测里只改一个无关物体，预测动作变多少
 │   ├── c3_world.py          # C3 第二步逐回合分析（只读，需要 run_chain 的 world 记录）：按酒瓶实际高度分组、失败分类
 │   ├── traj_classify.py     # C3 第二步轨迹归类（只读，GPU 子序列 DTW）：回放里有没有一段像某条训练指令的示教；验证 V1~V4、敏感性
@@ -85,7 +107,8 @@ cerebel/
 │   ├── augment_object_states.py  # 物体增强的第一版（开环重放原动作，输出 LIBERO 格式），只作参考；流水线用 augment_objects.py（开环重放会累积误差）
 │   ├── filter_object_variants.py  # 从物体变体文件里删掉一类变体（留一法），其余原样复制并逐个核对
 │   ├── train_pusht.py       # Push-T 训练（warm-up + 余弦学习率、EMA、梯度裁剪、可选环境评估）
-│   └── eval_ckpt.py         # 用更多回合单独评估 Push-T checkpoint（从同目录导入 train_pusht）
+│   ├── eval_ckpt.py         # 用更多回合单独评估 Push-T checkpoint（从同目录导入 train_pusht）
+│   └── refactor/            # 结构重构的核对工具（见"重构核对工具"）：run_golden.sh、check_golden.sh、trace_diff.py、train_smoke.sh、train_trace_diff.py
 ├── tests/                   # 单元测试：python tests/<文件>.py 或 pytest tests/
 │   ├── test_smoke.py                # Transformer 扩散策略（合成数据）+ Push-T 加载器
 │   ├── test_scheduler_reference.py  # 新调度器与参考实现对照（调度数组逐位一致 + 三项数学自检）
@@ -93,6 +116,9 @@ cerebel/
 │   ├── test_libero_eval_obs.py      # 评估路径的观测与数据集样本逐位相同（逐帧回放验证集，需要 LIBERO 环境）
 │   ├── test_augment_fixtures.py     # A′ 增强：不改时逐位相同、XML 独立核对、完整重读、三种拒绝、旋钮变体接收
 │   ├── test_augment_objects.py      # 物体增强：不换时逐位相同、S2 换算与 XML 核对、完整重读、五种拒绝、变体读取与合并
+│   ├── test_layering.py             # 分层：核心模块不载入 LIBERO / 训练数据 / ROS（每个模块在新进程里单独导入）
+│   ├── test_protocols.py            # LiberoGoalScene 满足 Scene 协议：规格、state() 只读、render 与旧写法逐像素相同、horizon
+│   ├── test_control.py              # 控制适配层：透传逐位不变、末端增量换算、尺度 / 夹爪换算、超出范围只统计、频率不同报错
 │   └── reference/ddpm_minidp.py     # mini_dp 的 DDPM 调度器，仅作对照，不改
 ├── test/                    # 探索与验证脚本（不是单元测试）
 ├── runs/                    # checkpoint 与日志，不进 git
@@ -109,6 +135,95 @@ cerebel/
 │   └── pusht/pusht/pusht_cchi_v7_replay.zarr  # Push-T 示教（Diffusion Policy 发布的数据）
 └── third_party/             # 官方仓库，仅作参考，不进 git：LIBERO、diffusion_policy（Push-T 环境评估时加入 PYTHONPATH）
 ```
+
+## 分层与接口（2026-12 结构重构第 1 阶段）
+
+目标：分层清楚、方便打包、方便适配不同的仿真环境；以后接 ROS2 只作为可替换的传输层之一，不进入核心。
+
+```
+上层 Planner ── Command ──▶ 中间层 MiddleLayer ── 动作命令 ──▶ 控制适配层 ──▶ 环境 Scene
+     ▲                          │    ▲                                              │
+     └────────── Event ─────────┘    └────────── State（环境最新返回的状态）◀───────┘
+运行循环 cerebel.runtime.run_episode 把四者连起来；评估（cerebel.evaluation）在循环外读记录。
+```
+
+**数据类型**（`cerebel/protocols.py`，只依赖 numpy）
+- `State`：环境 → 中间层的数值状态。固定的键 `obj_pos`、`obj_quat`（xyzw）、`site_pos`、`fixture_qpos`、`eef_pos`、`eef_quat`、
+  `gripper_qpos`，单位米 / 弧度；可以有额外的键（以后的力、触觉），中间层用哪些由策略的 `ModalitySpec` 决定。
+- `StateSpec`：物体、标记点、关节的名字与顺序、关节类型、坐标系（现在一律世界系）、机器人基座位姿
+  （只记录，为以后的基座坐标系、跨机械臂留位置）。
+- `ControlSpec`：控制规格——`kind`（现在是 `eef_delta`：归一化的末端增量）、`dim`、`pos_scale` / `rot_scale`（命令 1.0 对应的米 / 弧度）、
+  `rot_frame`、`gripper`（张开, 闭合）、`hz`、`limit`（每维的取值范围，超出由环境截断）。环境的控制空间和策略的动作空间都用它描述。
+- 动作命令：`PolicyAction`（策略动作空间里的向量）、`EefDelta`（米 / 轴角弧度 / 夹爪 [-1 张开, +1 闭合]，带 `frame`）、
+  `EefTarget`（末端目标位姿，以后用）。
+- `Event`、`Command`、`CONTINUE`：上层与中间层之间的消息（字段见"事件接口"）；`MiddleStatus`：中间层的状态快照。
+
+**三个协议**（`typing.Protocol`，结构化类型：满足就能替换，不需要继承）
+- `Scene`（环境）：`name`、`state_spec`、`control_spec`、`cameras`、`capabilities`（可选的能力报告，现在为空）；
+  `reset(init, seed, **options)`、`step(command)`、只读的 `state()`、`skill_goals()`、`check(goal)`（评估用的真值，真实环境可以没有）、
+  `render(camera, size)`、`close()`。步数上限由环境实现管理（LIBERO：`horizon`，含落稳的 10 步），超过后 `step` 抛异常
+  （robosuite 的 `ValueError`），不静默继续。实现：`cerebel.envs.libero.LiberoGoalScene`；LIBERO 专用的部分
+  （设施摆放、`set_state`、`physics`）不属于协议。
+- `Planner`（上层）：`start(task)`、`on_event(ev)`、`on_tick(step)` → `Command`，以及 `trace`。实现：`ScriptedPlanner`、`LLMPlanner`。
+- `MiddleLayer`（中间层）：`reset`、`set_instruction`、`act() → 动作命令`、`observe(state) → Event 或 None`、`status() → MiddleStatus`、
+  `step`。实现：`Cerebel`。
+
+**控制适配层**（`cerebel/control.py`，`ControlAdapter(策略的规格, 环境的规格)`）
+- `PolicyAction`：两个规格完全相同时原样返回同一个数组（不做任何运算，逐位不变）；只有尺度不同的末端增量空间之间按尺度换算。
+- `EefDelta`：换算成 `[dpos / pos_scale, drot / rot_scale, 夹爪]`。
+- 夹爪约定不同：线性映射（张开对张开、闭合对闭合）；控制频率不同、坐标系不同、其他控制方式、`EefTarget`：报错（还没实现）。
+- 超出 [-limit, limit] 的命令：适配层不截断，只统计（命令数、超出的命令数、最大绝对值），运行入口写进每个回合记录的 `control` 字段。
+- `LIBERO_OSC_ACTIONS`：现有 checkpoint 的动作空间（旧 checkpoint 没有记录动作空间，先用常量；以后训练时存进 checkpoint）。
+
+**状态只有一个来源：环境。**运行循环持有环境最新返回的状态，交给中间层（`observe`）和适配层；运行入口的记录也用这一份
+（或 `Scene.state()`）。中间层不对外提供状态，记录要用的中间层信息取 `status()` 快照。
+
+**完成标准**：上层是任务完成的最终裁判，中间层的 done / timeout 只是对单条技能的自评（设计决定见"上层（大模型）"一节开头）。
+
+**依赖规则**（`tests/test_layering.py` 强制：每个模块在新进程里单独导入，检查载入了哪些模块）
+- `protocols`、`control`：只依赖 numpy / typing，连 torch、scipy 都不载入。
+- `runtime`、`upper`（含 `eyes`）、`obs`：可以用 torch，不载入 LIBERO / robosuite / MuJoCo / h5py / rclpy、训练数据 `cerebel.data`、
+  环境 `cerebel.envs`。`policies.loading` 同样，但可以载入策略自带的 `cerebel.data.normalizer`。
+- `cerebel.envs.libero`：导入包不载入 LIBERO（场景按需加载，PEP 562），整个包不依赖 `cerebel.data`。
+- `cerebel.data.libero_goal`：从 `envs.libero.specs` 取任务常量，但不载入 LIBERO。
+- `evaluation` 的 chains / metrics / contacts：不载入 LIBERO，可以离线分析已有结果。
+- 运行入口（run_chain、run_upper、chat_upper、eval_libero）之间不互相 import，共享的代码在包里；脚本里不直接碰 LIBERO 内部
+  （`scene.env.env`、控制器、`sim.render` 等），LIBERO / MuJoCo 专用的离线工具经 `scene.physics`。
+
+**兼容层（第 2 阶段删）**：`cerebel.envs.libero_goal`（旧导入路径）；`cerebel.data.libero_goal` 里重新导出的观测函数和任务常量。
+
+## 重构核对工具（`scripts/refactor/`）
+
+改代码时证明"默认设置下逐回合不变"的工具。结构重构第 1 阶段（C0~C5b）的每个提交都用它们核对，最后的完整验收
+8 组各 50 回合逐回合相同、训练冒烟逐位相同。
+
+```bash
+CEREBEL_TRACE=/tmp/a.trace python -u scripts/run_chain.py ...                        # 逐步摘要（默认关）
+python scripts/refactor/trace_diff.py <参考.trace> <新.trace> [...]                   # 逐步对比，报告第一处不同
+scripts/refactor/run_golden.sh runs/refactor_golden/<名字>                            # 录 10 组短运行的摘要
+scripts/refactor/check_golden.sh runs/refactor_golden/ref runs/refactor_golden/<名字>   # 逐组对比
+scripts/refactor/train_smoke.sh runs/refactor_golden/<训练名字>                       # 训练冒烟（300 步，两组）
+python scripts/refactor/train_trace_diff.py runs/refactor_golden/train_ref runs/refactor_golden/<训练名字>   # 默认逐位比较
+```
+
+- 逐步摘要：设置 `CEREBEL_TRACE=<文件>` 后，`LiberoGoalScene` 的 reset / step 每一步追加一行：送进环境的动作（float64）与之后
+  读出的状态的 sha256 前 16 位（dtype、形状、字节都算进去）。不设时什么都不做。`trace_diff.py` 报告第一处不同在第几个回合、
+  第几步、是动作还是状态。
+- `run_golden.sh` 的 10 组：run_chain 的 C1~C4、C3 超时后重下、任务 3、两种诊断用观测变换（`--reset_unmoved`、
+  `--reset_unmoved_objects`），run_upper 脚本客户端 C1，eval 三条指令（#0、#4、#6）。Python 默认用当前环境的 `python`，
+  也可以用环境变量 `PYTHON` 指定。
+- `train_smoke.sh`：固定种子训练 300 步，不加增强、加 A′ + 物体变体两组；`train_libero.py --max_steps --loss_trace` 记下
+  10 个归一化缓冲区、每步 loss、验证 loss、最终 policy / EMA 权重的摘要。`train_trace_diff.py` 默认逐位比较，
+  `--rtol / --atol` 可改成容差。
+- 逐回合对照：`run_chain.py`、`run_upper.py`、`eval_libero.py` 都有 `--compare_to <另一次的 results.json>`。
+- 确定性（这台机器、这个环境）：摘要两次录制逐位相同；GPU 上的训练冒烟也逐位确定。
+- 参考：`runs/refactor_golden/ref`（摘要）与 `train_ref`（训练冒烟），用重构前的代码录制；不进 git，仓库外另有备份。
+
+**以后改动时的核对流程**
+1. 改之前在当前提交上录参考：`run_golden.sh`，涉及训练时再跑 `train_smoke.sh`。
+2. 每个提交之后重录并对比（`check_golden.sh`、`train_trace_diff.py`），默认要求逐步、逐位相同。
+3. 只改结构的提交（搬代码、改接口）再加一项：两次短运行的 results.json 去掉输出路径和耗时后，逐字段相同。
+4. 有意改变行为的提交：摘要必然不同，改用 50 回合的 `--compare_to` 逐回合对照，把不同的回合和原因写清楚。
 
 ## 数据流水线
 
@@ -173,9 +288,10 @@ LIBERO 官方下载脚本里的 utexas Box 链接已失效，必须用 HuggingFa
 - 刚体位置是坐标系原点（柜子的各刚体都在同一点），**语义位置要用标记点**。
 - 四元数为 **xyzw** 顺序（robosuite 约定）。
 
-### 实时场景与完成判断（`envs/libero_goal.py`）
+### 实时场景与完成判断（`envs/libero/scene.py`）
 
-- `LiberoGoalScene.read_state()` 与 `extract_states.py` 的 `read_frame` 是同一套定义；物体、标记点、关节顺序与 72 维布局一致。
+- `read_state()`（`envs/libero/scene.py`）是唯一的状态读法：运行时的 `LiberoGoalScene.step` / `reset`，以及 `extract_states.py`
+  提取训练数据（经 `LiberoGoalScene.set_state`）都用它；物体、标记点、关节顺序与 72 维布局一致。
 - 完成判断 `check(predicates)` 直接调用 LIBERO 的 BDDL 谓词实现（`_eval_predicate`），不手写阈值，成功的定义与官方基准一致。
 - **任务 3 的 BDDL 目标只有 `['in', 碗, 上层抽屉区域]`，没有 open。**拆出来的"打开上层抽屉"用显式的
   `OPEN_TOP_DRAWER = [['open', 'wooden_cabinet_1_top_region']]`（仿照任务 0 的写法），判断仍由 LIBERO 的 open 实现完成。
@@ -193,7 +309,7 @@ LIBERO 官方下载脚本里的 utexas Box 链接已失效，必须用 HuggingFa
 - `try_check(predicates)`：谓词引用了本任务 BDDL 没定义的物体或区域时返回 None（LIBERO 抛 `KeyError`）。
   实际上 LIBERO-Goal 每个任务的 BDDL 都定义了全部区域，11 条指令的谓词在任何场景里都能计算。
 
-## 72 维观测布局（`data.libero_goal.build_obs`）
+## 72 维观测布局（`obs.libero_goal.build_obs`）
 
 | 下标 | 内容 |
 |---|---|
@@ -240,7 +356,8 @@ LIBERO 官方下载脚本里的 utexas Box 链接已失效，必须用 HuggingFa
 
 `LiberoGoalTokenDataset`（`data/libero_goal.py`）的样本格式与 `PushTDataset` 完全一致：
 `{"obs": {模态名: [To, ...]}, "action": [T, 7]}`，全是原始量，归一化在策略内部完成（`policy.fit_normalizer(ds.stats())`）。
-各模态由 72 维观测切出（`split_obs`），72 维布局仍是唯一的定义；模态定义在 `token_specs(cfg, object_names)`。
+各模态由 72 维观测切出（`split_obs`），72 维布局仍是唯一的定义；模态定义在 `token_specs(cfg, object_names)`
+（这几个函数在 `cerebel.obs.libero_goal`，运行时与训练数据共用）。
 
 | 模态 | 类型 | 形状 | 内容 |
 |---|---|---|---|
@@ -290,7 +407,8 @@ nohup python -u scripts/train_libero.py --out runs/libero/names_aug_objaug --obj
 - 每 10 个 epoch 保存 `ep*.pt`，每个 epoch 覆盖 `latest.pt`；`--out` 里已有 checkpoint 时拒绝运行。
   checkpoint 额外保存指令表 `instructions`、`instruction_embeddings`（[11, 512]）、`embedding_model`、
   `val_loss_per_instr`；开 `--object_names` 时还有 `element_names`、`name_embeddings`。
-  评估时用 `train_libero.build_policy(args, cfg)` 重建结构，再 `load_state_dict(ck["ema"])`（归一化器可直接载入）。
+  评估时用 `cerebel.policies.loading.load_policy(路径, 设备)`：按 checkpoint 里的参数调同一个 `build_policy` 重建结构，
+  再 `load_state_dict(ck["ema"])`（归一化器可直接载入）。
 - 验证 loss 按指令分别统计，固定随机种子（每个 epoch 同样的扩散噪声和步数，曲线之间可比）；
   每个 epoch 打印总体均值、11 条指令的平均值和最差 3 条（`#编号`，编号表在日志开头）。
 - **这一版没有环境评估**，验证 loss 只用来确认训练正常。
@@ -321,7 +439,7 @@ python -u scripts/eval_libero.py --ckpt runs/libero/base/ep0100.pt --episodes 2 
 python -u scripts/eval_libero.py --ckpt ... --instr 3,4                                    # 只评估部分指令
 ```
 
-- **观测与训练数据走同一个函数**：`ObsHistory`（`data/libero_goal.py`）→ `stack_states` → `build_obs` → `token_obs`，
+- **观测与训练数据走同一个函数**：`ObsHistory`（`obs/libero_goal.py`）→ `stack_states` → `build_obs` → `token_obs`，
   数据集的 `__getitem__` 也调用 `token_obs`。`tests/test_libero_eval_obs.py` 逐帧回放验证集全部 22 个片段，
   2381 个窗口在两种设置下都与数据集样本逐位相同。指令向量和名字向量取自 checkpoint（按文本查，不按位置）。
 - **回合**：起始状态 → `env.reset()` → 10 步"不动"落稳；观测历史用第一帧填满；每次预测一个动作块、执行前 Ta 步；
@@ -368,7 +486,7 @@ python -u scripts/eval_libero.py --ckpt ... --instr 3,4                         
   策略之后把抽屉拉开就记成"达成 #3"。这些记录全部来自 demo_35、demo_40。也就是说 #4 有 3/50 的回合开始时抽屉并未达到"打开"。
 - 视频只录每条指令的前 2 回合，失败回合大多没有视频。
 
-## 运行时与任务链（`runtime.py`、`scripts/run_chain.py`）
+## 运行时与任务链（`cerebel.runtime`、`scripts/run_chain.py`）
 
 **默认中间层：`runs/libero/names_aug_objaug/ep0100.pt`（A′ + 物体增强，2026-12-16 定）**。依据见"物体状态增强"：C3"酒瓶在酒架上"49/50，
 C1、C2、任务 3 无回退，C4 46/50。脚本的 `--ckpt` 默认值仍是 `names/ep0100.pt`（为了复现下文的旧结果），用默认中间层时要显式给 `--ckpt`。
@@ -418,22 +536,25 @@ python -u scripts/traj_classify.py [--selftest | --validate_only]        # C3 �
     完成后回到原指令；每个回合最多插入 `max_inserts = 2` 次；正在执行插入的指令时不检查。
   - **前置条件的判断（上层的感知 `check`）在 v0 里用仿真谓词（真值）**，这一档以后会换成视觉判断（与完成判断 `is_done` 一样）。
   - `trace` 记录上层的每个决定（阶段开始 / 完成、插入、回到原指令、前置条件不成立、停滞报告、结束）。
-- 中间层 `Cerebel`：`reset(state, seed)`、`set_instruction(text, mode)`、`act() → 动作`、`observe(state) → Event 或 None`。
+- 中间层 `Cerebel`：`reset(state, seed)`、`set_instruction(text, mode)`、`act() → 动作命令`（策略的 `PolicyAction`，移位时
+  `EefDelta`；由控制适配层换成环境命令）、`observe(state) → Event 或 None`、`status() → MiddleStatus`（记录用的快照）。
   完成判断 `is_done(text)` 与指令编码 `encode(text)` 由外部注入（v0：LIBERO BDDL 谓词；checkpoint 里的 CLIP 向量表，按文本查）。
-  `runtime.py` 不依赖 LIBERO（为此 `ObsHistory` 移到了 `data/libero_goal.py`，从 `envs.libero_goal` 仍可导入）。
+  `cerebel.runtime` 不依赖 LIBERO 和训练数据（观测函数在 `cerebel.obs`，`tests/test_layering.py` 检查）。
 - 事件：`done`（当前指令的完成谓词成立，谓词来自 `instruction_specs`）、`stalled`（停滞检测；报告一次后从当前状态重新计时）、
   `timeout`（一条指令满 300 步；retry、resume 都不重置计数，所以每条指令的步数预算与单独评估相同）、
   `reposition`（移到起始区域完成，`info` 里有移位前后的距离、朝向误差、各相步数；上层只记录）。
   同一步同时满足时 done > timeout > stalled。
-- 起始区域（`Cerebel(start_regions=..., repositioner=...)`）：切换到下一条新指令时（回合的第一条不算），记录末端离该指令起始位置均值的距离
+- 起始区域（`Cerebel(start_regions=..., repositioner=...)`）：切换到下一条新指令时（回合的第一条不算；`check_first=True` 时也算，
+  交互模式用），记录末端离该指令起始位置均值的距离
   （`start_checks`）；距离 > max(`REGION_K` = 3 × rms 半径, `REGION_MIN` = 3 厘米) 且给了 `repositioner` 时，先执行 `Repositioner`
   的固定动作，完成后报告 `reposition`，再开始执行指令。移位期间不检查完成、停滞、超时，步数不计入指令的 300 步。
 - 交接：切换指令时丢弃剩余的动作块；观测历史始终保留（不重新用第一帧填充）。
 - done 消抖（`Cerebel(done_hold=N)`）：完成谓词连续成立 N 步才报告 done，中途变假就清零；库默认 1（第一次成立就报告）。
 - 观测变换（`Cerebel(obs_transform=f)`，`f(state, instruction) → 新 state`）：只改变策略看到的观测（对历史里每一帧按当前指令变换，
   历史里存的仍是真实状态）；完成判断、停滞检测、起始区域检查都用真实状态。没有变换时与 `ObsHistory.obs` 逐位相同。只用于诊断。
-- `run_episode(planner, mid, task, state, seed, env_step, tick_every, max_total_steps, on_step)`：每一步执行动作 →
-  有事件就交给 `on_event` → 每 20 步调用 `on_tick` → `on_step`；返回事件、上层命令、结束原因、总步数。
+- `run_episode(planner, mid, task, state, seed, env_step, *, adapter, tick_every, max_total_steps, on_step)`：每一步
+  `state = env_step(adapter(mid.act(), state))` → `mid.observe(state)` → 有事件就交给 `on_event` → 每 20 步调用 `on_tick` →
+  `on_step`；返回事件、上层命令、结束原因、总步数。循环持有环境最新返回的状态（见"分层与接口"）。
 
 ### 停滞检测（`StallDetector`，校准脚本 `scripts/calibrate_stall.py`）
 
@@ -534,10 +655,10 @@ python -u scripts/traj_classify.py [--selftest | --validate_only]        # C3 �
 - 阈值：距离 > max(3 × rms 半径, 3 厘米)，rms 半径 = √(σx² + σy² + σz²)（把"3 倍标准差"化成一个标量）。
   实际阈值 4.1~4.9 厘米（"把碗放进上层抽屉"为 5.8 厘米）。
 
-**移位**（`Repositioner`，OSC 增量动作，不学习）：夹爪张开；抬升到 max(当前高度, 起始均值高度) → 水平移到均值的 xy →
+**移位**（`Repositioner`，固定的末端增量动作，不学习）：夹爪张开；抬升到 max(当前高度, 起始均值高度) → 水平移到均值的 xy →
 下降到均值高度（只在比它高时）→ 转到均值朝向，前三相保持开始时的朝向。每步位置增量 = 误差（最多 5 厘米，即 OSC 动作 1.0），
-旋转增量 = 轴角误差（最多 0.5 弧度）；每相在误差 < 0.5 厘米（朝向 < 2°）或满 60 步后结束。动作尺度从环境的控制器读出
-（LIBERO 的 OSC_POSE：动作 1.0 = 5 厘米 / 0.5 弧度，旋转增量在世界坐标系左乘）。
+旋转增量 = 轴角误差（最多 0.5 弧度）；每相在误差 < 0.5 厘米（朝向 < 2°）或满 60 步后结束。输出末端增量 `EefDelta`（米 / 弧度），
+由控制适配层按环境的控制规格换算（LIBERO 的 OSC_POSE：动作 1.0 = 5 厘米 / 0.5 弧度，旋转增量在世界坐标系左乘）。
 - 每步增量最初设成 1 厘米：OSC 的目标是"当前位置 + 增量"，实际只走约 0.3 厘米/步，各相都用满 60 步，所以改成满量程。
 - 已知局限：OSC 只控制末端、不控制关节构型。在示教末帧上离线试验（60 个起点）：从"打开中层抽屉"结束处出发只有 5/15 到达
   （手伸得远，往回收时肘关节被拉直到限位 -4°，奇异位形，收不回来），"打开上层抽屉" 12/15，另外两种 15/15；
@@ -917,7 +1038,7 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest tests/test_augment_objects.py -s        
 ```
 
 做法（与 A′ 相同，逐帧设状态，不开环重放）：
-- **非目标物体**：与 `run_chain.py --reset_unmoved_objects` 同一条数据规则（直接导入 `unmoved_objects`）——该原子指令的每个训练片段里
+- **非目标物体**：与 `run_chain.py --reset_unmoved_objects` 同一条数据规则（`cerebel.evaluation.diagnostics.unmoved_objects`）——该原子指令的每个训练片段里
   位移都 < 1 厘米。按原子指令划分：#0、#3、#8 是全部 4 个物体；#1 酒瓶、盘子；#2 碗、奶酪、盘子；#4 盘子；#5 酒瓶、盘子；
   #6 碗、酒瓶；#7 酒瓶、盘子；#9 酒瓶（盘子在个别片段里被碰动过 ≥ 1 厘米）；#10 碗、奶酪、盘子。
 - **每个（训练片段, 非目标物体）2 个变体**，每个以概率 0.5 用 S2、否则用 S1（`--s2_frac`），同一种采样最多试 10 次：
@@ -1056,11 +1177,11 @@ A′ 种子 0 用已有结果，种子 1（`names_aug_s1`）与 A′ + 物体两
 
 **设计决定：上层是任务完成的最终裁判（完成标准 B，2026-12-16 定）**
 - 上层凭视觉对任务完成与否做最终判断；中间层的 done / timeout（以及 stalled）是对单条技能的自评，供上层参考。
-  上层推翻中间层信号的次数与理由作为数据记录（`run_upper.py` 的 `overrides`）。
+  上层推翻中间层信号的次数与理由作为数据记录（`cerebel.evaluation.metrics.overrides`）。
 - 理由：LIBERO 的谓词只是评估用的尺子，真实系统里没有 BDDL，完成只能由上层判断。这与 runtime 的接口约定一致
-  （`runtime.py` 开头："中间层只对当前原子指令负责……整个任务是否完成由上层决定"）。
+  （`cerebel.runtime` 的模块说明："中间层只对当前原子指令负责……整个任务是否完成由上层决定"）。
 - 评估同时报两个指标：LIBERO 谓词成功率（主指标，保证可比）与按状态的成功率（第二指标）。
-  按状态的规则只用于评估、不进入系统；定义写死，以后不再调整：C3 的酒瓶高度 > 1.10 米算在架上，其余子目标仍用谓词（`run_upper.STATE_CHECKS`）。
+  按状态的规则只用于评估、不进入系统；定义写死，以后不再调整：C3 的酒瓶高度 > 1.10 米算在架上，其余子目标仍用谓词（`cerebel.evaluation.metrics.STATE_CHECKS`）。
 - 放弃的选项：
   - A（上层信中间层的信号）：浪费上层的视觉，会漏掉 C2 ep 48 这类情况（两条技能都报了 done，结束时炉灶其实是灭的，只有看画面才知道）。
   - C（另写按物体的完成规则）：违背通用性原则。
@@ -1090,20 +1211,20 @@ python -u scripts/chat_upper.py                                      # 交互模
   API 出错（客户端已按 `max_retries` 重试）→ `upper_error`；每回合最多 20 次调用、8 条指令 → `upper_budget`。
 - 客户端（`upper/clients.py`）：`OpenAIClient`（Responses API，画面以 JPEG 图片发送，可设推理强度；默认模型名 `gpt-6.3-astra`，以官方文档为准）、
   `ScriptedClient`（不联网，决定与 `ScriptedPlanner`（stalled 只报告）相同）、`ReplayClient`（自检）。
-- 画面（`run_upper.py` 的 `Eyes`）：`--cams` 默认正面 agentview，384 像素；每 10 步存一帧，每次调用送最近 4 帧，最后一帧是调用时现渲染的。
+- 画面（`cerebel.upper.eyes.Eyes`）：`--cams` 默认正面 agentview，384 像素；每 10 步存一帧，每次调用送最近 4 帧，最后一帧是调用时现渲染的。
   渲染只读仿真，不影响行为。
 - 与 `run_chain.py` 相同：场景、起点、回合种子、中间层构造（停滞检测、done 消抖默认 10、起始区域与移位）；成功按仿真真值判断。
   另外统计"上层自己宣布的结局 × 真值"。费用按 `--price_in 8 / --price_out 40`（美元 / 百万 token）估算，以官方价格为准。
 - 输出 `<ckpt 目录>/upper_<链>_<名字>_n<回合>_s<种子>_<模型或 scripted>[_<推理强度>][_prompt<版本>][_<相机>][_repo][_hold<N>][_goal]/`，
   `results.json` 里有每次调用的文字、原始回答、解析结果、token、耗时（不存图像）。
 - 默认目标文字（`DEFAULT_GOALS`）有 C1~C4，任务 3 用 LIBERO 自己的任务描述；`--goal` 可以换一种说法。
-- 提示词（`planner.SYSTEM_PROMPTS`，`--prompt`，`run_upper.py` 默认 v2，`LLMPlanner` 本身默认 v1）：v1 是最初的版本；v2 在 v1 上改三处，全部通用：
+- 提示词（`planner.SYSTEM_PROMPTS`，`--prompt`，`run_upper.py` 默认 v2；`LLMPlanner(prompt=...)` 没有默认值，必须写明）：v1 是最初的版本；v2 在 v1 上改三处，全部通用：
   (1) stalled / timeout 表示这条技能的完成检查没有通过，凭画面判断已完成时必须在理由里明说在推翻这个信号、看到了什么；
   (2) finish 前用当前这一帧逐项核对目标里的每个子目标，理由里逐项写出；(3) 不要为了挪机械臂或挪物体，调用与目标无关、会移动其他物体的技能。
   v2 的输出目录多一个 `_promptv2`（v1 不加，与旧目录一致；脚本客户端不用提示词，也不加）。
   **复现之前的上层结果（第 1~4 步、C1 的各次运行、种子 100 的 v1）要加 `--prompt v1`。**
 - 结束状态（评估方，上层看不到）：每个回合的 `end` 里有全部物体的位置与朝向（xyzw）、设施关节；`state_success` = "按状态的成功"：
-  "put the wine bottle on the rack"以酒瓶高度 > 1.10 米（`c3_world.HIGH_Z`）算完成，其余指令仍用完成谓词。基准成功率（谓词）照旧是主指标。
+  "put the wine bottle on the rack"以酒瓶高度 > 1.10 米（`cerebel.evaluation.metrics.HIGH_Z`）算完成，其余指令仍用完成谓词。基准成功率（谓词）照旧是主指标。
 - 上层宣布完成（`upper_finish`）的回合按两个标准分类（`finish_class`）：两个标准都成功 / 只按状态成功（标准不一致）/ 都失败（真看错）；
   只按谓词成功单列，至今没有出现。
 - 上层推翻中间层信号的记录（`overrides`）：
@@ -1127,7 +1248,7 @@ python -u scripts/chat_upper.py --task_id 3 --init 7    # 用第 3 个任务的�
 - 与 `run_upper.py` 的区别：
   - 没有固定的任务链，也不做真值评估；上层仍是 `LLMPlanner`，中间层仍是 `Cerebel`。
   - 每个目标新建一个 `LLMPlanner` 和一个中间层实例（中间层的内部状态清空），仿真状态在目标之间延续。
-  - 每个目标的第一条指令也检查起始区域，不在区域内就先移位（`SessionCerebel`）：机械臂停在上一个目标结束的地方，
+  - 每个目标的第一条指令也检查起始区域，不在区域内就先移位（`Cerebel(check_first=True)`）：机械臂停在上一个目标结束的地方，
     不像评估回合那样从初始姿态开始。默认开移位，`--no_reposition` 关。
   - 发给上层的目标文字后面附上本次会话之前的几个目标和上层的结局（`--context`，默认 5 个，0 = 不附），
     方便说"再开一次""换成另一个抽屉"之类的话。
@@ -1304,7 +1425,7 @@ env = 每回合最大覆盖率的均值，成功率 ± 标准误 √(p(1-p)/n)�
 
 - 注释和 docstring 用中文，关键公式写在 docstring 里。
 - 每个模块提供 `if __name__ == "__main__":` 自检。
-- 原始数据只存原始量（四元数等），表示转换放在 `data/libero_goal.py`，方便更换表示而无需重新回放。
+- 原始数据只存原始量（四元数等），表示转换放在 `obs/libero_goal.py`，方便更换表示而无需重新回放。
 - `data/`、`outputs*/`、`runs/`、`third_party/`、`*.log`、`*.pt` 不进 git。
 
 ## 当前进度与下一步
@@ -1355,6 +1476,16 @@ env = 每回合最大覆盖率的均值，成功率 ± 标准误 √(p(1-p)/n)�
 - [x] 默认中间层定为 A′ + 物体增强（`names_aug_objaug/ep0100.pt`）；已知局限 #6
 - [ ] #6 变差的假设（目标区域不在观测里、借无关物体当参照）待验证
 - [ ] C（相关性屏蔽）放在 A′ 之后；接口按"相关性的粒度"一节设计（部件级）
+- [x] 结构重构第 1 阶段（C0~C6，2026-12-18~19）：协议、环境包、控制适配层、评估包，运行入口只依赖接口；
+  每个提交逐步摘要相同，完整验收逐回合相同（见"分层与接口""重构核对工具"）
+- [ ] 第 2 阶段：锁定环境文件（conda 的 environment.yml + 固定版本的依赖列表，不做 Docker），CLAUDE.md 写明按它重建环境的步骤
+- [ ] 第 2 阶段：删除 `envs/libero_goal.py` 兼容层和 `data/libero_goal.py` 里的重新导出
+- [ ] 第 2 阶段：`normalizer` 挪到 `policies/`
+- [ ] 第 2 阶段：`c3_world` 的失败分类挪进 `evaluation`（`traj_classify` 不再 import `c3_world`）
+- [ ] 第 2 阶段：`scripts/analyze_states.py` 加 `__main__` 保护（现在导入即运行）
+- [ ] 第 2 阶段：开发依赖加 pyflakes 或 ruff
+- [ ] 第 2 阶段：opencv 只留 opencv-python（先用 pipdeptree 等查清有没有包依赖 opencv-python-headless，结论写进环境说明）
+- [ ] 第 3 阶段：ROS2 传输层（核心不依赖 rclpy；初步思路：分进程，核心在 conda 环境、ROS2 桥在系统 Python，本机 IPC 连接）
 
 ## 待做的实验（按设计原则排序）
 
