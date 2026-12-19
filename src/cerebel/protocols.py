@@ -16,6 +16,7 @@ from typing import Any, Protocol, TypedDict
 import numpy as np
 
 WORLD = "world"            # 世界坐标系
+BASE = "base"              # 机器人基座坐标系（EefTarget 用它）
 
 
 # ======================================================================
@@ -53,14 +54,16 @@ class StateSpec:
 @dataclass(frozen=True)
 class ControlSpec:
     """控制规格：环境接受什么命令。策略输出的动作空间也用它描述，控制适配层在两者之间换算。"""
-    kind: str                 # "eef_delta"：归一化的末端增量（LIBERO 的 OSC_POSE）；以后 "eef_target" 等
-    dim: int                  # 命令维数（7：位置 3 + 朝向 3 + 夹爪 1）
-    pos_scale: float          # 命令 1.0 对应多少米
-    rot_scale: float          # 命令 1.0 对应多少弧度（轴角）
-    rot_frame: str = WORLD    # 朝向增量所在的坐标系（在该坐标系里左乘）
+    kind: str                 # "eef_delta"：归一化的末端增量（LIBERO 的 OSC_POSE 增量模式）；
+                              # "eef_target"：末端目标位姿（位置米、朝向、夹爪；绝对模式，或策略输出的目标位姿）
+    dim: int                  # 命令维数（7：位置 3 + 朝向 3 + 夹爪 1；策略输出 6D 朝向的目标位姿是 10）
+    pos_scale: float          # 命令 1.0 对应多少米（eef_target 是 1.0：直接是米）
+    rot_scale: float          # 命令 1.0 对应多少弧度（轴角；eef_target 是 1.0）
+    rot_frame: str = WORLD    # eef_delta：朝向增量所在的坐标系（在该坐标系里左乘）；eef_target：目标位姿所在的坐标系
     gripper: tuple = (-1.0, 1.0)   # （张开，闭合）对应的命令值
     hz: float = 20.0          # 控制频率
     limit: float = 1.0        # 命令每一维的取值范围 [-limit, limit]；超出的部分由环境截断（robosuite 的 OSC 就是这样）
+    rot_repr: str = "axis_angle"   # 朝向的表示："axis_angle"（3 维）或 "rot6d"（旋转矩阵前两列，6 维）
 
 
 # ======================================================================
@@ -83,11 +86,15 @@ class EefDelta:
 
 @dataclass
 class EefTarget:
-    """末端目标位姿（以后用）：位置米、朝向 xyzw、夹爪 [-1, 1]。"""
+    """末端目标位姿：位置米、朝向 xyzw、夹爪 [-1 张开, +1 闭合]。
+
+    坐标系一律是机器人基座系（frame = "base"，2026-12-19 定：对接真实机械臂与 ROS2 时的通行约定）；其他坐标系由控制适配层报错。
+    末端的约定与 State 相同（位置 = eef_pos 的那个点，朝向 = eef_quat 的那个刚体）。
+    """
     pos: np.ndarray
     quat: np.ndarray
     gripper: float
-    frame: str = WORLD
+    frame: str = BASE
 
 
 MotionCommand = PolicyAction | EefDelta | EefTarget

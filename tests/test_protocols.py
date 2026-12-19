@@ -97,13 +97,51 @@ def test_horizon():
         h.close()
 
 
+def test_absolute_mode():
+    """绝对模式：规格如实（eef_target、基座系）、reset 后仍是绝对模式；给"当前位姿"作目标时不动；
+    同一串增量动作在增量模式与绝对模式（经适配层换成目标）下轨迹接近（观测比控制器读的位姿晚约 2 个子步，不会逐位相同）。"""
+    from cerebel.actions import mat_to_quat, quat_to_mat, rot_angle
+    from cerebel.protocols import EefTarget, PolicyAction
+    from cerebel.control import ControlAdapter
+    from cerebel.actions import to_base
+    ab = LiberoGoalScene(task_id_by_name(TASK), control="absolute")
+    try:
+        cs = ab.control_spec
+        assert (cs.kind, cs.dim, cs.rot_frame, cs.rot_repr) == ("eef_target", 7, "base", "axis_angle"), cs
+        assert ab.state_spec == scene().state_spec
+        s2 = ab.reset(ab.init_states[0], seed=0)
+        assert not ab.physics.arm_controller().use_delta
+        s1 = scene().reset(scene().init_states[0], seed=0)
+        assert np.abs(s1["eef_pos"] - s2["eef_pos"]).max() < 1e-3 and np.array_equal(s1["obj_pos"], s2["obj_pos"])
+        ad = ControlAdapter(LIBERO_OSC_ACTIONS, cs, ab.state_spec)
+        pb, Rb = to_base(s2["eef_pos"], quat_to_mat(s2["eef_quat"]), ab.state_spec.base_pos, ab.state_spec.base_quat)
+        hold = ad(EefTarget(pos=pb, quat=mat_to_quat(Rb), gripper=-1.0))
+        p0 = s2["eef_pos"]
+        for _ in range(10):
+            s2 = ab.step(hold)
+        assert np.abs(s2["eef_pos"] - p0).max() < 2e-3
+        s1, s2 = scene().reset(scene().init_states[0], seed=0), ab.reset(ab.init_states[0], seed=0)
+        ad.reset()
+        ad1 = ControlAdapter(LIBERO_OSC_ACTIONS, scene().control_spec)
+        acts = np.random.default_rng(0).uniform(-0.5, 0.5, (20, 7))
+        acts[:, 6] = -1
+        for a in acts:
+            s1 = scene().step(ad1(PolicyAction(a), s1))
+            s2 = ab.step(ad(PolicyAction(a), s2))
+        assert np.abs(s1["eef_pos"] - s2["eef_pos"]).max() < 5e-3
+        assert rot_angle(quat_to_mat(s1["eef_quat"]), quat_to_mat(s2["eef_quat"])) < 2e-2
+    finally:
+        ab.close()
+
+
 def test_skill_goals():
     goals = scene().skill_goals()
     assert len(goals) == 11 and goals == {s["text"]: s["goal"] for s in instruction_specs()}
 
 
 if __name__ == "__main__":
-    for t in (test_members_and_specs, test_state_is_read_only, test_render_matches_direct_path, test_horizon, test_skill_goals):
+    for t in (test_members_and_specs, test_state_is_read_only, test_render_matches_direct_path, test_horizon, test_absolute_mode,
+              test_skill_goals):
         t()
         print(f"通过：{t.__name__}")
     teardown_module()

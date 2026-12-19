@@ -42,6 +42,7 @@ from cerebel.evaluation.diagnostics import (DEMO_DIST, DISPLACE_TRIES, NOISE_KIN
                                             demo_start_positions)
 from cerebel.obs.libero_goal import ObsHistory                      # 观测历史（与训练数据同一条路径）
 from cerebel.control import LIBERO_OSC_ACTIONS, ControlAdapter      # 策略动作 → 环境控制命令
+from cerebel.actions import exp_so3, rot_angle                     # 绝对模式下核对目标（TargetCheck）
 from cerebel.protocols import PolicyAction
 from cerebel.envs.render import VideoRecorder                       # 录视频
 
@@ -92,7 +93,7 @@ def fmt_goal(goal):                                                 # [['in', 'a
 
 @torch.no_grad()
 def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, cfg, max_steps, seed, dev,
-                rec=None, title="", perturb=None, start_state=None):
+                rec=None, title="", perturb=None, start_state=None, policy_spec=LIBERO_OSC_ACTIONS):
     """一个回合。seed 同时决定设施的随机位置（fixtures 为 None 时）和扩散采样噪声。
     perturb（诊断用，默认 None）：state → 策略看到的 state，每帧进入观测历史时调用一次；完成判断与谓词仍用真实状态。
     start_state（诊断用，默认 None）：场景已经准备好（如 --displace real 挪过物体），不再 reset，从这个状态开始。
@@ -101,7 +102,8 @@ def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, c
     goal = specs[k]["goal"]
     state = (scene.reset(start, seed=seed, fixtures=fixtures)      # env.reset → [示教的设施位姿] → 起始状态 → 10 步不动
              if start_state is None else start_state)
-    adapter = ControlAdapter(LIBERO_OSC_ACTIONS, scene.control_spec)  # 与环境相同时原样透传
+    adapter = ControlAdapter(policy_spec, scene.control_spec, scene.state_spec)  # 与环境相同时原样透传
+    check = TargetCheck(scene) if (scene.control == "absolute" and policy_spec.kind == "eef_delta") else None
     gen = torch.Generator(device=dev).manual_seed(seed)             # 扩散采样的随机数
     before = [scene.try_check(s["goal"]) for s in specs]            # 11 条指令的谓词：True / False / None（不可用）
     hist = ObsHistory(see(state), cfg.n_obs_steps)                  # 第一帧填满历史
@@ -119,7 +121,10 @@ def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, c
         obs = {m: v[None].to(dev) for m, v in hist.obs(instr_vec, name_emb, cfg).items()}  # 加 batch 维
         actions = policy.predict_action(obs, generator=gen)["action"][0].cpu().numpy()      # (Ta, 7)
         for act in actions:                                         # 执行前 Ta 步
-            state = scene.step(adapter(PolicyAction(act), state))
+            cmd = adapter(PolicyAction(act), state)
+            if check is not None:
+                check(act, cmd)
+            state = scene.step(cmd)
             seen = see(state)
             hist.push(seen)
             if perturb is not None and first_close is None and act[6] > 0:   # 夹爪命令 > 0 = 闭合
@@ -141,7 +146,32 @@ def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, c
            "goal_true_at_start": bool(before[k]), "control": adapter.pop_stats()}
     if perturb is not None:
         out["first_close"] = first_close
+    if check is not None:
+        out["target_check"] = check.summary()
     return out
+
+
+class TargetCheck:
+    """绝对模式下跑增量动作的策略时，逐步比较：适配层给出的目标（scene.target_to_world，控制器实际跟踪的 grip site 目标）
+    与增量模式的控制器会算出的目标（控制器读到的位姿 + 0.05·a、Exp(0.5·a)·R；旋转全零时沿用上一步）。
+    两者的差来自 State 的末端位姿比控制器读到的晚约 2 个子步（见 physics.controller_eef_pose），以及 robosuite 的 float32 换算。"""
+
+    def __init__(self, scene):
+        self.scene = scene
+        self.prev = np.array(scene.physics.arm_controller().goal_ori)   # 落稳之后控制器的目标朝向
+        self.pos, self.ori, self.n = 0.0, 0.0, 0
+
+    def __call__(self, act, cmd):
+        p0, R0 = self.scene.physics.controller_eef_pose()
+        a = np.clip(np.asarray(act, dtype=np.float64), -1, 1)
+        ref_p = p0 + 0.05 * a[:3]
+        ref_R = self.prev if np.all(a[3:6] == 0) else exp_so3(0.5 * a[3:6]) @ R0
+        tp, tR = self.scene.target_to_world(cmd)
+        self.pos, self.ori = max(self.pos, float(np.abs(tp - ref_p).max())), max(self.ori, rot_angle(tR, ref_R))
+        self.prev, self.n = ref_R, self.n + 1
+
+    def summary(self):
+        return {"max_pos": round(self.pos, 8), "max_ori": round(self.ori, 8), "steps": self.n}
 
 
 def main():
@@ -154,6 +184,7 @@ def main():
     ap.add_argument("--instr", default=None)                        # 只评估这些指令编号，逗号分隔（默认全部）
     ap.add_argument("--out", default=None)                          # 结果目录（默认在 checkpoint 旁边）
     ap.add_argument("--compare_to", default=None)                   # 另一次运行的 results.json，逐回合对照
+    ap.add_argument("--control", default="delta", choices=("delta", "absolute"))   # 环境的控制模式（LiberoGoalScene(control=...)）
     # 诊断（默认关）：感知扰动，只改策略看到的物体 / 标记点位姿（cerebel.evaluation.diagnostics.ObsPerturbation）
     ap.add_argument("--obs_noise", default=None, choices=NOISE_KINDS)  # offset / jitter / bias / yawflip
     ap.add_argument("--noise_scale", type=float, default=0.0)       # 米（offset、bias：偏移大小；jitter：σ）
@@ -173,6 +204,7 @@ def main():
         assert not args.obs_noise, "--displace 与 --obs_noise 不能同时用"
         assert args.displace_object in OBJECTS, f"--displace_object 只能是 {OBJECTS}"
         noise_tag = f"_displace-{args.displace}{args.displace_scale:g}"
+    noise_tag += "_abs" if args.control == "absolute" else ""
     out = args.out or os.path.join(os.path.dirname(args.ckpt), f"eval_{name}_n{args.episodes}_s{args.seed}{noise_tag}")
     noise_objects = [o for o in args.noise_objects.split(",") if o]
     assert all(o in OBJECTS for o in noise_objects), f"--noise_objects 只能是 {OBJECTS}"
@@ -200,7 +232,7 @@ def main():
         if spec["task_id"] != scene_tid:                            # 同一个任务的指令（3、4）共用场景
             if scene is not None:
                 scene.close()
-            scene, scene_tid = LiberoGoalScene(spec["task_id"]), spec["task_id"]
+            scene, scene_tid = LiberoGoalScene(spec["task_id"], control=args.control), spec["task_id"]
         if spec["text"] == SPLIT_INSTRUCTIONS[1]:                   # "把碗放进上层抽屉"：示教的切分时刻
             starts = split_frame_starts(cfg, a, scene)
             source = (f"任务 3 示教在 split_frame 时刻的状态（{len(starts)} 条，循环使用），"

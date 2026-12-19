@@ -15,6 +15,8 @@
     ph.translate_object(name, dpos)  把自由物体平移 dpos（世界系，米），速度清零并 forward（诊断用：真实挪动物体）
     ph.arm_controller()         机械臂的控制器对象（robosuite 的 OSC；核对动作标签用，读它的 goal_pos / goal_ori）
     ph.eef_rot_offset()         C = R_hand^T · R_site：State 里 eef_quat（手部刚体）到控制器跟踪的 grip site 的固定旋转
+    ph.set_control_delta(flag)  OSC_POSE 用增量（True）还是绝对（False）命令；下一次 reset 重建机械臂与控制器时生效
+    ph.controller_eef_pose()    控制器下一次 set_goal 会读到的 grip site 位姿（先 forward；robosuite 每个子步开始时也这样做）
 每次访问都重新取仿真：scene.reset 的 hard_reset 会重建仿真，不能长期持有旧的 sim。
 """
 
@@ -111,3 +113,19 @@ class LiberoPhysics:
         Rh = np.array(d.body_xmat[m.body_name2id(rob.robot_model.eef_name)]).reshape(3, 3)
         Rs = np.array(d.site_xmat[m.site_name2id(rob.controller.eef_name)]).reshape(3, 3)
         return Rh.T @ Rs
+
+    def set_control_delta(self, flag):
+        """OSC_POSE 的 control_delta。hard reset 会按 env.robot_configs 重新创建机械臂和控制器，所以改那里的配置，
+        下一次 env.reset() 起生效（robosuite/environments/robot_env.py 的 _load_robots）。"""
+        for cfg in self._env.robot_configs:
+            cfg["controller_config"]["control_delta"] = bool(flag)
+
+    def controller_eef_pose(self):
+        """控制器下一次 set_goal 会读到的末端（grip site）位姿 (位置, 旋转矩阵)，世界系。
+        robosuite 每个子步开始时先 sim.forward() 再算控制，这里同样先 forward（不改状态）。
+        注意：State 里的 eef_pos / eef_quat 是 robosuite 的观测，比这个早约 2 个仿真子步（观测按 20 Hz 采样，不在控制步的最后一个子步）。"""
+        import numpy as np
+        self.sim.forward()
+        ctrl, m, d = self.arm_controller(), self.model, self.data
+        i = m.site_name2id(ctrl.eef_name)
+        return np.array(d.site_xpos[i]), np.array(d.site_xmat[i]).reshape(3, 3)

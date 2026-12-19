@@ -20,7 +20,8 @@ from libero.libero.envs import OffScreenRenderEnv
 from cerebel.envs.libero.fixtures import apply_fixture_placement, demo_fixture_placement, fixture_root_bodies
 from cerebel.envs.libero.physics import LiberoPhysics
 from cerebel.envs.libero.specs import JOINTS, OBJECTS, SITES, bddl_path, instruction_specs
-from cerebel.protocols import ControlSpec, StateSpec
+from cerebel.actions import exp_so3, log_so3, to_world
+from cerebel.protocols import BASE, ControlSpec, StateSpec
 
 NOOP = np.array([0, 0, 0, 0, 0, 0, -1], dtype=np.float64)   # 不动、夹爪张开：重置后让物体落稳用
 TRACE_ENV = "CEREBEL_TRACE"   # 设了这个环境变量（文件路径）时，reset / step 逐步追加动作与状态的摘要（核对重构用，默认关）
@@ -64,15 +65,26 @@ class LiberoGoalScene:
     以及离线工具用的 physics（见 physics.py）。
     horizon：步数上限（默认 None = LIBERO 自己的 1000 步，含 reset 后落稳的步数）；给定时每次 reset 都设上。
     超过上限后 step 抛 ValueError（robosuite）。交互模式（scripts/chat_upper.py）调大它，只用于演示。
+    control：控制模式。"delta"（默认）= robosuite OSC_POSE 的增量模式，命令是归一化的末端增量，行为与以前完全相同；
+      "absolute" = OSC_POSE 的绝对模式（control_delta=False），命令是基座系的末端目标位姿 [位置 3, 朝向轴角 3, 夹爪 1]，
+      末端的约定与 State 相同（eef_pos 的 grip site、eef_quat 的手部刚体）。环境自己换成 robosuite 要的世界系 grip site 目标：
+      基座系 → 世界系用 state_spec 的基座位姿；手部刚体 → grip site 乘固定旋转 C（physics.eef_rot_offset()）。
+      reset 后落稳的步：增量模式发 NOOP；绝对模式发等价的目标（见 _hold），两种模式的落稳只差 robosuite 的 float32 换算。
     """
     CAMERAS = ("agentview", "robot0_eye_in_hand")
 
-    def __init__(self, task_id, image_size=128, settle_steps=10, horizon=None):
+    def __init__(self, task_id, image_size=128, settle_steps=10, horizon=None, control="delta"):
+        assert control in ("delta", "absolute"), control
+        self.control = control
         suite = benchmark.get_benchmark_dict()["libero_goal"]()
         self.task = suite.get_task(task_id)
         self.env = OffScreenRenderEnv(bddl_file_name=bddl_path(self.task), camera_heights=image_size, camera_widths=image_size)
         self.env.seed(0)
         self.env.reset()
+        if control == "absolute":                               # hard reset 时按 robot_configs 重建机械臂与控制器
+            self.physics.set_control_delta(False)
+            self.env.reset()
+            assert not self.physics.arm_controller().use_delta, "没有切到绝对模式"
         self.init_states = suite.get_task_init_states(task_id)   # 官方基准的 50 个初始状态
         self.settle_steps = settle_steps
         self._obs = None
@@ -86,6 +98,7 @@ class LiberoGoalScene:
         self.capabilities = {}                                  # 能力报告（工作空间、夹爪类型等），以后填
         self.state_spec = self._make_state_spec()
         self.control_spec = self._make_control_spec()
+        self._C = self.physics.eef_rot_offset() if control == "absolute" else None   # 手部刚体 → grip site 的固定旋转
 
     def _apply_horizon(self):
         if self._horizon is not None:
@@ -104,9 +117,13 @@ class LiberoGoalScene:
                          base_pos=tuple(float(v) for v in d.body_xpos[base]), base_quat=(x, y, z, w))
 
     def _make_control_spec(self):
-        """控制规格，从 robosuite 的 OSC 控制器读：动作 1.0 对应 output_max（位置米、朝向弧度）。"""
+        """控制规格，从 robosuite 的 OSC 控制器读：动作 1.0 对应 output_max（位置米、朝向弧度）；绝对模式是基座系的目标位姿。"""
         e = self.env.env
         ctrl = e.robots[0].controller
+        if self.control == "absolute":
+            assert not ctrl.use_delta
+            return ControlSpec(kind="eef_target", dim=int(e.action_dim), pos_scale=1.0, rot_scale=1.0, rot_frame=BASE,
+                               hz=float(e.control_freq), limit=float("inf"))
         assert np.allclose(ctrl.input_max, 1) and np.allclose(ctrl.input_min, -1) and np.allclose(ctrl.output_min, -ctrl.output_max)
         assert np.allclose(ctrl.output_max[:3], ctrl.output_max[0]) and np.allclose(ctrl.output_max[3:6], ctrl.output_max[3])
         return ControlSpec(kind="eef_delta", dim=int(e.action_dim), pos_scale=float(ctrl.output_max[0]),
@@ -146,12 +163,34 @@ class LiberoGoalScene:
         if fixtures:
             self.set_fixture_placement(fixtures)
         self.set_state(init)
+        hold_R = np.array(self.physics.arm_controller().goal_ori) if self.control == "absolute" else None
         for _ in range(self.settle_steps):
-            self._obs, _, _, _ = self.env.step(NOOP)
+            self._obs, _, _, _ = self.env.step(NOOP if hold_R is None else self._hold(hold_R))
         state = read_state(self.env, self._obs)
         if self._trace:
             self._trace.write(f"reset seed={seed} fixtures={int(bool(fixtures))} {state_digest(state)}\n")
         return state
+
+    # ---------------- 绝对模式 ----------------
+    def _hold(self, goal_R_site):
+        """绝对模式下"不动"的 robosuite 命令，与增量模式的 NOOP 等价：夹爪张开；朝向目标 = goal_R_site（控制器重建时的朝向，
+        NOOP 的旋转为 0，增量模式不更新目标朝向）；位置目标 = 增量模式下控制器 set_goal 时读到的末端位置 + 0。
+        后者有一个 robosuite 的细节：set_state 之后控制器缓存的末端位姿不会更新（只有 run_controller 之后才重新读），
+        所以落稳的第一步增量模式的目标是控制器重建时的位置（不是 set_state 之后的实际位置），之后每步才是当前位置。这里照样复现。"""
+        ph = self.physics
+        ctrl = ph.arm_controller()
+        p = np.array(ph.data.site_xpos[ph.model.site_name2id(ctrl.eef_name)]) if ctrl.new_update else np.array(ctrl.ee_pos)
+        return np.r_[p, log_so3(goal_R_site), NOOP[6]]
+
+    def target_to_world(self, command):
+        """绝对模式的命令（基座系，State 的末端约定）→ (世界系位置, 世界系 grip site 朝向矩阵)：控制器实际跟踪的目标。"""
+        c = np.asarray(command, dtype=np.float64)
+        p_w, R_w = to_world(c[:3], exp_so3(c[3:6]), self.state_spec.base_pos, self.state_spec.base_quat)
+        return p_w, R_w @ self._C
+
+    def _to_robosuite(self, command):
+        p_w, R_site = self.target_to_world(command)
+        return np.r_[p_w, log_so3(R_site), np.asarray(command, dtype=np.float64)[6]]
 
     def fixture_root_bodies(self):
         """设施的根刚体名（reset 时 LIBERO 改的就是它们的 model.body_pos / body_quat）。"""
@@ -184,7 +223,7 @@ class LiberoGoalScene:
         "executing action in terminated episode"），不静默继续——与 cerebel.protocols.Scene 的约定一致。
         """
         a = np.asarray(action, dtype=np.float64)
-        self._obs, _, _, _ = self.env.step(a)
+        self._obs, _, _, _ = self.env.step(a if self.control == "delta" else self._to_robosuite(a))
         state = read_state(self.env, self._obs)
         if self._trace:
             self._trace.write(f"step {digest(a)} {state_digest(state)}\n")
