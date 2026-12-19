@@ -19,7 +19,7 @@ import numpy as np
 
 from cerebel.config import ROOT, Config
 from cerebel.data.libero_goal import COMPOSITE_TASK, load_segments
-from cerebel.envs.libero_goal import JOINTS, LiberoGoalScene, instruction_specs, task_id_by_name
+from cerebel.envs.libero import JOINTS, LiberoGoalScene, instruction_specs, task_id_by_name
 
 sys.path.insert(0, str(ROOT / "scripts"))
 from augment_fixtures import RAW_DIR, FixtureAugmenter, segment_end   # noqa: E402
@@ -120,8 +120,8 @@ def test_rejects_new_contact():
     j = "wooden_cabinet_1_top_level"
     aug._set(aug.modified(states[0], j, -0.16))
     p_open = aug.read()[0][1]                                       # 上层抽屉拉开后的区域标记点
-    m, e = aug.model, aug.scene.env.env
-    bowl = m.body_name2id(e.objects_dict["akita_black_bowl_1"].root_body)
+    m = aug.model
+    bowl = m.body_name2id(aug.scene.physics.object_root_body("akita_black_bowl_1"))
     qadr = int(m.jnt_qposadr[m.body_jntadr[bowl]])                  # 碗的自由关节：位置 3 + 四元数 4
     flat = None
     for dz in np.arange(0.0, -0.15, -0.005):

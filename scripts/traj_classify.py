@@ -57,7 +57,7 @@ import torch
 from c3_world import episode as c3_episode                         # 同目录：现有的失败分类
 from cerebel.config import ROOT, Config
 from cerebel.data.libero_goal import load_segments, split_by_demo
-from cerebel.envs.libero_goal import fixture_placement_from_xml
+from cerebel.envs.libero import fixture_placement_from_xml
 
 STEP = 0.01                                                         # 取点间隔（米，4 维路径的长度）
 K = 5                                                               # 每条指令取最近的 k 条示教
@@ -263,7 +263,7 @@ def rollout_cabinets(results, cache_path):
     cache = json.load(open(cache_path)) if os.path.exists(cache_path) else {}
     need = sorted({(e["seed"], e["start"]) for r in results for e in r["episodes"]} - {tuple(json.loads(k)) for k in cache})
     if need:
-        from cerebel.envs.libero_goal import LiberoGoalScene, task_id_by_name
+        from cerebel.envs.libero import LiberoGoalScene, task_id_by_name
         from route_metrics import route_geometry
         scene = LiberoGoalScene(task_id_by_name(results[0]["scene_task"]))
         for seed, start in need:

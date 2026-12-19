@@ -32,7 +32,7 @@ import torch                                                        # 策略推�
 from eval_libero import load_policy                                 # 同目录：按 checkpoint 重建策略、载入 EMA 权重
 from run_chain import CHAINS, REGIONS_PATH, episode_key             # 同目录：链的计划（只用来定场景和真值目标）、逐回合对照
 from c3_world import HIGH_Z                                         # 同目录：酒瓶高于它算在酒架上
-from cerebel.envs.libero_goal import JOINTS, OBJECTS, LiberoGoalScene, instruction_specs
+from cerebel.envs.libero import JOINTS, OBJECTS, LiberoGoalScene, instruction_specs
 from cerebel.envs.render import VideoRecorder
 from cerebel.runtime import MAX_INSTR_STEPS, TICK_EVERY, Cerebel, Repositioner, StallDetector, run_episode
 from cerebel.upper import LLMPlanner, OpenAIClient, ScriptedClient
@@ -105,9 +105,7 @@ class Eyes:
         self.buf = collections.deque(maxlen=keep)
 
     def render(self):
-        sim = self.scene.env.env.sim                                # 每次重新取：reset 会重建仿真
-        imgs = [np.ascontiguousarray(sim.render(camera_name=c, width=self.size, height=self.size)[::-1])
-                for c in self.cams]                                 # MuJoCo 离屏渲染的图上下颠倒
+        imgs = [self.scene.render(c, self.size) for c in self.cams]   # Scene.render：已翻正
         return np.concatenate(imgs, axis=1)                         # 多个相机横向拼接
 
     def tick(self, step):
@@ -185,8 +183,8 @@ def main():
     else:
         final_goals, default_goal = [goal_of[t] for t in plan], DEFAULT_GOALS[args.chain]
     goal = args.goal or default_goal
-    ctrl = scene.env.env.robots[0].controller
-    repositioner = Repositioner(pos_scale=float(ctrl.output_max[0]), rot_scale=float(ctrl.output_max[3])) if args.reposition else None
+    sp = scene.control_spec                                         # 动作 1.0 对应多少米 / 弧度
+    repositioner = Repositioner(pos_scale=sp.pos_scale, rot_scale=sp.rot_scale) if args.reposition else None
     max_total = 1000 - scene.settle_steps                           # LIBERO 环境 1000 步上限（含落稳的 10 步）
     client = OpenAIClient(args.model, args.effort) if args.client == "openai" else ScriptedClient(plan)
     cams = tuple(args.cams.split(","))

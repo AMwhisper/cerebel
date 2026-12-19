@@ -17,7 +17,7 @@ import numpy as np
 
 from cerebel.config import ROOT, Config
 from cerebel.data.libero_goal import COMPOSITE_TASK, TOP_DRAWER, find_split
-from cerebel.envs.libero_goal import OPEN_TOP_DRAWER, LiberoGoalScene
+from cerebel.envs.libero import OPEN_TOP_DRAWER, LiberoGoalScene
 
 RAW_DIR = ROOT / "data/LIBERO-datasets/libero_goal"
 FIELDS = ["obj_pos", "obj_quat", "site_pos", "fixture_qpos", "eef_pos", "eef_quat", "gripper_qpos"]

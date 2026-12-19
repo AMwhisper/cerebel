@@ -29,7 +29,7 @@ import torch                                                        # 策略推�
 import train_libero as tl                                           # 同目录：build_policy，保证结构与训练一致
 from cerebel.config import ROOT, Config                             # 路径与时间窗口
 from cerebel.data.libero_goal import COMPOSITE_TASK, SPLIT_INSTRUCTIONS, load_segments, split_by_demo
-from cerebel.envs.libero_goal import LiberoGoalScene, demo_fixture_placement, instruction_specs  # 场景、设施摆放、指令表
+from cerebel.envs.libero import LiberoGoalScene, instruction_specs  # 场景、指令表
 from cerebel.obs.libero_goal import ObsHistory                      # 观测历史（与训练数据同一条路径）
 from cerebel.envs.render import VideoRecorder                       # 录视频
 
@@ -58,7 +58,7 @@ def split_frame_starts(cfg, a, scene):
                 continue
             f = int(g[d].attrs["split_frame"])
             split = "val" if d in val_demos else "train"
-            fixtures = demo_fixture_placement(scene.env, raw["data"][d].attrs["model_file"])  # 录制时的设施位姿
+            fixtures = scene.demo_fixture_placement(raw["data"][d].attrs["model_file"])  # 录制时的设施位姿
             starts.append((raw["data"][d]["states"][f], f"{d}@split_frame={f} ({split})", fixtures))
     return starts
 

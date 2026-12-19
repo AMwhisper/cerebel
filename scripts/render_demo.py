@@ -14,7 +14,7 @@ import h5py
 
 from cerebel.config import ROOT, Config
 from cerebel.data.libero_goal import COMPOSITE_TASK, SPLIT_INSTRUCTIONS, TOP_DRAWER, find_split
-from cerebel.envs.libero_goal import OPEN_TOP_DRAWER, LiberoGoalScene
+from cerebel.envs.libero import OPEN_TOP_DRAWER, LiberoGoalScene
 from cerebel.envs.render import VideoRecorder
 
 

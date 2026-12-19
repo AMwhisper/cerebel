@@ -135,7 +135,7 @@ class MiddleStatus:
 # 协议
 # ======================================================================
 class Scene(Protocol):
-    """环境：仿真或真机。LIBERO-Goal 的实现是 cerebel.envs.libero_goal.LiberoGoalScene（C3 起满足这个协议）。
+    """环境：仿真或真机。LIBERO-Goal 的实现是 cerebel.envs.libero.LiberoGoalScene。
 
     步数上限：由环境实现自己管理（如构造参数；LIBERO 是 robosuite 的 horizon，默认 1000 步，含 reset 后落稳的步数），
     reset 时清零。超过上限后 step 抛出异常，不静默地继续执行（LIBERO：robosuite 抛 ValueError）；各实现都这样。

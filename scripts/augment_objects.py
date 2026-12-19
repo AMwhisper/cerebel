@@ -30,7 +30,7 @@
        支撑件移动    支撑集里的刚体在片段中位移 ≥ 1 毫米（如搁在抽屉上、抽屉被拉开）
        目标谓词      片段第一帧目标为真，或结束帧为假（与 A′ 相同：结束 = 片段后一帧；整条示教的片段为最后一帧）
   4. 物体位姿在整个片段里不变；没有任何东西与它有片段外的相互作用，所以其他原始量和动作都取原片段。
-     变体存这一段每帧重新读出的 obj_pos、obj_quat（与 extract_states.read_frame 同一套读法：根刚体 body_xpos、body_xquat→xyzw）。
+     变体存这一段每帧重新读出的 obj_pos、obj_quat（与 envs/libero/scene.py 的 read_state 同一套读法：根刚体 body_xpos、body_xquat→xyzw）。
 只处理训练集片段（与 train_libero.py 相同的划分）。
 
 输出 hdf5（与 augment_fixtures.py 同一种布局，load_variants 可以直接读）：/{任务}/{示教}/s{片段起点}/v{k}/{obj_pos, obj_quat}；
@@ -49,7 +49,7 @@ from scipy.spatial.transform import Rotation
 
 from cerebel.config import ROOT, Config
 from cerebel.data.libero_goal import load_segments, split_by_demo
-from cerebel.envs.libero_goal import OBJECTS, LiberoGoalScene, instruction_specs, task_id_by_name
+from cerebel.envs.libero import OBJECTS, LiberoGoalScene, instruction_specs, task_id_by_name
 from run_chain import OBJ_UNMOVED_TOL, unmoved_objects                 # 同目录：非目标物体的数据规则
 
 RAW_DIR = ROOT / "data/LIBERO-datasets/libero_goal"
@@ -86,7 +86,7 @@ class ObjectAugmenter:
 
     def __init__(self, scene):
         self.scene = scene
-        m, e = self.model, scene.env.env
+        m, ph = self.model, scene.physics                          # LIBERO / MuJoCo 专用的入口
         parent = [int(m.body_parentid[b]) for b in range(m.nbody)]
         root = [b for b in range(m.nbody)]
         for b in range(m.nbody):                                    # 每个刚体的根刚体（世界的直接子刚体）
@@ -94,17 +94,17 @@ class ObjectAugmenter:
                 root[b] = parent[root[b]]
         self.root = root
         subtree = lambda b0: {b for b in range(m.nbody) if self._is_desc(b, b0, parent)}
-        self.robot = subtree(m.body_name2id(e.robots[0].robot_model.root_body))
+        self.robot = subtree(m.body_name2id(ph.robot_root_body()))
         self.obj = {}
         for o in OBJECTS:
-            rb = m.body_name2id(e.objects_dict[o].root_body)
+            rb = m.body_name2id(ph.object_root_body(o))
             jid = int(m.body_jntadr[rb])
             assert int(m.jnt_type[jid]) == 0, f"{o} 的根刚体不是自由关节"
             bodies = subtree(rb)
             self.obj[o] = {"root": rb, "bodies": bodies, "qadr": int(m.jnt_qposadr[jid]), "vadr": int(m.jnt_dofadr[jid]),
                            "geoms": [g for g in range(m.ngeom) if int(m.geom_bodyid[g]) in bodies]}
         self.obj_body = {b: o for o, v in self.obj.items() for b in v["bodies"]}
-        self.fixture_root = {name: m.body_name2id(f.root_body) for name, f in e.fixtures_dict.items()}
+        self.fixture_root = {name: m.body_name2id(root) for name, root in ph.fixture_roots().items()}
         self.fixture_of_root = {r: name for name, r in self.fixture_root.items()}
 
     @staticmethod
@@ -118,7 +118,7 @@ class ObjectAugmenter:
 
     @property
     def sim(self):                                                  # 每次重新取：scene.reset 会重建仿真
-        return self.scene.env.env.sim
+        return self.scene.physics.sim
 
     @property
     def model(self):
@@ -139,7 +139,7 @@ class ObjectAugmenter:
         return flat
 
     def read_objects(self):
-        """4 个物体的位置 [4,3] 与朝向 [4,4] xyzw（与 LIBERO 的观测、extract_states.read_frame 同一套读法）。"""
+        """4 个物体的位置 [4,3] 与朝向 [4,4] xyzw（与 LIBERO 的观测、envs/libero/scene.py 的 read_state 同一套读法）。"""
         d = self.sim.data
         return (np.stack([np.array(d.body_xpos[self.obj[o]["root"]]) for o in OBJECTS]),
                 np.stack([wxyz_to_xyzw(np.array(d.body_xquat[self.obj[o]["root"]])) for o in OBJECTS]))
@@ -190,7 +190,7 @@ class ObjectAugmenter:
         """在 flat0 上把 o 放到 pose，只让它动，直到静止。返回 (放稳后的位姿, 原因, 支撑刚体集合)。"""
         import mujoco
         self._set(self.placed(flat0, o, pose))
-        m, d = self.sim.model._model, self.sim.data._data
+        m, d = self.scene.physics.mj_model, self.scene.physics.mj_data
         a, v = self.obj[o]["qadr"], self.obj[o]["vadr"]
         q_ref = d.qpos.copy()
         keep_q = np.ones(m.nq, bool)
@@ -243,7 +243,7 @@ class ObjectAugmenter:
         else:
             xy = rng.uniform(lo, hi)
         q0 = self.placed(flat0, o, None)[1 + self.obj[o]["qadr"] + 3:1 + self.obj[o]["qadr"] + 7]
-        m, dd = self.sim.model._model, self.sim.data._data
+        m, dd = self.scene.physics.mj_model, self.scene.physics.mj_data
         radius = max(np.linalg.norm(dd.geom_xpos[g] - dd.xpos[self.obj[o]["root"]]) + m.geom_rbound[g] for g in self.obj[o]["geoms"])
         a = self.obj[o]["qadr"]
         dd.qpos[a:a + 3] = [0.0, 0.0, -10.0]                         # 先把物体移到远处，射线不会打到它自己

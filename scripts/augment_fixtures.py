@@ -35,7 +35,7 @@ import numpy as np
 
 from cerebel.config import ROOT, Config
 from cerebel.data.libero_goal import load_segments, split_by_demo
-from cerebel.envs.libero_goal import JOINTS, OBJECTS, SITES, LiberoGoalScene, instruction_specs, task_id_by_name
+from cerebel.envs.libero import JOINTS, OBJECTS, SITES, LiberoGoalScene, instruction_specs, task_id_by_name
 
 RAW_DIR = ROOT / "data/LIBERO-datasets/libero_goal"
 OUT = ROOT / "data/cerebel/libero_goal_states_aug.hdf5"
@@ -49,14 +49,14 @@ class FixtureAugmenter:
 
     def __init__(self, scene):
         self.scene = scene
-        m, e = self.model, scene.env.env
+        m, ph = self.model, scene.physics                          # LIBERO / MuJoCo 专用的入口
         chains = [self._chain(b) for b in range(m.nbody)]
         subtree = lambda b0: {b for b in range(m.nbody) if b0 in chains[b]}
         self.partner = {}                                           # 刚体 → "robot" / 物体名（接触检查的对象）
-        for b in subtree(m.body_name2id(e.robots[0].robot_model.root_body)):
+        for b in subtree(m.body_name2id(ph.robot_root_body())):
             self.partner[b] = "robot"
         for o in OBJECTS:
-            for b in subtree(m.body_name2id(e.objects_dict[o].root_body)):
+            for b in subtree(m.body_name2id(ph.object_root_body(o))):
                 self.partner[b] = o
         self.joint = {}
         for j in JOINTS:
@@ -68,7 +68,7 @@ class FixtureAugmenter:
 
     @property
     def sim(self):                                                  # 每次重新取：scene.reset 会重建仿真
-        return self.scene.env.env.sim
+        return self.scene.physics.sim
 
     @property
     def model(self):
@@ -97,7 +97,7 @@ class FixtureAugmenter:
         return out
 
     def read(self):
-        """当前状态的 7 个标记点位置与 4 个设施关节（与 extract_states.read_frame 同一套读法）。"""
+        """当前状态的 7 个标记点位置与 4 个设施关节（与 envs/libero/scene.py 的 read_state 同一套读法）。"""
         d = self.sim.data
         return (np.stack([d.get_site_xpos(s).copy() for s in SITES]),
                 np.array([float(d.get_joint_qpos(j)) for j in JOINTS]))

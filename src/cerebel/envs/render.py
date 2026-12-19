@@ -15,13 +15,12 @@ import numpy as np
 
 class VideoRecorder:
     def __init__(self, scene, cameras=("agentview",), size=256, fps=20):
-        self.scene = scene                                         # 每次渲染时再取 sim：scene.reset() 会重建仿真
+        self.scene = scene                                         # 满足 cerebel.protocols.Scene（用它的 render）
         self.cameras, self.size, self.fps = cameras, size, fps   # LIBERO 控制频率 20 Hz，fps=20 即实时速度
         self.frames = []
 
     def _render(self, camera):
-        img = self.scene.env.env.sim.render(camera_name=camera, width=self.size, height=self.size)
-        return np.ascontiguousarray(img[::-1])                    # MuJoCo 离屏渲染的图是上下颠倒的
+        return self.scene.render(camera, self.size)                # Scene.render：已翻正（MuJoCo 离屏渲染的图上下颠倒）
 
     def capture(self, lines=(), highlight=False):
         """抓一帧：多个相机横向拼接，左上角叠加文字。highlight=True 时加红框，用来标记关键时刻（如切分点）。"""

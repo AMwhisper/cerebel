@@ -36,7 +36,7 @@ from compute_start_regions import mean_quat                         # 同目录�
 from eval_libero import load_policy                                 # 同目录：按 checkpoint 重建策略、载入 EMA 权重
 from cerebel.data.libero_goal import LiberoGoalTokenDataset, load_segments, split_by_demo
 from cerebel.obs.libero_goal import quat_to_rot6d
-from cerebel.envs.libero_goal import OBJECTS
+from cerebel.envs.libero import OBJECTS
 
 INSTRUCTION = "open the middle drawer of the cabinet"
 RACK_INSTRUCTION = "put the wine bottle on the rack"

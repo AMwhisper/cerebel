@@ -43,7 +43,7 @@
   起始区域 切换到下一条指令时，总是记录末端离该指令起始区域（data/cerebel/start_regions.json，
            scripts/compute_start_regions.py）的距离；--reposition 时超过阈值就先用固定的 OSC 动作移过去（runtime.Repositioner）。
 评估方另外记录（上层和中间层都看不到，不影响它们的行为）：移位前后第一条指令的完成谓词；任务 3 里阶段 2 上层抽屉
-open 谓词由真变假（"抽屉被推回"）的时刻、拉开量、夹爪里有没有碗（robosuite 的 _check_grasp：两侧指垫都接触到碗）；
+open 谓词由真变假（"抽屉被推回"）的时刻、拉开量、夹爪里有没有碗（envs/libero/probes.py 的 grasped：robosuite 的抓取判断，两侧指垫都接触到碗）；
 每一步的末端位置与朝向、所在阶段、这一步是移位器（r）还是策略（p）在动（在执行动作之前判断）；
 每一步机械臂（含夹爪）与各设施 geom 的接触。geom 标签 = "刚体名:geom 名"，抽屉把手另标"(把手)"：带滑动关节的设施刚体里，
 geom 中心沿拉开方向（关节轴 × 关节范围均值的符号，刚体坐标系）距最外侧 geom 不到 2.5 厘米的那些（把手横杆与两根支柱；
@@ -65,10 +65,10 @@ from eval_libero import load_policy                                 # 同目录�
 from cerebel.config import ROOT
 from cerebel.data.libero_goal import SPLIT_INSTRUCTIONS, load_segments, split_by_demo
 from cerebel.obs.libero_goal import split_obs
-from cerebel.envs.libero_goal import JOINTS, OBJECTS, OPEN_TOP_DRAWER, LiberoGoalScene, instruction_specs
+from cerebel.envs.libero import JOINTS, OBJECTS, OPEN_TOP_DRAWER, LiberoGoalScene, instruction_specs
+from cerebel.envs.libero import probes                              # 评估方的接触、抓取、路线几何（只读仿真）
 from cerebel.envs.render import VideoRecorder
-from route_metrics import (contact_tables, first_contacts, route_geometry,   # 同目录：接触与路线几何（评估方记录）
-                           target_drawer_joint, touched_labels)
+from route_metrics import first_contacts                            # 同目录：接触记录的整理
 from cerebel.runtime import (MAX_INSTR_STEPS, REGION_K, REGION_MIN, STALL_DIST, STALL_WINDOW, TICK_EVERY, Cerebel,
                              Repositioner, ScriptedPlanner, StallDetector, run_episode)
 
@@ -98,13 +98,6 @@ def zero_knob(state, instruction):
     state["fixture_qpos"] = state["fixture_qpos"].copy()
     state["fixture_qpos"][KNOB] = 0.0
     return state
-
-
-def joint_kinds(scene):
-    """JOINTS 里每个关节的类型，从 MuJoCo 模型读出：'slide'（滑动，米）/ 'hinge'（转动，弧度）。"""
-    m = scene.env.env.sim.model
-    kinds = {2: "slide", 3: "hinge"}                                # mjJNT_SLIDE、mjJNT_HINGE
-    return [kinds[int(m.jnt_type[m.joint_name2id(j)])] for j in JOINTS]
 
 
 def unmoved_joints(cfg, n_val_demos, split_seed, kinds):
@@ -266,15 +259,14 @@ def main():
     else:
         task, final_goals = f"{args.chain}: " + " -> ".join(t for t, _ in plan), [goal_of[t] for t, _ in plan]
     monitor = plan[1][1]                                            # 阶段 2 的前置条件（只有任务 3 有）：逐步记录它何时变假
-    ctrl = scene.env.env.robots[0].controller
-    assert np.allclose(ctrl.input_max, 1) and np.allclose(ctrl.input_min, -1) and np.allclose(ctrl.output_min, -ctrl.output_max)
-    repositioner = Repositioner(pos_scale=float(ctrl.output_max[0]), rot_scale=float(ctrl.output_max[3])) if args.reposition else None
+    sp = scene.control_spec                                         # 动作 1.0 对应多少米 / 弧度（从控制器读，见 LiberoGoalScene）
+    repositioner = Repositioner(pos_scale=sp.pos_scale, rot_scale=sp.rot_scale) if args.reposition else None
     max_total = 1000 - scene.settle_steps                           # LIBERO 环境 1000 步上限（含落稳的 10 步）
     assert len(plan) * args.max_steps + (4 * repositioner.max_phase_steps if repositioner else 0) <= max_total
 
     unmoved = None                                                  # --reset_unmoved：每条指令没动过的关节与训练值
     if args.reset_unmoved:
-        unmoved = unmoved_joints(cfg, a.n_val_demos, a.split_seed, joint_kinds(scene))
+        unmoved = unmoved_joints(cfg, a.n_val_demos, a.split_seed, list(scene.state_spec.joint_kinds))
         for t, _ in plan:
             print(f"  没动过的关节（{t}）：" + ("、".join(f"{v['joint']}={v['value']:.4g}（训练 {v['min']:.3g}~{v['max']:.3g}，"
                                                          f"片段内最大变化 {v['max_range']:.3g}）" for v in unmoved[t].values()) or "无"))
@@ -285,14 +277,13 @@ def main():
         for t, _ in plan:
             print(f"  没被移动过的物体（{t}）：" + ("、".join(f"{v['object']}（训练片段内最大位移 {v['max_disp'] * 100:.2f} 厘米）"
                                                          for v in unmoved_objs[t].values()) or "无"))
-    route_joint = target_drawer_joint(scene.env.env.sim.model, goal_of[plan[1][0]])   # 阶段 2 的目标抽屉（路线统计用）
+    route_joint = probes.target_drawer_joint(scene, goal_of[plan[1][0]])   # 阶段 2 的目标抽屉（路线统计用）
 
-    robot_bodies, fixture_of, geom_label = contact_tables(scene)     # 评估方的接触记录用（定义见 route_metrics.py）
-    label_fixture = {l: fixture_of[int(scene.env.env.sim.model.geom_bodyid[g])] for g, l in geom_label.items()}
+    robot_bodies, fixture_of, geom_label = probes.contact_tables(scene)   # 评估方的接触记录用（定义见 envs/libero/probes.py）
+    label_fixture = probes.label_fixtures(scene, fixture_of, geom_label)
 
     def grasped():                                                  # 评估方的记录：夹爪两侧指垫是否都接触到碗
-        e = scene.env.env
-        return bool(e._check_grasp(gripper=e.robots[0].gripper, object_geoms=e.objects_dict["akita_black_bowl_1"]))
+        return probes.grasped(scene, "akita_black_bowl_1")
 
     print(f"checkpoint {args.ckpt}（epoch {ck['epoch'] + 1}），object_names={name_emb is not None}")
     print(f"任务：{task}；场景 {scene.task.name}；计划 {plan}；最终目标 {final_goals}")
@@ -335,7 +326,7 @@ def main():
             stage = min(planner.stage, len(plan) - 1)
             mon["traj"].append([mid.step, stage, mon["actor"], *np.round(mid.state["eef_pos"], 4).tolist(),
                                 *np.round(mid.state["eef_quat"], 4).tolist()])
-            touched = touched_labels(scene, robot_bodies, fixture_of, geom_label)
+            touched = probes.touched_labels(scene, robot_bodies, fixture_of, geom_label)
             if touched:
                 mon["contacts"].append([mid.step, stage, mon["actor"], sorted(touched)])
             st = mid.state                                          # 评估方：设施关节、夹爪、物体位姿（只读）
@@ -347,7 +338,7 @@ def main():
                                                                 and c.mode == "new" for c in cmds) and not mid.repositioning:
                 mon["policy2_start"] = mid.step                     # 没有移位：切换的那一步之后就是策略
             if mon["policy2_start"] == mid.step and route_joint:    # 阶段 2 策略开始时的柜子几何（路线统计用）
-                mon["route_geom"] = route_geometry(scene, route_joint)
+                mon["route_geom"] = probes.route_geometry(scene, route_joint)
             # 评估方：阶段 1 谓词第一次成立的步数（= 单独评估判成功的那一步）。本步有事件时上层可能已经切到下一条指令，
             # 所以"这一步执行的是不是第一条指令"按事件所属的指令判断；没有事件时按当前阶段判断
             ran_first = (ev.instruction == plan[0][0] if ev is not None

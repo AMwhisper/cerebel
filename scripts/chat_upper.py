@@ -30,7 +30,7 @@ import torch                                                        # 策略推�
 from eval_libero import load_policy                                 # 同目录：按 checkpoint 重建策略、载入 EMA 权重
 from run_chain import REGIONS_PATH                                  # 同目录：起始区域文件
 from run_upper import Eyes                                          # 同目录：上层的眼睛（渲染、缓存最近几帧）
-from cerebel.envs.libero_goal import LiberoGoalScene, instruction_specs
+from cerebel.envs.libero import LiberoGoalScene, instruction_specs
 from cerebel.envs.render import VideoRecorder
 from cerebel.runtime import MAX_INSTR_STEPS, TICK_EVERY, Cerebel, Repositioner, StallDetector, run_episode
 from cerebel.upper import LLMPlanner, OpenAIClient
@@ -80,9 +80,8 @@ class Viewer:
     def show(self, scene, lines):
         if not self.enabled:
             return
-        cv2, sim = self.cv2, scene.env.env.sim                      # 每次重新取 sim：reset 会重建仿真
-        imgs = [np.ascontiguousarray(sim.render(camera_name=c, width=self.size, height=self.size)[::-1])
-                for c in ("agentview", "robot0_eye_in_hand")]
+        cv2 = self.cv2
+        imgs = [scene.render(c, self.size) for c in ("agentview", "robot0_eye_in_hand")]   # Scene.render：已翻正
         rgb = np.concatenate(imgs, axis=1)
         if self.font is not None:                                   # PIL：能画中文，黑边白字
             from PIL import Image, ImageDraw
@@ -207,10 +206,9 @@ def main():
     name_emb = ck.get("name_embeddings")
     skills = [s["text"] for s in specs if s["text"] in table]       # 技能库 = 中间层会的全部原子指令
     regions = json.load(open(args.regions))["instructions"]
-    scene = LiberoGoalScene(args.task_id)
-    ctrl = scene.env.env.robots[0].controller
-    repositioner = None if args.no_reposition else Repositioner(pos_scale=float(ctrl.output_max[0]),
-                                                                rot_scale=float(ctrl.output_max[3]))
+    scene = LiberoGoalScene(args.task_id, horizon=args.horizon)      # 调大步数上限（每次 reset 都设上）
+    sp = scene.control_spec                                         # 动作 1.0 对应多少米 / 弧度
+    repositioner = None if args.no_reposition else Repositioner(pos_scale=sp.pos_scale, rot_scale=sp.rot_scale)
     client = OpenAIClient(args.model, args.effort)
     cams = tuple(args.cams.split(","))
     viewer = Viewer(not args.no_show, args.show_size)
@@ -220,13 +218,7 @@ def main():
     log_path = os.path.join(out, "session.jsonl")
 
     def reset(init_idx, seed):
-        st = scene.reset(scene.init_states[init_idx % len(scene.init_states)], seed=seed)
-        robo = scene.env.env                                        # robosuite 层的环境：step 时按它的 horizon 判断结束
-        if hasattr(robo, "horizon"):
-            robo.horizon = args.horizon                             # reset 不会改回 horizon，这里每次设一遍保险
-        else:
-            print("（警告：没找到 horizon 属性，累计 1000 步后需要 /reset）")
-        return st
+        return scene.reset(scene.init_states[init_idx % len(scene.init_states)], seed=seed)
 
     session = {"init": args.init, "seed": args.seed, "n_resets": 0, "steps": 0, "cost": 0.0, "n_goals": 0}
     state = reset(session["init"], session["seed"])

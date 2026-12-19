@@ -14,7 +14,7 @@ import torch
 
 from cerebel.config import ROOT, Config
 from cerebel.data.libero_goal import LiberoGoalTokenDataset, load_segments
-from cerebel.envs.libero_goal import LiberoGoalScene, task_id_by_name
+from cerebel.envs.libero import LiberoGoalScene, task_id_by_name
 from cerebel.obs.libero_goal import ObsHistory
 
 RAW_DIR = ROOT / "data/LIBERO-datasets/libero_goal"
