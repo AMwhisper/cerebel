@@ -93,10 +93,11 @@ def fmt_goal(goal):                                                 # [['in', 'a
 
 @torch.no_grad()
 def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, cfg, max_steps, seed, dev,
-                rec=None, title="", perturb=None, start_state=None, policy_spec=LIBERO_OSC_ACTIONS):
+                rec=None, title="", perturb=None, start_state=None, policy_spec=LIBERO_OSC_ACTIONS, event_object=None):
     """一个回合。seed 同时决定设施的随机位置（fixtures 为 None 时）和扩散采样噪声。
     perturb（诊断用，默认 None）：state → 策略看到的 state，每帧进入观测历史时调用一次；完成判断与谓词仍用真实状态。
     start_state（诊断用，默认 None）：场景已经准备好（如 --displace real 挪过物体），不再 reset，从这个状态开始。
+    event_object（诊断用，默认 None）：给定时逐回合记录第一次闭合夹爪那一步的末端、动作、控制器目标与夹爪第一次接触它的步数（EventRecorder）。
     返回 {success, steps, achieved, unavailable, goal_true_at_start}。"""
     see = perturb if perturb is not None else (lambda s: s)
     goal = specs[k]["goal"]
@@ -104,6 +105,8 @@ def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, c
              if start_state is None else start_state)
     adapter = ControlAdapter(policy_spec, scene.control_spec, scene.state_spec)  # 与环境相同时原样透传
     check = TargetCheck(scene) if (scene.control == "absolute" and policy_spec.kind == "eef_delta") else None
+    events = EventRecorder(scene, policy_spec, event_object) if event_object else None
+    grip = policy_spec.dim - 1                                      # 夹爪命令在动作里的下标（增量 6，目标位姿 9）
     gen = torch.Generator(device=dev).manual_seed(seed)             # 扩散采样的随机数
     before = [scene.try_check(s["goal"]) for s in specs]            # 11 条指令的谓词：True / False / None（不可用）
     hist = ObsHistory(see(state), cfg.n_obs_steps)                  # 第一帧填满历史
@@ -124,10 +127,14 @@ def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, c
             cmd = adapter(PolicyAction(act), state)
             if check is not None:
                 check(act, cmd)
+            if events is not None:
+                events.before(steps + 1, act, state)
             state = scene.step(cmd)
+            if events is not None:
+                events.after(steps + 1, state)
             seen = see(state)
             hist.push(seen)
-            if perturb is not None and first_close is None and act[6] > 0:   # 夹爪命令 > 0 = 闭合
+            if perturb is not None and first_close is None and act[grip] > 0:   # 夹爪命令 > 0 = 闭合
                 first_close = {"step": steps + 1, "eef_pos": np.round(state["eef_pos"], 5).tolist(),
                                "obj_pos_true": np.round(state["obj_pos"], 5).tolist(),
                                "obj_pos_seen": np.round(seen["obj_pos"], 5).tolist()}
@@ -148,7 +155,45 @@ def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, c
         out["first_close"] = first_close
     if check is not None:
         out["target_check"] = check.summary()
+    if events is not None:
+        out["events"] = events.summary()
     return out
+
+
+class EventRecorder:
+    """实验 3c 的逐回合记录（--record_events，只读，不改变轨迹）：事件 = 第一次下"闭合夹爪"命令的那一步（夹爪维 > 0）。
+      t_c                  事件的步数（从 1 数；没有闭合过为 None）
+      action               事件那一步的动作（策略输出，原样）
+      eef_obs / eef_ctrl   事件那一步执行前的末端位置：State 的观测 / 控制器 set_goal 读到的位姿（先 forward，比观测新约 4 毫秒）
+      goal_pos             事件那一步 set_goal 之后控制器内部的目标位置（世界系，grip site）
+      eef_ctrl_next / eef_obs_next  事件那一步执行之后的末端位置（控制器下一步会读到的 / 观测）
+      t_contact            夹爪第一次接触被操作物体的步数（physics.gripper_touches；没有接触为 None）
+    位置都是世界系、米。sim.forward() 不改状态（robosuite 每个子步开始时也先 forward），所以记录不改变轨迹（摘要核对过）。"""
+
+    def __init__(self, scene, policy_spec, obj):
+        self.scene, self.obj, self.grip = scene, obj, policy_spec.dim - 1
+        self.t_c, self.t_contact, self.rec, self._event = None, None, {}, False
+
+    def before(self, t, act, state):
+        self._event = self.t_c is None and act[self.grip] > 0
+        if self._event:
+            p, _ = self.scene.physics.controller_eef_pose()
+            self.t_c = t
+            self.rec = {"action": np.asarray(act, dtype=np.float64).tolist(), "eef_obs": np.asarray(state["eef_pos"]).tolist(),
+                        "eef_ctrl": p.tolist()}
+
+    def after(self, t, state):
+        ph = self.scene.physics
+        if self._event:
+            p, _ = ph.controller_eef_pose()
+            self.rec.update(goal_pos=np.array(ph.arm_controller().goal_pos).tolist(), eef_ctrl_next=p.tolist(),
+                            eef_obs_next=np.asarray(state["eef_pos"]).tolist())
+            self._event = False
+        if self.t_contact is None and ph.gripper_touches(self.obj):
+            self.t_contact = t
+
+    def summary(self):
+        return dict(self.rec, t_c=self.t_c, t_contact=self.t_contact, object=self.obj)
 
 
 class TargetCheck:
@@ -185,6 +230,7 @@ def main():
     ap.add_argument("--out", default=None)                          # 结果目录（默认在 checkpoint 旁边）
     ap.add_argument("--compare_to", default=None)                   # 另一次运行的 results.json，逐回合对照
     ap.add_argument("--control", default="delta", choices=("delta", "absolute"))   # 环境的控制模式（LiberoGoalScene(control=...)）
+    ap.add_argument("--record_events", default=None)                # 诊断（默认关）：被操作物体名，逐回合记录第一次闭合的事件（EventRecorder）
     # 诊断（默认关）：感知扰动，只改策略看到的物体 / 标记点位姿（cerebel.evaluation.diagnostics.ObsPerturbation）
     ap.add_argument("--obs_noise", default=None, choices=NOISE_KINDS)  # offset / jitter / bias / yawflip
     ap.add_argument("--noise_scale", type=float, default=0.0)       # 米（offset、bias：偏移大小；jitter：σ）
@@ -269,7 +315,7 @@ def main():
                                               offset=[moved["offset"]])
             r = run_episode(scene, policy, start, fixtures, k, specs, instr_vecs[k], name_emb, cfg, args.max_steps,
                             seed, dev, rec=rec, title=f"#{k} {spec['text']}", perturb=perturb, start_state=start_state,
-                            policy_spec=policy_spec)
+                            policy_spec=policy_spec, event_object=args.record_events)
             r.update(episode=ep, start=start_desc, seed=seed, fixtures="demo" if fixtures else "random")
             if perturb is not None:
                 r["obs_noise"] = perturb.summary()

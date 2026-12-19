@@ -18,6 +18,7 @@
                                 直接从模型读（StateSpec.tcp_offset 由它得到；verify_eef_targets.py 用它做独立核对）
     ph.set_control_delta(flag)  OSC_POSE 用增量（True）还是绝对（False）命令；下一次 reset 重建机械臂与控制器时生效
     ph.controller_eef_pose()    控制器下一次 set_goal 会读到的 grip site 位姿（先 forward；robosuite 每个子步开始时也这样做）
+    ph.gripper_touches(name)    夹爪（gripper 的刚体）此刻是否接触这个自由物体
 每次访问都重新取仿真：scene.reset 的 hard_reset 会重建仿真，不能长期持有旧的 sim。
 """
 
@@ -130,3 +131,15 @@ class LiberoPhysics:
         ctrl, m, d = self.arm_controller(), self.model, self.data
         i = m.site_name2id(ctrl.eef_name)
         return np.array(d.site_xpos[i]), np.array(d.site_xmat[i]).reshape(3, 3)
+
+    def gripper_touches(self, object_name):
+        """夹爪（名字以 gripper 的 naming_prefix 开头的刚体）此刻是否与自由物体 object_name 接触（只读接触表）。"""
+        m, d = self.model, self.data
+        own = int(m.body_name2id(self.object_root_body(object_name)))
+        prefix = self._env.robots[0].gripper.naming_prefix
+        for c in d.contact[:d.ncon]:
+            b1, b2 = int(m.geom_bodyid[c.geom1]), int(m.geom_bodyid[c.geom2])
+            for a, b in ((b1, b2), (b2, b1)):
+                if int(m.body_rootid[a]) == own and (m.body_id2name(b) or "").startswith(prefix):
+                    return True
+        return False
