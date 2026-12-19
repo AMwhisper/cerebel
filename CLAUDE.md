@@ -36,7 +36,13 @@ Cerebel 是一个分层机器人控制系统的**中间层**，名字取自小�
 - 可忽略的输出：`robosuite WARNING: No private macro file found`、`Local assets not found. Downloading...`。
 - 第一次导入 LIBERO 可能在终端询问数据集路径，直接回车即可。
 - 输出重定向到文件时用 `python -u`，否则日志被缓冲。
-- 跑 pytest 要加 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`：PYTHONPATH 里 ROS Humble 的 launch_testing 插件缺 `lark`，会让 pytest 启动失败。
+- pytest 直接跑即可（`python -m pytest tests/`）。以前要加 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`：终端自动 source 了 ROS Humble，
+  PYTHONPATH 里 launch_testing 的 pytest 插件缺 `lark`，pytest 启动失败。现在 `~/.bashrc` 不自动 source ROS
+  （2026-12-19 确认；需要 ROS 时在终端里手动 source），新开的终端激活 cerebel 后 PYTHONPATH 为空，不再需要这个变量
+  （不加它跑 pytest，55 项通过）。
+  旧写法仍然可用；在 source 过 ROS 的终端里仍要加。下文命令里的 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` 保持原样。
+- cerebel 环境设了 `PYTHONNOUSERSITE=1`（`conda env config vars set PYTHONNOUSERSITE=1 -n cerebel`，激活时生效）：
+  看不到 `~/.local` 里的用户级包。
 - **版本已锁定**（2026-12-19）：`environment.yml`（`conda env export --no-builds`，去掉 prefix 行）与 `requirements.lock.txt`
   （`PYTHONNOUSERSITE=1 pip freeze --all`）是同一组 179 个 pip 包，都去掉了 cerebel 自己、lerobot、opencv-python-headless；
   pip、wheel 由 conda 装。`pyproject.toml` 的依赖只写宽松的下限（核心 + 可选的 libero / train / upper / pusht / dev），精确版本以锁文件为准。
@@ -44,7 +50,7 @@ Cerebel 是一个分层机器人控制系统的**中间层**，名字取自小�
   两个包往同一个 `cv2/` 目录写文件，所以锁文件只留 opencv-python（5.1.0.95）。现在的 `cerebel` 环境里 lerobot 和 headless 还在，没有动。
 - torch 2.10.0 来自 PyPI：Linux 版自带 CUDA 12.8（依赖 15 个 nvidia-* 包），不需要 download.pytorch.org 的源；
   要别的 CUDA 版本时换成 `--index-url https://download.pytorch.org/whl/cuXXX`，那是另一份构建，不保证逐位相同。
-- `~/.local` 里有用户级的包（mcap、mcap-ros2-support、zstandard，给 ROS 用的），默认会被这个环境看到；锁文件不含它们，cerebel 也不用。
+- `~/.local` 里有用户级的包（mcap、mcap-ros2-support、zstandard，给 ROS 用的）；环境设了 `PYTHONNOUSERSITE=1`，激活后看不到它们。锁文件不含它们，cerebel 也不用。
 - `CEREBEL_ROOT`：设了（非空）就用它作项目根目录 `config.ROOT`，否则是 `src/` 的上一级（默认不变，`tests/test_config.py`）。
   只影响由 `config.ROOT` 推出的路径；很多脚本的默认参数是相对当前目录的 `data/...`、`runs/...`，脚本仍要在项目根目录运行。
 - 静态检查：`python -m ruff check .`（`pyproject.toml` 里规则只选 F，即 pyflakes：未定义的名字、没用到的导入 / 变量等；
@@ -53,11 +59,12 @@ Cerebel 是一个分层机器人控制系统的**中间层**，名字取自小�
 **按锁文件重建环境**（不做 Docker）
 ```bash
 conda env create -n cerebel -f environment.yml      # Python 3.10.22 + 全部 pip 包（版本与 requirements.lock.txt 相同）
+conda env config vars set PYTHONNOUSERSITE=1 -n cerebel   # 不让 ~/.local 里的用户级包混进来（重新激活后生效）
 conda activate cerebel
 pip install -e . --no-deps                          # 只装 cerebel 自己，不让 pip 改依赖
 # 不用 conda 时：Python 3.10 环境里 pip install -r requirements.lock.txt && pip install -e . --no-deps
 ```
-重建后核对（新环境的 python 记为 `$PY`；为了只看锁文件里的包，可以设 `PYTHONNOUSERSITE=1`）：
+重建后核对（新环境的 python 记为 `$PY`；不激活环境直接用 `$PY` 时，conda 的环境变量不生效，要自己设 `PYTHONNOUSERSITE=1`）：
 ```bash
 $PY -m pip freeze --all      # 去掉 cerebel、pip、wheel 后应与 requirements.lock.txt 逐行相同（包名的 - / _ 写法可能不同）
 $PY -m pip check             # 无报错
