@@ -145,9 +145,15 @@ def main():
                              max_instructions=args.max_instructions)
         rec = VideoRecorder(scene, cameras=("agentview", "robot0_eye_in_hand"))
         shown = {"event": "-", "upper": "-", "n_trace": 0}
+        latest = {"state": state}                                   # 环境最新返回的状态（状态只有一个来源，就是环境）
+
+        def env_step(command):
+            latest["state"] = scene.step(command)
+            return latest["state"]
 
         def on_step(ev, cmds):
-            eyes.tick(mid.step)
+            s = mid.status()                                        # 中间层此刻的快照
+            eyes.tick(s.step)
             if ev is not None:
                 shown["event"] = f"{ev.kind} @ {ev.step}"
             new = planner.trace[shown["n_trace"]:]                  # 这一步里上层的新决定
@@ -158,16 +164,16 @@ def main():
                 why = t.get("why") if t["what"] == "finish" else t.get("reason")
                 shown["upper"] = (f"{head}: {why}" if why else head)[:110]
                 shown["n_trace"] = len(planner.trace)
-            lines = [f"goal: {goal}"[:110], f"skill: {mid.instruction}",
-                     f"step {mid.step}   instr step {mid.instr_step}/{args.max_steps}",
+            lines = [f"goal: {goal}"[:110], f"skill: {s.instruction}",
+                     f"step {s.step}   instr step {s.instr_step}/{args.max_steps}",
                      f"last event: {shown['event']}", f"upper: {shown['upper']}"]
             for _ in range(HOLD if (ev is not None or new) else 1):
                 rec.capture(lines, highlight=ev is not None or bool(new))
 
-        r = run_episode(planner, mid, goal, state, seed, scene.step, adapter=adapter, tick_every=TICK_EVERY,
+        r = run_episode(planner, mid, goal, state, seed, env_step, adapter=adapter, tick_every=TICK_EVERY,
                         max_total_steps=max_total, on_step=on_step)
         success = all(scene.check(g) for g in final_goals)
-        st = mid.state                                              # 结束状态（只读）
+        st = latest["state"]                                        # 结束状态：环境最后返回的那一份
         state_preds = ([bool(STATE_CHECKS[t](st)) if t in STATE_CHECKS else bool(scene.check(goal_of[t])) for t in plan]
                        if args.chain != "task3" else [bool(success)])
         for _ in range(rec.fps):                                    # 结尾停留 1 秒

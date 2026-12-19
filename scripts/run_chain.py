@@ -197,66 +197,68 @@ def main():
         rec = VideoRecorder(scene, cameras=("agentview", "robot0_eye_in_hand"))
         mon = {"event": "-", "upper": "-", "drawer_at_switch": None, "open": True, "pushbacks": [],
                "min_drawer": None, "checks": [], "first_after_repo": None, "first_true1": None,
-               "actor": None, "traj": [], "contacts": [], "world": [], "policy2_start": None, "route_geom": None}
+               "actor": None, "traj": [], "contacts": [], "world": [], "policy2_start": None, "route_geom": None,
+               "state": state}                                       # 环境最新返回的状态（状态只有一个来源，就是环境）
 
         def env_step(action):                                       # 执行之前记下这一步是移位器还是策略在动
-            mon["actor"] = "r" if mid.repositioning else "p"
-            return scene.step(action)
+            mon["actor"] = "r" if mid.status().repositioning else "p"
+            mon["state"] = scene.step(action)
+            return mon["state"]
 
         def on_step(ev, cmds):
-            drawer = -100 * float(mid.state["fixture_qpos"][0])      # 上层抽屉拉开量（厘米）
+            s, st = mid.status(), mon["state"]                # 中间层此刻的快照；环境最新的状态
+            drawer = -100 * float(st["fixture_qpos"][0])      # 上层抽屉拉开量（厘米）
             # 评估方：逐步记录末端轨迹、执行者、机械臂与设施的接触（只读仿真，不影响行为）
             stage = min(planner.stage, len(plan) - 1)
-            mon["traj"].append([mid.step, stage, mon["actor"], *np.round(mid.state["eef_pos"], 4).tolist(),
-                                *np.round(mid.state["eef_quat"], 4).tolist()])
+            mon["traj"].append([s.step, stage, mon["actor"], *np.round(st["eef_pos"], 4).tolist(),
+                                *np.round(st["eef_quat"], 4).tolist()])
             touched = probes.touched_labels(scene, robot_bodies, fixture_of, geom_label)
             if touched:
-                mon["contacts"].append([mid.step, stage, mon["actor"], sorted(touched)])
-            st = mid.state                                          # 评估方：设施关节、夹爪、物体位姿（只读）
-            mon["world"].append([mid.step, *np.round(st["fixture_qpos"], 4).tolist(), *np.round(st["gripper_qpos"], 4).tolist(),
+                mon["contacts"].append([s.step, stage, mon["actor"], sorted(touched)])
+            mon["world"].append([s.step, *np.round(st["fixture_qpos"], 4).tolist(), *np.round(st["gripper_qpos"], 4).tolist(),
                                  *np.round(st["obj_pos"], 4).ravel().tolist(), *np.round(st["obj_quat"], 4).ravel().tolist()])
             if ev is not None and ev.kind == "reposition" and planner.stage >= 1:   # 阶段 2 的策略从下一步开始
-                mon["policy2_start"] = mid.step                     # （阶段 1 超时重下时的移位不算）
+                mon["policy2_start"] = s.step                     # （阶段 1 超时重下时的移位不算）
             elif mon["policy2_start"] is None and cmds and any(c.kind == "instruct" and c.instruction == plan[1][0]
-                                                                and c.mode == "new" for c in cmds) and not mid.repositioning:
-                mon["policy2_start"] = mid.step                     # 没有移位：切换的那一步之后就是策略
-            if mon["policy2_start"] == mid.step and route_joint:    # 阶段 2 策略开始时的柜子几何（路线统计用）
+                                                                and c.mode == "new" for c in cmds) and not s.repositioning:
+                mon["policy2_start"] = s.step                     # 没有移位：切换的那一步之后就是策略
+            if mon["policy2_start"] == s.step and route_joint:    # 阶段 2 策略开始时的柜子几何（路线统计用）
                 mon["route_geom"] = probes.route_geometry(scene, route_joint)
             # 评估方：阶段 1 谓词第一次成立的步数（= 单独评估判成功的那一步）。本步有事件时上层可能已经切到下一条指令，
             # 所以"这一步执行的是不是第一条指令"按事件所属的指令判断；没有事件时按当前阶段判断
             ran_first = (ev.instruction == plan[0][0] if ev is not None
-                         else planner.stage == 0 and not mid.repositioning and mid.instruction == plan[0][0])
+                         else planner.stage == 0 and not s.repositioning and s.instruction == plan[0][0])
             if mon["first_true1"] is None and ran_first and scene.check(goal_of[plan[0][0]]):
-                mon["first_true1"] = mid.step
+                mon["first_true1"] = s.step
             if ev is not None:
                 mon["event"] = f"{ev.kind} @ {ev.step} ({ev.instruction[:24]}..., instr step {ev.instr_step})"
                 if ev.kind == "reposition":                         # 移位后第一条指令的完成谓词是否仍成立
                     mon["event"] += f" {ev.info['dist'] * 100:.1f}->{ev.info['dist_after'] * 100:.1f} cm"
                     mon["first_after_repo"] = bool(scene.check(goal_of[plan[0][0]]))
-            new = [t for t in planner.trace if t["step"] == mid.step and t["what"] in ("stage_done", "precondition_false")]
+            new = [t for t in planner.trace if t["step"] == s.step and t["what"] in ("stage_done", "precondition_false")]
             for t in new:
                 if t["what"] == "stage_done" and t["stage"] == 0:
                     mon["drawer_at_switch"] = drawer
                 if t["what"] == "precondition_false":               # 上层在慢环里发现前置条件不成立
-                    mon["checks"].append({"step": mid.step, "drawer_cm": round(drawer, 2), "grasped": grasped(),
+                    mon["checks"].append({"step": s.step, "drawer_cm": round(drawer, 2), "grasped": grasped(),
                                           "inserted": t["inserted"] is not None})
             if cmds:
                 c = cmds[-1]
-                mon["upper"] = (f"{c.kind} {c.mode} '{c.instruction[:24]}...' @ {mid.step}" if c.kind == "instruct"
-                                else f"{c.kind} ({c.reason}) @ {mid.step}") + (f" [{c.reason}]" if c.reason == "precondition" else "")
+                mon["upper"] = (f"{c.kind} {c.mode} '{c.instruction[:24]}...' @ {s.step}" if c.kind == "instruct"
+                                else f"{c.kind} ({c.reason}) @ {s.step}") + (f" [{c.reason}]" if c.reason == "precondition" else "")
             if monitor is not None and 1 <= planner.stage < len(plan):   # 阶段 2（含插入的指令）：逐步监控前置条件
                 is_open = scene.check(monitor)
                 if mon["open"] and not is_open:                     # 由真变假：抽屉被推回
-                    mon["pushbacks"].append({"step": mid.step, "drawer_cm": round(drawer, 2), "grasped": grasped(),
-                                             "instruction": mid.instruction})
+                    mon["pushbacks"].append({"step": s.step, "drawer_cm": round(drawer, 2), "grasped": grasped(),
+                                             "instruction": s.instruction})
                 mon["open"] = is_open
                 if mon["min_drawer"] is None or drawer < mon["min_drawer"][0]:
-                    mon["min_drawer"] = (round(drawer, 2), mid.step)
-            tag_ = (f" [reposition: {mid.repositioner.phase_name}]" if mid.repositioning else
-                    " [inserted]" if planner.inserted else (f" (retry {mid.retries})" if mid.retries else ""))
-            step_line = f"step {mid.step}   instr step {mid.instr_step}/{args.max_steps}"
+                    mon["min_drawer"] = (round(drawer, 2), s.step)
+            tag_ = (f" [reposition: {s.reposition_phase}]" if s.repositioning else
+                    " [inserted]" if planner.inserted else (f" (retry {s.retries})" if s.retries else ""))
+            step_line = f"step {s.step}   instr step {s.instr_step}/{args.max_steps}"
             lines = [f"task: {task}",
-                     f"stage {min(planner.stage, len(plan) - 1) + 1}/{len(plan)}: {mid.instruction}{tag_}",
+                     f"stage {min(planner.stage, len(plan) - 1) + 1}/{len(plan)}: {s.instruction}{tag_}",
                      step_line + (f"   top drawer {drawer:.1f} cm" if args.chain == "task3" else ""),
                      f"last event: {mon['event']}",
                      f"upper: {mon['upper']}"]
@@ -272,17 +274,18 @@ def main():
                          f"last event: {mon['event']}", f"upper: {mon['upper']}"], highlight=True)
         e = {"episode": ep, "seed": seed, "start": f"init_states[{ep % len(scene.init_states)}]",
              "success": bool(success), "finish": r["finish"], "steps": r["steps"], "events": r["events"],
-             "commands": r["commands"], "trace": planner.trace, "start_checks": mid.start_checks,
+             "commands": r["commands"], "trace": planner.trace, "start_checks": mid.status().start_checks,
              "control": adapter.pop_stats(),                        # 适配层统计：命令数、超出 ±1 的命令数、最大绝对值
              "first_goal_after_reposition": mon["first_after_repo"], "stage1_first_true": mon["first_true1"],
              "end": {"predicates": {t: bool(scene.check(goal_of[t])) for t, _ in plan},
-                     "eef_pos": np.round(mid.state["eef_pos"], 4).tolist()}}
+                     "eef_pos": np.round(mon["state"]["eef_pos"], 4).tolist()}}
         if args.chain == "task3":
             e.update(drawer_at_switch_cm=None if mon["drawer_at_switch"] is None else round(mon["drawer_at_switch"], 2),
                      pushbacks=mon["pushbacks"], precondition_checks_false=mon["checks"],
                      min_drawer_stage2=mon["min_drawer"])
-            e["end"].update(top_drawer_cm=round(-100 * float(mid.state["fixture_qpos"][0]), 2),
-                            bowl_rel_top_region_cm=np.round(100 * (mid.state["obj_pos"][0] - mid.state["site_pos"][1]), 1).tolist(),
+            end = mon["state"]
+            e["end"].update(top_drawer_cm=round(-100 * float(end["fixture_qpos"][0]), 2),
+                            bowl_rel_top_region_cm=np.round(100 * (end["obj_pos"][0] - end["site_pos"][1]), 1).tolist(),
                             bowl_grasped=grasped())
         e["stages"] = stage_stats(e, len(plan))
         e["traj"] = mon["traj"]                                     # [步, 阶段, 执行者 r/p, 末端位置 3, 末端四元数 xyzw 4]
@@ -299,7 +302,7 @@ def main():
         episodes.append(e)
         ev_str = ", ".join(f"{x['kind']}@{x['step']}" for x in r["events"])
         ins = [c["step"] for c in r["commands"] if c["reason"] == "precondition"]
-        sc = mid.start_checks[0] if mid.start_checks else None
+        sc = e["start_checks"][0] if e["start_checks"] else None
         sc_str = (f"  切换时离起始区域 {sc['dist'] * 100:.1f} 厘米" + (f"→{sc['dist_after'] * 100:.1f}" if sc["repositioned"] else "")
                   if sc else "")
         print(f"ep {ep:2d}  {'成功' if success else '失败'}  {r['finish']:<13s} {r['steps']:3d} 步  [{ev_str}]"

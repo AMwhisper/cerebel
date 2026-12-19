@@ -289,13 +289,14 @@ def main():
             shown["n"] = len(planner.trace)
 
         def on_step(ev, cmds):
-            eyes.tick(mid.step)
+            s = mid.status()                                        # 中间层此刻的快照
+            eyes.tick(s.step)
             if ev is not None and ev.kind != "reposition":          # 先打印事件，再打印上层对它的回应
                 print(f"  [中间层] {ev.kind}（第 {ev.step} 步，这条技能第 {ev.instr_step} 步）：{ev.instruction}", flush=True)
                 shown["event"] = f"{ev.kind} @ {ev.step}"
             flush_trace()
-            lines = [f"goal: {text}"[:90], f"skill: {mid.instruction}",
-                     f"step {mid.step}   skill step {mid.instr_step}/{args.max_steps}",
+            lines = [f"goal: {text}"[:90], f"skill: {s.instruction}",
+                     f"step {s.step}   skill step {s.instr_step}/{args.max_steps}",
                      f"event: {shown['event']}", shown["upper"][:90]]
             vid_goal = text if text.isascii() else f"goal #{k} (see session.jsonl)"   # 视频叠字只能画 ASCII
             rec.capture([ascii_text(l) for l in [f"goal: {vid_goal}"[:90]] + lines[1:]], highlight=ev is not None)
