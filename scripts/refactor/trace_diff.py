@@ -6,7 +6,7 @@
 摘要文件每行一条：
   reset seed=<种子> fixtures=<0/1> <状态摘要>      回合开始（落稳之后的状态）
   step <动作摘要> <状态摘要>                       每一步：送进环境的动作（float64）和之后读出的状态
-摘要 = sha256 的前 16 位，dtype、形状和字节都算进去（envs/libero_goal.py 的 digest）。
+摘要 = sha256 的前 16 位，dtype、形状和字节都算进去（envs/libero/scene.py 的 digest）。
 报告第一处不同：第几个回合（从 0 数）、回合内第几步、是动作还是状态不同。
 """
 import sys

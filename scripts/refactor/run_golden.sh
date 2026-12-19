@@ -1,5 +1,5 @@
 #!/bin/bash
-# 结构重构的核对：用逐步摘要（CEREBEL_TRACE，见 envs/libero_goal.py）录一组短运行。
+# 结构重构的核对：用逐步摘要（CEREBEL_TRACE，见 envs/libero/scene.py）录一组短运行。
 #   scripts/refactor/run_golden.sh <输出目录>
 #   scripts/refactor/check_golden.sh <参考目录> <输出目录>     # 逐步对比
 # 参考在重构前的代码上录（runs/refactor_golden/ref，不进 git）；之后每个提交录一份新的再对比。

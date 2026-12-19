@@ -20,10 +20,9 @@ import torch
 from torch.utils.data import Dataset
 
 from cerebel.config import ROOT, Config
-from cerebel.obs.libero_goal import (MIN_RANGE, OBJECT_NAMES, RAW_KEYS, SITE_NAMES, ObsHistory,  # noqa: F401
-                                     build_obs, quat_to_rot6d, split_obs, stack_states, token_obs,
-                                     token_specs)   # 观测定义在 cerebel.obs；这些名字也可以从这里导入（旧路径）
-from cerebel.envs.libero.specs import COMPOSITE_TASK, SPLIT_INSTRUCTIONS  # noqa: F401（任务常量定义在环境的对象表里，不载入 LIBERO）
+from cerebel.obs.libero_goal import (MIN_RANGE, OBJECT_NAMES, RAW_KEYS, SITE_NAMES, build_obs, split_obs, token_obs,
+                                     token_specs)   # 观测定义在 cerebel.obs（运行时与训练数据共用）
+from cerebel.envs.libero.specs import COMPOSITE_TASK, SPLIT_INSTRUCTIONS   # 任务常量定义在环境的对象表里，不载入 LIBERO
 
 TOP_DRAWER = 0          # fixture_qpos 的第 0 维是上层抽屉（顺序见 extract_states.py 的 JOINTS）
 EMBEDDINGS_PATH = ROOT / "data/cerebel/instruction_embeddings.pt"   # scripts/encode_instructions.py 的输出

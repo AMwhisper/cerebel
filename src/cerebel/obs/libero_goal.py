@@ -1,6 +1,6 @@
 """LIBERO-Goal 的观测定义：中间层运行时与训练数据共用的同一条路径（不依赖 h5py 和训练数据集）。
 
-    原始状态（envs/libero_goal.py 的 read_state，或提取文件里的一条示教）
+    原始状态（envs/libero/scene.py 的 read_state，或提取文件里的一条示教）
       → build_obs：[T, 72] 扁平观测（布局见 CLAUDE.md"72 维观测布局"）
       → token_obs：策略输入的模态字典（objects / sites / fixture / proprio / instruction）
 运行时用 ObsHistory 保存最近 To 帧原始状态；训练数据（cerebel.data.libero_goal）在读取示教和取样本时调用同样的函数。
@@ -15,7 +15,7 @@ from cerebel.config import Config
 from cerebel.interface import ModalitySpec
 
 # set 元素的名字（--object_names 时把名字的 CLIP 向量拼进元素）。顺序必须与 build_obs 的布局
-# （即 extract_states.py / envs/libero_goal.py 的 OBJECTS、SITES）一致。
+# （即 extract_states.py / envs/libero/specs.py 的 OBJECTS、SITES）一致。
 OBJECT_NAMES = ("black bowl",       # akita_black_bowl_1
                 "cream cheese",     # cream_cheese_1
                 "wine bottle",      # wine_bottle_1
