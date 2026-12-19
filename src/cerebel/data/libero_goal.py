@@ -23,10 +23,8 @@ from cerebel.config import ROOT, Config
 from cerebel.obs.libero_goal import (MIN_RANGE, OBJECT_NAMES, RAW_KEYS, SITE_NAMES, ObsHistory,  # noqa: F401
                                      build_obs, quat_to_rot6d, split_obs, stack_states, token_obs,
                                      token_specs)   # 观测定义在 cerebel.obs；这些名字也可以从这里导入（旧路径）
+from cerebel.envs.libero.specs import COMPOSITE_TASK, SPLIT_INSTRUCTIONS  # noqa: F401（任务常量定义在环境的对象表里，不载入 LIBERO）
 
-COMPOSITE_TASK = "open_the_top_drawer_and_put_the_bowl_inside"
-SPLIT_INSTRUCTIONS = ("open the top drawer of the cabinet",
-                      "put the bowl in the top drawer of the cabinet")
 TOP_DRAWER = 0          # fixture_qpos 的第 0 维是上层抽屉（顺序见 extract_states.py 的 JOINTS）
 EMBEDDINGS_PATH = ROOT / "data/cerebel/instruction_embeddings.pt"   # scripts/encode_instructions.py 的输出
 AUG_PATH = ROOT / "data/cerebel/libero_goal_states_aug.hdf5"          # scripts/augment_fixtures.py 的输出（A′ 反事实变体）

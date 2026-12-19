@@ -61,140 +61,20 @@ import argparse, collections, json, os, time                         # 标准库
 
 import numpy as np                                                  # 数值计算
 import torch                                                        # 策略推理
-from eval_libero import load_policy                                 # 同目录：按 checkpoint 重建策略、载入 EMA 权重
-from cerebel.config import ROOT
-from cerebel.data.libero_goal import SPLIT_INSTRUCTIONS, load_segments, split_by_demo
-from cerebel.obs.libero_goal import split_obs
-from cerebel.envs.libero import JOINTS, OBJECTS, OPEN_TOP_DRAWER, LiberoGoalScene, instruction_specs
+from cerebel.config import REGIONS_PATH                             # 起始区域文件（scripts/compute_start_regions.py 的输出）
+from cerebel.envs.libero import OPEN_TOP_DRAWER, LiberoGoalScene, instruction_specs
 from cerebel.envs.libero import probes                              # 评估方的接触、抓取、路线几何（只读仿真）
 from cerebel.envs.render import VideoRecorder
-from route_metrics import first_contacts                            # 同目录：接触记录的整理
+from cerebel.evaluation.chains import CHAINS, OPEN, RESTORE, episode_key, intervened, stage_stats   # 计划与逐回合对照
+from cerebel.evaluation.contacts import first_contacts              # 接触记录的整理
+from cerebel.evaluation.diagnostics import (OBJ_UNMOVED_TOL, compose, reset_objects, reset_unmoved,  # 诊断用的观测变换
+                                            unmoved_joints, unmoved_objects, zero_knob)
+from cerebel.policies.loading import load_policy                    # 按 checkpoint 重建策略、载入 EMA 权重
 from cerebel.control import LIBERO_OSC_ACTIONS, ControlAdapter     # 策略动作 → 环境控制命令
 from cerebel.runtime import (MAX_INSTR_STEPS, REGION_K, REGION_MIN, STALL_DIST, STALL_WINDOW, TICK_EVERY, Cerebel,
                              Repositioner, ScriptedPlanner, StallDetector, run_episode)
 
-OPEN, PUT = SPLIT_INSTRUCTIONS
-MID, STOVE = "open the middle drawer of the cabinet", "turn on the stove"
-CHAINS = {                                                          # 上层的计划：（指令, 前置条件）
-    "task3": [(OPEN, None), (PUT, OPEN_TOP_DRAWER)],
-    "C1": [(MID, None), (STOVE, None)],
-    "C2": [(STOVE, None), ("put the bowl on the stove", None)],
-    "C3": [("put the wine bottle on the rack", None), (MID, None)],
-    "C4": [(STOVE, None), (MID, None)],
-}
-RESTORE = [(OPEN_TOP_DRAWER, OPEN)]                                 # 前置条件不成立时插入的指令
-REGIONS_PATH = ROOT / "data/cerebel/start_regions.json"
 HOLD = 10                                                           # 事件或上层命令发生时画面停留的帧数（0.5 秒）
-KNOB = JOINTS.index("flat_stove_1_button")                          # fixture_qpos 里炉灶旋钮的下标
-KNOB_ZERO_FOR = "put the bowl on the stove"                         # --zero_knob 只在执行这条指令时生效
-UNMOVED_TOL = {"slide": 0.005, "hinge": 0.05}                       # --reset_unmoved：变化小于它算"没动过"（米 / 弧度）
-OBJ_UNMOVED_TOL = 0.01                                              # --reset_unmoved_objects：片段内位移小于它算"没被移动过"（米）
-
-
-def zero_knob(state, instruction):
-    """诊断用的观测变换：执行 KNOB_ZERO_FOR 时，把策略看到的旋钮置 0。返回新字典，不改真实状态。"""
-    if instruction != KNOB_ZERO_FOR:
-        return state
-    state = dict(state)
-    state["fixture_qpos"] = state["fixture_qpos"].copy()
-    state["fixture_qpos"][KNOB] = 0.0
-    return state
-
-
-def unmoved_joints(cfg, n_val_demos, split_seed, kinds):
-    """训练片段里每条指令"从来没动过的关节"和它们的训练取值。
-
-    没动过 = 这条指令的每个训练片段里，该关节的变化范围 max − min 都小于 UNMOVED_TOL[关节类型]。
-    训练取值 = 这些片段所有帧里该关节的均值（另记最小值、最大值和片段内最大变化范围）。
-    划分与 train_libero.py 相同，只用训练集。返回 {指令: {关节下标: {"joint", "value", "min", "max", "max_range"}}}。
-    """
-    segments, instructions, _ = load_segments(cfg)
-    train, _ = split_by_demo(segments, n_val_demos, split_seed)
-    out = {}
-    for k, text in enumerate(instructions):
-        q = [split_obs(s["obs"], cfg)["fixture"] for s in train if s["instr"] == k]   # 每段 [T, 关节数]
-        rng = np.max([x.max(0) - x.min(0) for x in q], axis=0)
-        allq = np.concatenate(q)
-        out[text] = {j: {"joint": JOINTS[j], "value": float(allq[:, j].mean()), "min": float(allq[:, j].min()),
-                         "max": float(allq[:, j].max()), "max_range": float(rng[j])}
-                     for j in range(len(JOINTS)) if rng[j] < UNMOVED_TOL[kinds[j]]}
-    return out
-
-
-def unmoved_objects(cfg, n_val_demos, split_seed):
-    """训练片段里每条指令"从来没被移动过的物体"：这条指令的每个训练片段里，物体相对片段第一帧的最大位移都小于
-    OBJ_UNMOVED_TOL。划分与 train_libero.py 相同。返回 {指令: {物体下标: {"object", "max_disp"}}}。"""
-    segments, instructions, _ = load_segments(cfg)
-    train, _ = split_by_demo(segments, n_val_demos, split_seed)
-    out = {}
-    for k, text in enumerate(instructions):
-        pos = [split_obs(s["obs"], cfg)["objects"][:, :, :3] for s in train if s["instr"] == k]   # 每段 [T, 物体数, 3]
-        mx = np.max([np.linalg.norm(p - p[:1], axis=-1).max(0) for p in pos], axis=0)
-        out[text] = {i: {"object": OBJECTS[i], "max_disp": float(mx[i])} for i in range(len(OBJECTS)) if mx[i] < OBJ_UNMOVED_TOL}
-    return out
-
-
-def reset_objects(table, first, mode="both"):
-    """观测变换：执行某条指令时，把它"从来没被移动过的物体"的位姿换成本回合第一帧（first）的位姿。只改策略输入。
-
-    mode：both = 位置和朝向都换；pos = 只换位置；rot = 只换朝向（obj_quat，xyzw）。
-    """
-    assert mode in ("both", "pos", "rot"), mode
-    def transform(state, instruction):
-        fixed = table.get(instruction)
-        if not fixed:
-            return state
-        state = dict(state)
-        state["obj_pos"], state["obj_quat"] = state["obj_pos"].copy(), state["obj_quat"].copy()
-        for i in fixed:
-            if mode in ("both", "pos"):
-                state["obj_pos"][i] = first["obj_pos"][i]
-            if mode in ("both", "rot"):
-                state["obj_quat"][i] = first["obj_quat"][i]
-        return state
-    return transform
-
-
-def compose(f, g):
-    """先 f 后 g 的观测变换（任一为 None 时返回另一个）。"""
-    if f is None or g is None:
-        return f or g
-    return lambda state, instruction: g(f(state, instruction), instruction)
-
-
-def reset_unmoved(table):
-    """观测变换：执行某条指令时，把它"从来没动过的关节"换成训练取值。只改策略输入，返回新字典、不改真实状态。"""
-    def transform(state, instruction):
-        fixed = table.get(instruction)
-        if not fixed:
-            return state
-        state = dict(state)
-        state["fixture_qpos"] = state["fixture_qpos"].copy()
-        for j, v in fixed.items():
-            state["fixture_qpos"][j] = v["value"]
-        return state
-    return transform
-
-
-def intervened(e):
-    """这个回合上层或中间层是否改变过执行（重新下达、插入、回到原指令、移位）。stalled 只报告不算。"""
-    if "commands" in e:
-        return (any(c["mode"] != "new" or c["reason"] == "precondition" for c in e["commands"])
-                or any(x["kind"] == "reposition" for x in e["events"]))
-    return any(x["kind"] == "stalled" for x in e["events"])        # 旧格式（只有 retry 模式）：stalled 即重新下达
-
-
-def episode_key(e):
-    """逐回合对照用：结果、总步数、全部事件。"""
-    return (e["success"], e["steps"], [(x["kind"], x["instruction"], x["step"], x["instr_step"]) for x in e["events"]])
-
-
-def stage_stats(e, n_stages):
-    """上层的记录 → 每个阶段 {reached, done, steps（从阶段开始到完成，含插入的指令与移位）}。"""
-    start = {t["stage"]: t["step"] for t in e["trace"] if t["what"] == "stage_start"}
-    done = {t["stage"]: t["step"] for t in e["trace"] if t["what"] == "stage_done"}
-    return [{"reached": i in start, "done": i in done, "steps": done[i] - start[i] if i in done else None}
-            for i in range(n_stages)]
 
 
 def main():

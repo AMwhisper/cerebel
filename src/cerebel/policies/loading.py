@@ -1,0 +1,28 @@
+"""按 checkpoint 重建策略：build_policy（训练与评估共用，保证结构一致）、load_policy（载入 EMA 权重）。
+
+由 scripts/train_libero.py、scripts/eval_libero.py 移来（2026-12 结构重构），运行入口不再互相 import。
+"""
+import types
+
+import torch
+
+from cerebel.config import Config
+from cerebel.obs.libero_goal import token_specs
+from cerebel.policies.diffusion import TransformerDiffusionPolicy
+
+
+def build_policy(args, cfg):                                        # 按超参数构建策略（训练与评估共用）
+    specs = token_specs(cfg, object_names=getattr(args, "object_names", False))  # 模态定义
+    return TransformerDiffusionPolicy(specs, act_dim=cfg.action_dim, n_obs_steps=args.n_obs_steps,
+                                      horizon=args.horizon, n_action_steps=args.n_action_steps, d=args.d,
+                                      n_enc=args.n_enc, n_dec=args.n_dec, p_drop=args.p_drop,
+                                      num_infer_steps=args.infer_steps)
+
+
+def load_policy(path, dev):                                         # 按 checkpoint 里的超参数重建策略，载入 EMA 权重
+    ck = torch.load(path, map_location="cpu", weights_only=False)
+    a = types.SimpleNamespace(**ck["args"])                         # 训练时的全部超参数
+    cfg = Config(n_obs_steps=a.n_obs_steps, horizon=a.horizon, n_action_steps=a.n_action_steps)
+    policy = build_policy(a, cfg)                                   # 与训练时完全相同的结构
+    policy.load_state_dict(ck["ema"])                               # 归一化器的缓冲区随权重一起载入
+    return policy.to(dev).eval(), a, cfg, ck

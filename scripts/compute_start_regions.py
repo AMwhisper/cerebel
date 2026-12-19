@@ -15,10 +15,10 @@ import json
 import h5py
 import numpy as np
 
-from cerebel.config import ROOT, Config
+from cerebel.config import REGIONS_PATH, Config
 from cerebel.data.libero_goal import load_segments, split_by_demo
 
-OUT = ROOT / "data/cerebel/start_regions.json"
+OUT = REGIONS_PATH                                                  # data/cerebel/start_regions.json
 
 
 def mean_quat(q):

@@ -2,7 +2,7 @@
 
 第 2 阶段删除；新代码请从 cerebel.envs.libero 导入。
 """
-from cerebel.data.libero_goal import COMPOSITE_TASK, SPLIT_INSTRUCTIONS  # noqa: F401
+from cerebel.envs.libero.specs import COMPOSITE_TASK, SPLIT_INSTRUCTIONS  # noqa: F401
 from cerebel.envs.libero import *  # noqa: F401,F403
 from cerebel.envs.libero import (JOINTS, NOOP, OBJECTS, OPEN_TOP_DRAWER, SITES, TRACE_ENV, LiberoGoalScene,  # noqa: F401
                                  apply_fixture_placement, bddl_path, demo_fixture_placement, digest,

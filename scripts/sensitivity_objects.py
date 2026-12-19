@@ -33,7 +33,7 @@ import torch
 from torch.utils.data import default_collate
 
 from compute_start_regions import mean_quat                         # 同目录：四元数平均（Markley）
-from eval_libero import load_policy                                 # 同目录：按 checkpoint 重建策略、载入 EMA 权重
+from cerebel.policies.loading import load_policy                    # 按 checkpoint 重建策略、载入 EMA 权重
 from cerebel.data.libero_goal import LiberoGoalTokenDataset, load_segments, split_by_demo
 from cerebel.obs.libero_goal import quat_to_rot6d
 from cerebel.envs.libero import OBJECTS

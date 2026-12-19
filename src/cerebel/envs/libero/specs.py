@@ -1,10 +1,13 @@
-"""LIBERO-Goal 的对象表与指令表：物体、标记点、设施关节的名字与顺序，11 条原子指令的完成谓词。"""
+"""LIBERO-Goal 的对象表与指令表：物体、标记点、设施关节的名字与顺序，复合任务的切分，11 条原子指令的完成谓词。
+
+导入这个模块不载入 LIBERO（训练数据 cerebel.data 也从这里取任务常量）：用到 LIBERO 的函数在调用时才导入它。
+"""
 import os
 
-from libero.libero import benchmark, get_libero_path
-from libero.libero.envs.bddl_utils import robosuite_parse_problem
-
-from cerebel.data.libero_goal import COMPOSITE_TASK, SPLIT_INSTRUCTIONS
+# 复合任务 3 "open the top drawer and put the bowl inside" 在上层抽屉 open 谓词第一次成立的帧切成两条原子指令
+COMPOSITE_TASK = "open_the_top_drawer_and_put_the_bowl_inside"
+SPLIT_INSTRUCTIONS = ("open the top drawer of the cabinet",
+                      "put the bowl in the top drawer of the cabinet")
 
 # 顺序必须与 extract_states.py 和 data/libero_goal.py 完全一致
 OBJECTS = ["akita_black_bowl_1", "cream_cheese_1", "wine_bottle_1", "plate_1"]
@@ -30,14 +33,19 @@ JOINTS = [
 OPEN_TOP_DRAWER = [["open", "wooden_cabinet_1_top_region"]]
 
 
+def _suite():
+    from libero.libero import benchmark                 # 用到时才导入 LIBERO
+    return benchmark.get_benchmark_dict()["libero_goal"]()
+
+
 def suite_tasks():
     """LIBERO-Goal 的全部任务（按任务编号排列），每项有 name、language、problem_folder、bddl_file 等。"""
-    suite = benchmark.get_benchmark_dict()["libero_goal"]()
+    suite = _suite()
     return [suite.get_task(i) for i in range(suite.n_tasks)]
 
 
 def task_id_by_name(name):
-    suite = benchmark.get_benchmark_dict()["libero_goal"]()
+    suite = _suite()
     for i in range(suite.n_tasks):
         if suite.get_task(i).name == name:
             return i
@@ -45,11 +53,13 @@ def task_id_by_name(name):
 
 
 def bddl_path(task):
+    from libero.libero import get_libero_path
     return os.path.join(get_libero_path("bddl_files"), task.problem_folder, task.bddl_file)
 
 
 def task_goal_predicates(task):
     """直接解析任务的 BDDL 文件得到目标谓词，不用创建环境（与环境里 parsed_problem 的 goal_state 相同）。"""
+    from libero.libero.envs.bddl_utils import robosuite_parse_problem
     return [list(p) for p in robosuite_parse_problem(bddl_path(task))["goal_state"]]
 
 
@@ -61,7 +71,7 @@ def instruction_specs():
       predicates = [...]  显式给出的谓词（只有复合任务拆出的"打开上层抽屉"需要）
       goal                解析好的完成谓词（上面两种情况统一成列表），可以拿到别的任务的场景里检查
     """
-    suite = benchmark.get_benchmark_dict()["libero_goal"]()
+    suite = _suite()
     specs = []
     for i in range(suite.n_tasks):
         task = suite.get_task(i)

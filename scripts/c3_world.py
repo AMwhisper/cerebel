@@ -27,14 +27,14 @@ import os
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from route_metrics import EARLY                                     # 同目录：早接触的步数门槛
+from cerebel.evaluation.contacts import EARLY                      # 早接触的步数门槛
+from cerebel.evaluation.metrics import HIGH_Z                       # 酒瓶高于它算在酒架上
 
 # run_chain.py 的 world 行：[步, 设施关节 4（上 / 中 / 下抽屉、旋钮）, 夹爪 2, 物体位置 4×3, 物体四元数 xyzw 4×4]
 FIX, GRIP, POS, QUAT = slice(1, 5), slice(5, 7), slice(7, 19), slice(19, 35)
 OBJ = ["bowl", "cheese", "bottle", "plate"]                         # OBJECTS 顺序
 BOTTLE = OBJ.index("bottle")
 FIRST_INSTR = "put the wine bottle on the rack"
-HIGH_Z = 1.10                                                       # 米
 PULLED = 2.0                                                        # 厘米
 TOUCH_STEPS = 20
 CLOSED = 2.0                                                        # 厘米

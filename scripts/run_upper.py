@@ -14,7 +14,7 @@
 成功仍按仿真真值判断，与 run_chain 相同：C1~C4 = 结束时链里每条指令的完成谓词都成立；任务 3 = 完整 BDDL 目标。
 另外统计"上层自己宣布的结局"（finish / cannot / budget / invalid / error）与真值的对照。
 结束状态：每个回合的 end 里记下全部物体的位置与朝向（xyzw）、设施关节；另报"按状态的成功率"：
-"put the wine bottle on the rack"以酒瓶高度 > HIGH_Z（1.10 米，c3_world.py 的分组）算完成，其余指令仍用完成谓词。
+"put the wine bottle on the rack"以酒瓶高度 > HIGH_Z（1.10 米，cerebel.evaluation.metrics）算完成，其余指令仍用完成谓词。
 基准成功率（谓词）照旧是主指标。
 提示词：--prompt v2（默认：推翻中间层信号时要明说，便于统计）/ v1（最初的版本；复现 2026-12-16 之前的上层结果要加 --prompt v1）。
   输出目录名只在 v2 时多一个 _promptv2（与旧目录一致）；脚本客户端不用提示词，目录名不带。
@@ -29,14 +29,17 @@ import argparse, collections, json, os, time                         # 标准库
 
 import numpy as np                                                  # 数值计算
 import torch                                                        # 策略推理
-from eval_libero import load_policy                                 # 同目录：按 checkpoint 重建策略、载入 EMA 权重
-from run_chain import CHAINS, REGIONS_PATH, episode_key             # 同目录：链的计划（只用来定场景和真值目标）、逐回合对照
-from c3_world import HIGH_Z                                         # 同目录：酒瓶高于它算在酒架上
+from cerebel.config import REGIONS_PATH                             # 起始区域文件
 from cerebel.envs.libero import JOINTS, OBJECTS, LiberoGoalScene, instruction_specs
+from cerebel.evaluation.chains import CHAINS, episode_key           # 链的计划（只用来定场景和真值目标）、逐回合对照
+from cerebel.evaluation.metrics import (FINISH_LABELS, OVERRIDE_LABELS, STATE_CHECKS,  # 按状态成功、完成分类、推翻统计
+                                        finish_class, overrides)
+from cerebel.policies.loading import load_policy                    # 按 checkpoint 重建策略、载入 EMA 权重
 from cerebel.envs.render import VideoRecorder
 from cerebel.control import LIBERO_OSC_ACTIONS, ControlAdapter
 from cerebel.runtime import MAX_INSTR_STEPS, TICK_EVERY, Cerebel, Repositioner, StallDetector, run_episode
 from cerebel.upper import LLMPlanner, OpenAIClient, ScriptedClient
+from cerebel.upper.eyes import Eyes                                 # 上层的眼睛（渲染、缓存最近几帧）
 from cerebel.upper.planner import SYSTEM_PROMPTS
 
 DEFAULT_GOALS = {                                                   # 上层看到的目标文字（任务 3 用 LIBERO 自己的任务描述）
@@ -46,77 +49,6 @@ DEFAULT_GOALS = {                                                   # 上层看�
     "C4": "Turn on the stove, then open the middle drawer of the cabinet.",
 }
 HOLD = 10                                                           # 事件或上层决定时画面停留的帧数（0.5 秒）
-FINISH_LABELS = {"both": "两个标准都成功", "state_only": "只按状态成功（标准不一致）", "neither": "都失败（真看错）",
-                 "predicate_only": "只按谓词成功"}
-OVERRIDE_LABELS = {"moved_on": "timeout / stalled 后改下别的技能", "finish_after": "timeout / stalled 后直接宣布完成",
-                   "redo_done": "重新下达已报过 done 的技能"}
-STATE_CHECKS = {                                                    # 按状态的完成判断：只替换这些指令的谓词（评估方用，上层看不到）
-    "put the wine bottle on the rack": lambda st: float(st["obj_pos"][OBJECTS.index("wine_bottle_1")][2]) > HIGH_Z,
-}
-
-
-def finish_class(e):
-    """上层宣布完成（upper_finish）的回合按两个标准（谓词、按状态）分类；其他结局返回 None。"""
-    if e["finish"] != "upper_finish":
-        return None
-    return {(True, True): "both", (False, True): "state_only", (False, False): "neither",
-            (True, False): "predicate_only"}[(e["success"], e["state_success"])]
-
-
-def overrides(e):
-    """上层推翻中间层信号的记录（评估方，只读上层的决定日志、调用日志和事件，不影响行为）：
-      moved_on      timeout / stalled 之后改下别的技能（没有重试这一条）。包括"凭画面判断已完成"和"调换顺序"两种，
-                    后者不一定是在判断完成；declared 区分它们（提示词 v2 要求推翻时明说）
-      finish_after  timeout / stalled 之后直接宣布完成
-      redo_done     重新下达本回合已经报过 done 的技能（不信之前的 done）
-    declared = 理由里明说在推翻（含 "overrid"）。"""
-    done_at = {}                                                    # 技能 → 第一次报 done 的步数
-    for x in e["events"]:
-        if x["kind"] == "done":
-            done_at.setdefault(x["instruction"], x["step"])
-    out = []
-    for t in e["trace"]:
-        trig = t.get("trigger")
-        if t["what"] == "finish" and t.get("reason") == "upper_finish":
-            trig = next((c["trigger"] for c in reversed(e["calls"]) if c["step"] == t["step"]), None)
-        if t["what"] not in ("instruct", "finish") or trig is None:
-            continue
-        sig = next((x for x in e["events"] if x["step"] == t["step"] and x["kind"] == trig), None)
-        why = t.get("reason") if t["what"] == "instruct" else t.get("why")
-        kind = None
-        if trig in ("timeout", "stalled") and sig is not None:
-            if t["what"] == "finish":
-                kind = "finish_after"
-            elif t["instruction"] != sig["instruction"]:
-                kind = "moved_on"
-        if kind is None and t["what"] == "instruct" and done_at.get(t["instruction"], float("inf")) <= t["step"]:
-            kind = "redo_done"
-        if kind is not None:
-            out.append({"kind": kind, "step": t["step"], "signal": trig, "skill": sig["instruction"] if sig else None,
-                        "decision": t.get("instruction") or "finish", "reason": why,
-                        "declared": "overrid" in (why or "").lower()})
-    return out
-
-
-class Eyes:
-    """上层的眼睛：按需渲染画面，并每 every 步存一帧，保留最近 keep 帧。"""
-
-    def __init__(self, scene, cams, size, every, keep=32):
-        self.scene, self.cams, self.size, self.every = scene, cams, size, every
-        self.buf = collections.deque(maxlen=keep)
-
-    def render(self):
-        imgs = [self.scene.render(c, self.size) for c in self.cams]   # Scene.render：已翻正
-        return np.concatenate(imgs, axis=1)                         # 多个相机横向拼接
-
-    def tick(self, step):
-        if step % self.every == 0:
-            self.buf.append(self.render())
-
-    def recent(self, n):
-        """最近 n 帧：缓存里的 n-1 帧 + 现在现渲染的 1 帧。"""
-        old = list(self.buf)[-(n - 1):] if n > 1 else []
-        return old + [self.render()]
 
 
 def main():

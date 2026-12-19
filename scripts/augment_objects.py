@@ -50,7 +50,7 @@ from scipy.spatial.transform import Rotation
 from cerebel.config import ROOT, Config
 from cerebel.data.libero_goal import load_segments, split_by_demo
 from cerebel.envs.libero import OBJECTS, LiberoGoalScene, instruction_specs, task_id_by_name
-from run_chain import OBJ_UNMOVED_TOL, unmoved_objects                 # 同目录：非目标物体的数据规则
+from cerebel.evaluation.diagnostics import OBJ_UNMOVED_TOL, unmoved_objects   # 非目标物体的数据规则（与 run_chain 的诊断相同）
 
 RAW_DIR = ROOT / "data/LIBERO-datasets/libero_goal"
 OUT = ROOT / "data/cerebel/libero_goal_states_objaug.hdf5"

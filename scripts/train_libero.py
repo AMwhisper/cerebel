@@ -24,8 +24,9 @@ import numpy as np                                                  # 数值计�
 import torch                                                        # 张量
 from cerebel.config import Config                                   # 数据路径与时间窗口
 from cerebel.data.libero_goal import LiberoGoalTokenDataset, load_segments  # 数据集
-from cerebel.obs.libero_goal import OBJECT_NAMES, SITE_NAMES, token_specs   # 模态定义与元素名字
-from cerebel.policies.diffusion import TransformerDiffusionPolicy, EMA  # 策略
+from cerebel.obs.libero_goal import OBJECT_NAMES, SITE_NAMES      # 元素名字
+from cerebel.policies.diffusion import EMA                          # 权重的滑动平均
+from cerebel.policies.loading import build_policy                   # 按超参数构建策略（评估时用同一个函数）
 
 
 def cosine_lr(step, total, warmup):                                 # 线性 warm-up，然后余弦衰减
@@ -59,14 +60,6 @@ def weights_digest(state_dict):                                     # 权重的�
         h.update(f"{k}{t.dtype}{tuple(t.shape)}".encode())
         h.update(t.numpy().tobytes() if t.dtype != torch.bfloat16 else t.view(torch.int16).numpy().tobytes())
     return h.hexdigest()[:16]
-
-
-def build_policy(args, cfg):                                        # 按超参数构建策略（以后的评估脚本复用）
-    specs = token_specs(cfg, object_names=getattr(args, "object_names", False))  # 模态定义
-    return TransformerDiffusionPolicy(specs, act_dim=cfg.action_dim, n_obs_steps=args.n_obs_steps,
-                                      horizon=args.horizon, n_action_steps=args.n_action_steps, d=args.d,
-                                      n_enc=args.n_enc, n_dec=args.n_dec, p_drop=args.p_drop,
-                                      num_infer_steps=args.infer_steps)
 
 
 def main():                                                         # 入口

@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path                                         # 新增：处理路径
 
 ROOT = Path(__file__).resolve().parents[2]                       # 新增：config.py → cerebel → src → 项目根目录
+REGIONS_PATH = ROOT / "data/cerebel/start_regions.json"                # 起始区域（scripts/compute_start_regions.py 的输出，运行时移位用）
 
 @dataclass
 class Config:

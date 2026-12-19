@@ -13,7 +13,8 @@ import h5py
 import numpy as np
 
 from cerebel.config import ROOT, Config
-from cerebel.data.libero_goal import COMPOSITE_TASK, TOP_DRAWER, find_split
+from cerebel.data.libero_goal import TOP_DRAWER, find_split
+from cerebel.envs.libero.specs import COMPOSITE_TASK
 from cerebel.envs.libero import OPEN_TOP_DRAWER, LiberoGoalScene, task_id_by_name
 
 RAW = ROOT / f"data/LIBERO-datasets/libero_goal/{COMPOSITE_TASK}_demo.hdf5"

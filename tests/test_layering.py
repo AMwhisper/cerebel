@@ -6,19 +6,34 @@
 每个模块在一个新的 Python 进程里单独导入，再看 sys.modules 里多了哪些不该有的模块：
   cerebel.protocols、cerebel.control  只依赖 numpy / typing：连 torch 都不该载入
   cerebel.runtime、cerebel.upper、cerebel.obs  可以用 torch，但不能载入 LIBERO、robosuite、MuJoCo、h5py、rclpy，
-                     也不能载入训练数据集模块（cerebel.data.*）和环境实现（cerebel.envs.*）
+                     也不能载入训练数据集模块（cerebel.data.*）和环境实现（cerebel.envs.*）；upper.eyes、policies.loading 同样
+  cerebel.envs.libero  导入包不载入 LIBERO（场景按需加载），整个环境包都不依赖训练数据 cerebel.data
+  cerebel.data.libero_goal  从环境的对象表取任务常量，但不载入 LIBERO
+  cerebel.evaluation 的 chains / metrics / contacts  不载入 LIBERO，可以离线分析已有结果
 """
 import json
 import subprocess
 import sys
 
-ENV_AND_DATA = ("libero", "robosuite", "mujoco", "h5py", "rclpy", "cerebel.data", "cerebel.envs")
+SIM = ("libero", "robosuite", "mujoco")
+ENV_AND_DATA = SIM + ("h5py", "rclpy", "cerebel.data", "cerebel.envs")
 RULES = {
     "cerebel.protocols": ENV_AND_DATA + ("torch", "scipy"),
     "cerebel.control": ENV_AND_DATA + ("torch", "scipy"),
     "cerebel.runtime": ENV_AND_DATA,
     "cerebel.upper": ENV_AND_DATA + ("openai", "cv2"),   # openai、cv2 只在真正调用模型时才导入
     "cerebel.obs.libero_goal": ENV_AND_DATA,
+    "cerebel.upper.eyes": ENV_AND_DATA,
+    "cerebel.policies.loading": SIM + ("h5py", "rclpy", "cerebel.data.libero_goal", "cerebel.envs"),   # 策略自带的归一化器在 cerebel.data.normalizer（纯 torch），可以
+    # 环境包：导入它（如训练数据取任务常量）不载入 LIBERO（场景按需加载），也不依赖训练数据；场景本身可以载入 LIBERO
+    "cerebel.envs.libero": SIM + ("h5py", "rclpy", "cerebel.data"),
+    "cerebel.envs.libero.scene": ("rclpy", "cerebel.data"),
+    # 训练数据从环境的对象表取任务常量，但不能因此载入 LIBERO
+    "cerebel.data.libero_goal": SIM + ("rclpy",),
+    # 评估用的计划、指标、接触整理可以在没有 LIBERO 的地方分析已有结果
+    "cerebel.evaluation.chains": SIM + ("rclpy",),
+    "cerebel.evaluation.metrics": SIM + ("rclpy",),
+    "cerebel.evaluation.contacts": SIM + ("rclpy",),
 }
 
 

@@ -22,13 +22,14 @@
 输出：每条指令的成功率 ± 标准误 √(p(1-p)/n)、成功回合的平均步数、混淆矩阵；
 结果存成 JSON（默认在 checkpoint 旁边的 eval_<名字>_n<回合数>_s<种子>/results.json），视频在同一目录的 videos/ 下。
 """
-import argparse, json, os, re, time, types                          # 标准库
+import argparse, json, os, re, time                                 # 标准库
 import h5py                                                         # 原始示教（split_frame 起始状态）
 import numpy as np                                                  # 数值计算
 import torch                                                        # 策略推理
-import train_libero as tl                                           # 同目录：build_policy，保证结构与训练一致
-from cerebel.config import ROOT, Config                             # 路径与时间窗口
-from cerebel.data.libero_goal import COMPOSITE_TASK, SPLIT_INSTRUCTIONS, load_segments, split_by_demo
+from cerebel.config import ROOT                                     # 路径
+from cerebel.data.libero_goal import load_segments, split_by_demo
+from cerebel.envs.libero.specs import COMPOSITE_TASK, SPLIT_INSTRUCTIONS
+from cerebel.policies.loading import load_policy                    # 按 checkpoint 重建策略（与训练相同的结构）、载入 EMA 权重
 from cerebel.envs.libero import LiberoGoalScene, instruction_specs  # 场景、指令表
 from cerebel.obs.libero_goal import ObsHistory                      # 观测历史（与训练数据同一条路径）
 from cerebel.control import LIBERO_OSC_ACTIONS, ControlAdapter      # 策略动作 → 环境控制命令
@@ -36,15 +37,6 @@ from cerebel.protocols import PolicyAction
 from cerebel.envs.render import VideoRecorder                       # 录视频
 
 RAW_DIR = ROOT / "data/LIBERO-datasets/libero_goal"                 # 原始示教（含 states）
-
-
-def load_policy(path, dev):                                         # 按 checkpoint 里的超参数重建策略，载入 EMA 权重
-    ck = torch.load(path, map_location="cpu", weights_only=False)
-    a = types.SimpleNamespace(**ck["args"])                         # 训练时的全部超参数
-    cfg = Config(n_obs_steps=a.n_obs_steps, horizon=a.horizon, n_action_steps=a.n_action_steps)
-    policy = tl.build_policy(a, cfg)                                # 与训练时完全相同的结构
-    policy.load_state_dict(ck["ema"])                               # 归一化器的缓冲区随权重一起载入
-    return policy.to(dev).eval(), a, cfg, ck
 
 
 def split_frame_starts(cfg, a, scene):

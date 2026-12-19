@@ -27,9 +27,9 @@ import argparse, json, os, select, sys, time                        # 标准库
 
 import numpy as np                                                  # 数值计算
 import torch                                                        # 策略推理
-from eval_libero import load_policy                                 # 同目录：按 checkpoint 重建策略、载入 EMA 权重
-from run_chain import REGIONS_PATH                                  # 同目录：起始区域文件
-from run_upper import Eyes                                          # 同目录：上层的眼睛（渲染、缓存最近几帧）
+from cerebel.config import REGIONS_PATH                             # 起始区域文件
+from cerebel.policies.loading import load_policy                    # 按 checkpoint 重建策略、载入 EMA 权重
+from cerebel.upper.eyes import Eyes                                 # 上层的眼睛（渲染、缓存最近几帧）
 from cerebel.envs.libero import LiberoGoalScene, instruction_specs
 from cerebel.envs.render import VideoRecorder
 from cerebel.control import LIBERO_OSC_ACTIONS, ControlAdapter

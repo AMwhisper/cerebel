@@ -264,7 +264,7 @@ def rollout_cabinets(results, cache_path):
     need = sorted({(e["seed"], e["start"]) for r in results for e in r["episodes"]} - {tuple(json.loads(k)) for k in cache})
     if need:
         from cerebel.envs.libero import LiberoGoalScene, task_id_by_name
-        from route_metrics import route_geometry
+        from cerebel.envs.libero.probes import route_geometry
         scene = LiberoGoalScene(task_id_by_name(results[0]["scene_task"]))
         for seed, start in need:
             init = scene.init_states[int(re.fullmatch(r"init_states\[(\d+)\]", start).group(1))]
