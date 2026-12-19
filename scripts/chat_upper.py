@@ -15,7 +15,7 @@
 与 run_upper.py 的区别：
   - 没有固定的任务链，也不做真值评估；上层仍是 LLMPlanner（start / on_event / on_tick），中间层仍是 Cerebel。
   - 每个目标新建一个 LLMPlanner 和一个中间层实例（中间层的内部状态清空），仿真状态在目标之间延续。
-  - 每个目标的第一条指令也检查起始区域、不在区域内就先移位（SessionCerebel）：机械臂停在上一个目标结束的地方，
+  - 每个目标的第一条指令也检查起始区域、不在区域内就先移位（Cerebel(check_first=True)）：机械臂停在上一个目标结束的地方，
     不像评估回合那样从初始姿态开始。
   - 目标文字后面附上本次会话之前的几个目标和上层的结局（--context），方便说"再开一次""换成另一个抽屉"之类的话。
   - LIBERO 默认 1000 步后必须 reset；这里把 horizon 调大（--horizon），方便连续下很多个目标。
@@ -41,25 +41,6 @@ HELP = """输入自然语言目标并回车，上层（GPT）会选择技能、�
   /help       显示这段帮助
   /quit       退出
 执行中按 Ctrl+C 中断当前目标。"""
-
-
-class SessionCerebel(Cerebel):
-    """会话里的中间层：每个目标的第一条指令也检查起始区域，不在区域内就先移位。
-
-    Cerebel 按"回合从初始状态开始"设计，回合的第一条指令不检查起始区域（runtime.set_instruction 里的 switching）。
-    交互模式下每个目标接着上一个目标的结束状态做，机械臂可能停在任何地方（比如刚开完炉灶），
-    第一条指令直接从这个没见过的姿态开始，策略容易走偏。这里把第一条指令也当作"切换"处理，逻辑与 runtime 里的切换完全相同。
-    """
-
-    def set_instruction(self, text, mode="new"):
-        first = self.instruction is None and mode == "new"          # 这个目标的第一条指令
-        super().set_instruction(text, mode)
-        if first and self.start_regions is not None:
-            chk = self.check_start(text)
-            self.start_checks.append(chk)
-            if chk["outside"] and self.repositioner is not None:
-                r = self.start_regions[text]
-                self.repositioning = self.repositioner.start(self.state, r["pos_mean"], r["quat_mean_xyzw"])
 
 
 CJK_FONTS = ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",      # Ubuntu 的 fonts-noto-cjk
@@ -297,9 +278,10 @@ def main():
         k = session["n_goals"]
         goal = compose_goal(text, history, args.context)
         seed = args.seed * 1000 + k                                 # 每个目标一个种子（中间层扩散采样）
-        mid = SessionCerebel(policy, cfg, encode=encode, is_done=lambda t: scene.check(goal_of[t]), name_emb=name_emb,
+        mid = Cerebel(policy, cfg, encode=encode, is_done=lambda t: scene.check(goal_of[t]), name_emb=name_emb,
                       stall=StallDetector(), max_instr_steps=args.max_steps, device=dev,
-                      start_regions=regions, repositioner=repositioner, done_hold=args.done_hold)
+                      start_regions=regions, repositioner=repositioner, done_hold=args.done_hold,
+                      check_first=True)                          # 每个目标的第一条指令也检查起始区域
         eyes = Eyes(scene, cams, args.size, args.frame_every)
         eyes.tick(0)
         planner = LLMPlanner(client, skills, perceive=eyes.recent, n_frames=args.n_frames, prompt=args.prompt)
@@ -325,10 +307,16 @@ def main():
             rec.capture([ascii_text(l) for l in [f"goal: {vid_goal}"[:90]] + lines[1:]], highlight=ev is not None)
             viewer.show(scene, lines)
 
+        latest = {"state": state}                                   # 环境最新返回的状态（状态只有一个来源，就是环境）
+
+        def env_step(action):
+            latest["state"] = scene.step(action)
+            return latest["state"]
+
         t0 = time.time()
         print(f"  （执行中，Ctrl+C 中断）", flush=True)
         try:
-            r = run_episode(planner, mid, goal, state, seed, scene.step, tick_every=TICK_EVERY,
+            r = run_episode(planner, mid, goal, state, seed, env_step, tick_every=TICK_EVERY,
                             max_total_steps=args.max_goal_steps, on_step=on_step)
             finish, steps = r["finish"], r["steps"]
         except KeyboardInterrupt:
@@ -337,7 +325,7 @@ def main():
         flush_trace()
         viewer.show(scene, [f"goal: {text}"[:90], f"finished: {finish}", shown["upper"][:90],
                             "waiting for the next goal in the terminal"])                # 结束画面，等待输入时一直显示
-        state = getattr(mid, "state", None) or state                # 下一个目标从这里接着做
+        state = latest["state"]                                     # 下一个目标从环境最新的状态接着做
         session["steps"] += steps
         why = next((t.get("why") for t in reversed(planner.trace) if t["what"] == "finish"), "")
         tok_in = sum(c["usage"].get("input_tokens") or 0 for c in planner.calls)

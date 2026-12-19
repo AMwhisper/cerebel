@@ -1,7 +1,7 @@
 """大模型上层 LLMPlanner：实现 runtime 的 start / on_event / on_tick，把目标、事件和上层自己的画面交给大模型，
 把它的回答变成 Command。与具体模型无关：模型由 client 注入（clients.py），画面由 perceive 注入。
 
-    planner = LLMPlanner(client, skills, perceive=eyes.recent)
+    planner = LLMPlanner(client, skills, perceive=eyes.recent, prompt="v2")   # 提示词版本必须写明
     run_episode(planner, mid, goal, state, seed, env_step, ...)
     python -m cerebel.upper                             # 自检：不联网、不需要 LIBERO
 
@@ -29,8 +29,8 @@
     仍不合法就结束（upper_invalid）；
   - API 出错（客户端内部已重试过）：结束（upper_error），不再问；
   - 每回合最多 max_calls 次调用、最多下达 max_instructions 条指令，超了就结束（upper_budget）。
-提示词（SYSTEM_PROMPTS，LLMPlanner(prompt=...)）：
-  v1  最初的版本（默认）
+提示词（SYSTEM_PROMPTS，LLMPlanner(..., prompt="v1" | "v2")，必须写明，没有默认值）：
+  v1  最初的版本
   v2  在 v1 上改三处，全部通用：(1) stalled / timeout 表示这条技能的完成检查没有通过，凭画面判断已完成时必须在理由里
       明说在推翻这个信号、看到了什么；(2) finish 前用当前这一帧逐项核对目标里的每个子目标，理由里逐项写出；
       (3) 不要为了挪机械臂或挪物体，调用与目标无关、会移动其他物体的技能
@@ -41,7 +41,7 @@
 import json
 import time
 
-from cerebel.runtime import CONTINUE, Command
+from cerebel.protocols import CONTINUE, Command
 
 DECISIONS = ("instruct", "continue", "finish", "cannot")
 
@@ -99,7 +99,6 @@ Leave "instruction" empty unless the decision is instruct. Give one short senten
 Issue one skill at a time, and only skills from the library."""
 
 SYSTEM_PROMPTS = {"v1": SYSTEM_PROMPT_V1, "v2": SYSTEM_PROMPT_V2}
-SYSTEM_PROMPT = SYSTEM_PROMPT_V1                                    # 默认（兼容旧的导入）
 
 
 def decision_schema(skills):
@@ -113,9 +112,10 @@ def decision_schema(skills):
 
 
 class LLMPlanner:
-    def __init__(self, client, skills, perceive, n_frames=4, patrol_every=0, max_calls=20, max_instructions=8, prompt="v1"):
+    def __init__(self, client, skills, perceive, *, prompt, n_frames=4, patrol_every=0, max_calls=20, max_instructions=8):
         """client.decide(...) 见 clients.py；skills 是技能库（中间层会的原子指令原文）；
-        perceive(n) → 最近 n 帧画面（RGB，最后一帧是当下）；prompt：SYSTEM_PROMPTS 的键。"""
+        perceive(n) → 最近 n 帧画面（RGB，最后一帧是当下）；prompt：SYSTEM_PROMPTS 的键，必须写明（没有默认值）。"""
+        assert prompt in SYSTEM_PROMPTS, f"未知的提示词版本 {prompt!r}，可选 {sorted(SYSTEM_PROMPTS)}"
         self.client, self.skills, self.perceive = client, list(skills), perceive
         self.n_frames, self.patrol_every = n_frames, patrol_every
         self.max_calls, self.max_instructions = max_calls, max_instructions
@@ -231,7 +231,7 @@ class LLMPlanner:
 
 def _selftest():
     import numpy as np
-    from cerebel.runtime import Event
+    from cerebel.protocols import Event
     from cerebel.upper.clients import ReplayClient, ScriptedClient
 
     A, B = "open the middle drawer of the cabinet", "turn on the stove"
@@ -241,7 +241,7 @@ def _selftest():
     j = lambda d, i="", r="x": json.dumps({"decision": d, "instruction": i, "reason": r})
 
     # 1. ScriptedClient：决定与 ScriptedPlanner（stalled 只报告）相同；reposition 不调用模型
-    p = LLMPlanner(ScriptedClient([A, B]), skills, eye)
+    p = LLMPlanner(ScriptedClient([A, B]), skills, eye, prompt="v1")
     c = p.start("goal")
     assert (c.kind, c.instruction, c.mode) == ("instruct", A, "new"), c
     assert p.on_event(ev("stalled", A)).kind == "continue"
@@ -253,52 +253,57 @@ def _selftest():
     assert len(p.history) == 8 and "Trigger: done" in p.history[-2]["text"]
 
     # 2. 指令不在技能库 → 带错误说明重问一次 → 合法
-    p = LLMPlanner(ReplayClient([j("instruct", "fly away"), j("instruct", A)]), skills, eye)
+    p = LLMPlanner(ReplayClient([j("instruct", "fly away"), j("instruct", A)]), skills, eye, prompt="v1")
     c = p.start("goal")
     assert c.instruction == A and len(p.calls) == 2 and "invalid" in p.calls[1]["text"]
 
     # 3. 两次都不合法 → upper_invalid
-    p = LLMPlanner(ReplayClient(["not json", j("instruct", "fly away")]), skills, eye)
+    p = LLMPlanner(ReplayClient(["not json", j("instruct", "fly away")]), skills, eye, prompt="v1")
     assert p.start("goal").reason == "upper_invalid"
 
     # 4. stalled 后重选同一条 → retry；done 之后 continue 不合法 → 重问 → finish
-    p = LLMPlanner(ReplayClient([j("instruct", A), j("instruct", A), j("continue"), j("finish")]), skills, eye)
+    p = LLMPlanner(ReplayClient([j("instruct", A), j("instruct", A), j("continue"), j("finish")]), skills, eye, prompt="v1")
     p.start("goal")
     assert p.on_event(ev("stalled", A)).mode == "retry"
     c = p.on_event(ev("done", A))
     assert (c.kind, c.reason) == ("finish", "upper_finish") and len(p.calls) == 4
 
     # 5. timeout 后重选同一条 → new（新的步数预算）
-    p = LLMPlanner(ReplayClient([j("instruct", A), j("instruct", A)]), skills, eye)
+    p = LLMPlanner(ReplayClient([j("instruct", A), j("instruct", A)]), skills, eye, prompt="v1")
     p.start("goal")
     assert p.on_event(ev("timeout", A)).mode == "new"
 
     # 6. API 出错 → upper_error（不重问）；调用次数、指令条数用满 → upper_budget
-    p = LLMPlanner(ReplayClient([RuntimeError("boom")]), skills, eye)
+    p = LLMPlanner(ReplayClient([RuntimeError("boom")]), skills, eye, prompt="v1")
     assert p.start("goal").reason == "upper_error" and len(p.calls) == 1
-    p = LLMPlanner(ReplayClient([j("instruct", A)]), skills, eye, max_calls=1)
+    p = LLMPlanner(ReplayClient([j("instruct", A)]), skills, eye, prompt="v1", max_calls=1)
     p.start("goal")
     assert p.on_event(ev("stalled", A)).reason == "upper_budget"
-    p = LLMPlanner(ReplayClient([j("instruct", A), j("instruct", B)]), skills, eye, max_instructions=1)
+    p = LLMPlanner(ReplayClient([j("instruct", A), j("instruct", B)]), skills, eye, prompt="v1", max_instructions=1)
     p.start("goal")
     assert p.on_event(ev("done", A)).reason == "upper_budget"
 
     # 7. 巡检：没有指令在执行时不问；patrol_every=2 时每 2 次 on_tick 问一次；巡检时重选同一条 = continue
-    p = LLMPlanner(ReplayClient([j("instruct", A), j("instruct", A)]), skills, eye, patrol_every=2)
+    p = LLMPlanner(ReplayClient([j("instruct", A), j("instruct", A)]), skills, eye, prompt="v1", patrol_every=2)
     assert p.on_tick(20).kind == "continue" and len(p.calls) == 0
     p.start("goal")
     assert p.on_tick(40).kind == "continue" and len(p.calls) == 2 and p.trace[-1]["what"] == "continue"
     assert p.on_tick(60).kind == "continue" and len(p.calls) == 2
 
     # 8. 不认识的事件 → upper_error
-    p = LLMPlanner(ScriptedClient([A]), skills, eye)
+    p = LLMPlanner(ScriptedClient([A]), skills, eye, prompt="v1")
     p.start("goal")
     assert p.on_event(ev("exploded", A)).reason == "upper_error"
 
-    # 9. 提示词版本：默认 v1；v2 只改提示词，技能库照样填进去，映射与 v1 相同
-    assert LLMPlanner(ScriptedClient([A]), skills, eye).system == SYSTEM_PROMPT_V1.format(skills="\n".join(f"- {s}" for s in skills))
+    # 9. 提示词版本必须写明；v2 只改提示词，技能库照样填进去，映射与 v1 相同
+    try:
+        LLMPlanner(ScriptedClient([A]), skills, eye)
+        raise AssertionError("没写提示词版本却构造成功了")
+    except TypeError:
+        pass
+    assert LLMPlanner(ScriptedClient([A]), skills, eye, prompt="v1").system == SYSTEM_PROMPT_V1.format(skills="\n".join(f"- {s}" for s in skills))
     p = LLMPlanner(ReplayClient([j("instruct", A), j("instruct", A)]), skills, eye, prompt="v2")
-    assert p.system != LLMPlanner(ScriptedClient([A]), skills, eye).system and all(f"- {s}" in p.system for s in skills)
+    assert p.system != LLMPlanner(ScriptedClient([A]), skills, eye, prompt="v1").system and all(f"- {s}" in p.system for s in skills)
     assert "{" not in p.system and "overriding" in p.system
     p.start("goal")
     assert p.on_event(ev("timeout", A)).mode == "new"
