@@ -21,7 +21,9 @@
 诊断（默认关）：--obs_noise offset / jitter / bias / yawflip 只改策略看到的物体 / 标记点位姿（evaluation.diagnostics.ObsPerturbation，
            扰动的随机数另用 (NOISE_SALT, 回合种子)）；完成判断与混淆矩阵仍用真实状态。每个回合的结果里记下扰动的说明（obs_noise）。
            --displace obs / real --displace_object 物体：被操作物体挪一个固定的水平偏移（--displace_scale，方向每回合随机，
-           两种模式同一回合方向相同）：obs 只改观测位置，real 真实挪动并落稳、观测如实（evaluation.diagnostics.choose_displacement）。
+           两种模式同一回合方向相同）：obs 只改观测位置，real 真实挪动并落稳、观测如实（evaluation.diagnostics.choose_displacement）；
+           obs_demo：观测里的水平位置换成训练示教里该物体的另一个初始位置（离真实位置 2~3 厘米，DemoPointOffset）。
+           有扰动时每个回合另记第一次下"闭合夹爪"命令时的末端位置与物体的真实 / 观测位置（first_close）。
 
 输出：每条指令的成功率 ± 标准误 √(p(1-p)/n)、成功回合的平均步数、混淆矩阵；
 结果存成 JSON（默认在 checkpoint 旁边的 eval_<名字>_n<回合数>_s<种子>/results.json），视频在同一目录的 videos/ 下。
@@ -35,8 +37,9 @@ from cerebel.data.libero_goal import load_segments, split_by_demo
 from cerebel.envs.libero.specs import COMPOSITE_TASK, SPLIT_INSTRUCTIONS
 from cerebel.policies.loading import load_policy                    # 按 checkpoint 重建策略（与训练相同的结构）、载入 EMA 权重
 from cerebel.envs.libero import OBJECTS, LiberoGoalScene, instruction_specs  # 场景、物体顺序、指令表
-from cerebel.evaluation.diagnostics import (DISPLACE_TRIES, NOISE_KINDS, NOISE_SALT, ObsPerturbation,  # 诊断（默认关）
-                                            choose_displacement)
+from cerebel.evaluation.diagnostics import (DEMO_DIST, DISPLACE_TRIES, NOISE_KINDS, NOISE_SALT,  # 诊断（默认关）
+                                            DemoPointOffset, ObsPerturbation, choose_displacement,
+                                            demo_start_positions)
 from cerebel.obs.libero_goal import ObsHistory                      # 观测历史（与训练数据同一条路径）
 from cerebel.control import LIBERO_OSC_ACTIONS, ControlAdapter      # 策略动作 → 环境控制命令
 from cerebel.protocols import PolicyAction
@@ -103,6 +106,7 @@ def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, c
     before = [scene.try_check(s["goal"]) for s in specs]            # 11 条指令的谓词：True / False / None（不可用）
     hist = ObsHistory(see(state), cfg.n_obs_steps)                  # 第一帧填满历史
     steps, success = 0, False
+    first_close = None                                              # 诊断：第一次下"闭合夹爪"命令时的末端与物体位置
 
     def capture(extra=None, highlight=False):                       # 画面叠加：指令、步数、谓词状态、结果
         if rec is None:
@@ -116,7 +120,12 @@ def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, c
         actions = policy.predict_action(obs, generator=gen)["action"][0].cpu().numpy()      # (Ta, 7)
         for act in actions:                                         # 执行前 Ta 步
             state = scene.step(adapter(PolicyAction(act), state))
-            hist.push(see(state))
+            seen = see(state)
+            hist.push(seen)
+            if perturb is not None and first_close is None and act[6] > 0:   # 夹爪命令 > 0 = 闭合
+                first_close = {"step": steps + 1, "eef_pos": np.round(state["eef_pos"], 5).tolist(),
+                               "obj_pos_true": np.round(state["obj_pos"], 5).tolist(),
+                               "obj_pos_seen": np.round(seen["obj_pos"], 5).tolist()}
             steps += 1
             success = scene.check(goal)                             # 每一步后检查完成谓词
             capture()
@@ -126,10 +135,13 @@ def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, c
     result = f"SUCCESS at step {steps}" if success else f"FAIL (timeout {max_steps})"
     for _ in range(rec.fps if rec is not None else 0):              # 结尾停留 1 秒，加红框显示结果
         capture(result, highlight=True)
-    return {"success": bool(success), "steps": steps,
-            "achieved": [j for j in range(len(specs)) if before[j] is False and after[j] is True],
-            "unavailable": [j for j in range(len(specs)) if before[j] is None or after[j] is None],
-            "goal_true_at_start": bool(before[k]), "control": adapter.pop_stats()}
+    out = {"success": bool(success), "steps": steps,
+           "achieved": [j for j in range(len(specs)) if before[j] is False and after[j] is True],
+           "unavailable": [j for j in range(len(specs)) if before[j] is None or after[j] is None],
+           "goal_true_at_start": bool(before[k]), "control": adapter.pop_stats()}
+    if perturb is not None:
+        out["first_close"] = first_close
+    return out
 
 
 def main():
@@ -148,7 +160,7 @@ def main():
     ap.add_argument("--noise_objects", default=",".join(OBJECTS))   # offset / bias / yawflip 作用的物体，逗号分隔
     ap.add_argument("--noise_prob", type=float, default=0.1)        # yawflip：每帧跳变的概率
     # 诊断（默认关）：被操作物体挪一个固定的水平偏移（每回合方向随机），obs = 只改观测位置，real = 真实挪动、观测如实
-    ap.add_argument("--displace", default=None, choices=("obs", "real"))
+    ap.add_argument("--displace", default=None, choices=("obs", "real", "obs_demo"))   # obs_demo：观测换成示教里的另一个初始位置
     ap.add_argument("--displace_object", default=None)              # 被挪的物体（OBJECTS 里的名字）
     ap.add_argument("--displace_scale", type=float, default=0.05)   # 偏移大小（米）
     args = ap.parse_args()
@@ -179,6 +191,9 @@ def main():
     print(f"checkpoint {args.ckpt}（epoch {ck['epoch'] + 1}），object_names={name_emb is not None}，"
           f"每条指令 {args.episodes} 回合，上限 {args.max_steps} 步，种子 {args.seed}", flush=True)
 
+    demo_points = {}                                                # obs_demo：每条指令训练示教里被操作物体的初始位置
+    if args.displace == "obs_demo":
+        demo_points = {k: demo_start_positions(cfg, a.n_val_demos, a.split_seed, texts[k], args.displace_object) for k in todo}
     results, scene, scene_tid = [], None, None
     for k in todo:
         spec, t0 = specs[k], time.time()
@@ -204,7 +219,9 @@ def main():
                                        np.random.default_rng([NOISE_SALT, seed]), prob=args.noise_prob)
                        if args.obs_noise else None)
             start_state, moved = None, None
-            if args.displace:                                       # 选方向（与真实挪动同一个随机数种子 → 同一个方向）
+            if args.displace == "obs_demo":                        # 示教范围内只改观测：第一帧时选点（见 DemoPointOffset）
+                perturb = DemoPointOffset(args.displace_object, demo_points[k], np.random.default_rng([NOISE_SALT, seed]))
+            elif args.displace:                                     # 选方向（与真实挪动同一个随机数种子 → 同一个方向）
                 moved, start_state = choose_displacement(scene, start, seed, fixtures, args.displace_object,
                                                          args.displace_scale, spec["goal"],
                                                          np.random.default_rng([NOISE_SALT, seed]))
@@ -220,6 +237,8 @@ def main():
             r.update(episode=ep, start=start_desc, seed=seed, fixtures="demo" if fixtures else "random")
             if perturb is not None:
                 r["obs_noise"] = perturb.summary()
+            if args.displace == "obs_demo":
+                r["displace"] = dict(perturb.summary(), mode=args.displace)
             if moved is not None:
                 r["displace"] = dict(moved, mode=args.displace, object=args.displace_object)
             if rec is not None:
@@ -240,7 +259,10 @@ def main():
         results.append(res)
         steps = f"{res['mean_steps_success']:.1f}" if succ else "-"
         warn = f"  ⚠ 开始时目标已成立 {res['goal_true_at_start']} 回合" if res["goal_true_at_start"] else ""
-        if args.displace:
+        if args.displace == "obs_demo":
+            far = [e["displace"]["dist"] for e in episodes if not e["displace"]["in_range"]]
+            warn += f"  示教点：{len(episodes) - len(far)} 回合在 {DEMO_DIST} 米内，{len(far)} 回合用最远的点（{far}）"
+        elif args.displace:
             retried = sum(e["displace"]["tries"] > 1 for e in episodes)
             warn += f"  挪动：{len(skipped)} 回合 {DISPLACE_TRIES} 次都无效（未跑），{retried} 回合重抽过方向"
         print(f"#{k:<2d} {len(succ):3d}/{n:<3d} {p:6.1%} ± {res['stderr']:5.1%}  成功平均 {steps:>5} 步  "

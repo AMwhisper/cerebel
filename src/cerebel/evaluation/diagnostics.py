@@ -3,7 +3,8 @@
   run_chain.py：--zero_knob、--reset_unmoved、--reset_unmoved_objects。规则完全来自训练数据（与 train_libero.py 相同的划分）；
                 scripts/augment_objects.py 也用同一条规则。
   eval_libero.py：--obs_noise（ObsPerturbation：感知扰动，物体 / 标记点位姿的偏移、抖动、朝向跳变）；
-                  --displace（choose_displacement：被操作物体的观测位置或真实位置挪一个固定的水平偏移）。
+                  --displace（choose_displacement：被操作物体的观测位置或真实位置挪一个固定的水平偏移；
+                  obs_demo：DemoPointOffset，观测位置换成示教范围内的另一个初始位置）。
 完成判断与评估一律用真实状态；这些变换只用于诊断，不进入系统。
 """
 import numpy as np
@@ -219,3 +220,51 @@ def choose_displacement(scene, start, seed, fixtures, obj, scale, goal, rng, tri
             return {"ok": True, "offset": off.tolist(), "tries": len(attempts), "attempts": attempts,
                     "actual": np.round(np.array(state["obj_pos"][i]) - p0, 5).tolist()}, state
     return {"ok": False, "offset": None, "tries": len(attempts), "attempts": attempts, "actual": None}, None
+
+
+# ======================================================================
+# 示教范围内只改观测（eval_libero.py --displace obs_demo）
+# ======================================================================
+DEMO_DIST = (0.02, 0.03)                                            # 选点：与本回合真实位置的水平距离区间（米）
+
+
+def demo_start_positions(cfg, n_val_demos, split_seed, instruction, obj):
+    """训练片段里这条指令第一帧 obj 的位置 [N, 3]（划分与训练相同，只用训练集）。"""
+    segments, instructions, _ = load_segments(cfg)
+    train, _ = split_by_demo(segments, n_val_demos, split_seed)
+    k, i = instructions.index(instruction), OBJECTS.index(obj)
+    return np.array([split_obs(s["obs"][:1], cfg)["objects"][0, i, :3] for s in train if s["instr"] == k])
+
+
+class DemoPointOffset:
+    """观测里把 obj 的水平位置挪到示教里的另一个初始位置（只改观测；真实位置、朝向、高度都不动）。
+
+    第一次调用（回合开始、reset 之后的真实状态）时选点：candidates（示教初始位置）里与真实位置水平距离在 DEMO_DIST 区间的，
+    用 rng 均匀选一个；没有落在区间里的就选最远的。之后每一帧都加同一个水平偏移（选中的点 − 第一帧真实位置），
+    与 ObsPerturbation 的 offset 一样在帧进入观测历史时调用一次。
+    """
+
+    def __init__(self, obj, candidates, rng, dist=DEMO_DIST):
+        self.obj, self.i = obj, OBJECTS.index(obj)
+        self.cands, self.rng, self.dist = np.asarray(candidates, dtype=np.float64), rng, dist
+        self.offset, self.info, self.frames = None, None, 0
+
+    def __call__(self, state):
+        self.frames += 1
+        if self.offset is None:
+            p0 = np.asarray(state["obj_pos"][self.i], dtype=np.float64)
+            d = np.linalg.norm(self.cands[:, :2] - p0[:2], axis=1)
+            ok = np.where((d >= self.dist[0]) & (d <= self.dist[1]))[0]
+            j = int(self.rng.choice(ok)) if len(ok) else int(np.argmax(d))
+            self.offset = np.array([*(self.cands[j, :2] - p0[:2]), 0.0])
+            self.info = {"true_start": np.round(p0, 5).tolist(), "demo_point": np.round(self.cands[j], 5).tolist(),
+                         "dist": round(float(d[j]), 5), "in_range": bool(len(ok)), "n_in_range": int(len(ok))}
+        s = dict(state)
+        pos = s["obj_pos"].copy()
+        pos[self.i] += self.offset
+        s["obj_pos"] = pos
+        return s
+
+    def summary(self):
+        return dict(self.info or {}, kind="demo_point", objects=[self.obj], frames=self.frames,
+                    offset=None if self.offset is None else np.round(self.offset, 5).tolist())
