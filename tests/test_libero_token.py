@@ -317,6 +317,28 @@ def test_aug_sampling():                                              # 原片�
           f"取样分布 {sorted(counts.tolist())}")
 
 
+def test_eef_target_segments():                                       # --action_space eef_target：只换动作，观测与切分不变
+    from cerebel.actions import delta_targets, quat_to_mat, rot6d_to_mat
+    from cerebel.envs.libero.specs import ROBOT_BASE_POS
+    cfg, segments, _, _, _ = data()
+    cfg10 = Config(action_dim=10)
+    seg10, instr10, _ = load_segments(cfg10, "eef_target")
+    assert len(seg10) == len(segments)
+    for a, b in zip(segments, seg10):
+        assert (a["task"], a["demo"], a["start"], a["instr"]) == (b["task"], b["demo"], b["start"], b["instr"])
+        assert np.array_equal(a["obs"], b["obs"]) and b["action"].shape == (len(a["action"]), 10)
+        assert b["action"].dtype == np.float32 and np.array_equal(b["action"][:, 9], a["action"][:, 6])   # 夹爪原样
+    with h5py.File(cfg.states_path, "r") as f:                         # 逐帧按公式核对一条示教（含任务 3 的第二段）
+        for s in [x for x in seg10 if x["start"] > 0][:1] + seg10[:1]:
+            d = f[s["task"]][s["demo"]]
+            P, Rs, _ = delta_targets(d["eef_pos"][()], quat_to_mat(d["eef_quat"][()]), d["actions"][()])
+            sl = slice(s["start"], s["start"] + len(s["action"]))
+            assert np.allclose(s["action"][:, :3] + np.array(ROBOT_BASE_POS), P[sl], atol=1e-6)
+            assert max(np.abs(rot6d_to_mat(r) - R).max() for r, R in zip(s["action"][:, 3:9], Rs[sl])) < 1e-6
+    ds = LiberoGoalTokenDataset(cfg10, segments=seg10, instructions=instr10, action_space="eef_target")
+    assert ds[0]["action"].shape == (cfg10.horizon, 10) and ds.stats()["action"].shape[1] == 10
+
+
 if __name__ == "__main__":                                          # 不依赖 pytest 也能运行
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

@@ -26,6 +26,11 @@ JOINTS = [
     "wooden_cabinet_1_bottom_level",
     "flat_stove_1_button",              # 炉灶旋钮，弧度
 ]
+# 机器人基座 robot0_base 在世界系的位姿（米、xyzw）：每回合固定，与 LiberoGoalScene.state_spec 的 base_pos / base_quat 相同
+# （2026-12-19 用 data.xpos、model.body_pos、示教 model_file 三个来源核对；tests/test_protocols.py 检查与 state_spec 一致）。
+# 训练数据算基座系的动作标签时用它（训练数据不载入 LIBERO，拿不到 state_spec）。
+ROBOT_BASE_POS = (-0.66, 0.0, 0.912)
+ROBOT_BASE_QUAT = (0.0, 0.0, 0.0, 1.0)
 
 # 复合任务 3 的 BDDL 目标里只有 ['in', 碗, 上层抽屉区域]，没有 open 谓词。
 # "打开上层抽屉"这条拆出来的指令，仿照任务 0 的写法 ['open', 'wooden_cabinet_1_middle_region']，

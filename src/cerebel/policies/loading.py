@@ -1,4 +1,5 @@
-"""按 checkpoint 重建策略：build_policy（训练与评估共用，保证结构一致）、load_policy（载入 EMA 权重）。
+"""按 checkpoint 重建策略：build_policy（训练与评估共用，保证结构一致）、load_policy（载入 EMA 权重）、
+policy_action_spec（策略的动作空间：控制适配层据此换算）。
 
 由 scripts/train_libero.py、scripts/eval_libero.py 移来（2026-12 结构重构），运行入口不再互相 import。
 """
@@ -7,6 +8,7 @@ import types
 import torch
 
 from cerebel.config import Config
+from cerebel.control import EEF_TARGET_ACTIONS, LIBERO_OSC_ACTIONS
 from cerebel.obs.libero_goal import token_specs
 from cerebel.policies.diffusion import TransformerDiffusionPolicy
 
@@ -19,10 +21,17 @@ def build_policy(args, cfg):                                        # 按超参�
                                       num_infer_steps=args.infer_steps)
 
 
+def policy_action_spec(args):
+    """策略的动作空间（ControlSpec）。args 是训练时的超参数；旧 checkpoint 没有 action_space，就是 OSC_POSE 的增量动作。"""
+    space = getattr(args, "action_space", "eef_delta")
+    return {"eef_delta": LIBERO_OSC_ACTIONS, "eef_target": EEF_TARGET_ACTIONS}[space]
+
+
 def load_policy(path, dev):                                         # 按 checkpoint 里的超参数重建策略，载入 EMA 权重
     ck = torch.load(path, map_location="cpu", weights_only=False)
     a = types.SimpleNamespace(**ck["args"])                         # 训练时的全部超参数
-    cfg = Config(n_obs_steps=a.n_obs_steps, horizon=a.horizon, n_action_steps=a.n_action_steps)
+    cfg = Config(n_obs_steps=a.n_obs_steps, horizon=a.horizon, n_action_steps=a.n_action_steps,
+                 action_dim=policy_action_spec(a).dim)
     policy = build_policy(a, cfg)                                   # 与训练时完全相同的结构
     policy.load_state_dict(ck["ema"])                               # 归一化器的缓冲区随权重一起载入
     return policy.to(dev).eval(), a, cfg, ck

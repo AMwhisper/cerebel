@@ -35,7 +35,7 @@ import torch                                                        # 策略推�
 from cerebel.config import ROOT                                     # 路径
 from cerebel.data.libero_goal import load_segments, split_by_demo
 from cerebel.envs.libero.specs import COMPOSITE_TASK, SPLIT_INSTRUCTIONS
-from cerebel.policies.loading import load_policy                    # 按 checkpoint 重建策略（与训练相同的结构）、载入 EMA 权重
+from cerebel.policies.loading import load_policy, policy_action_spec   # 按 checkpoint 重建策略、载入 EMA 权重；策略的动作空间
 from cerebel.envs.libero import OBJECTS, LiberoGoalScene, instruction_specs  # 场景、物体顺序、指令表
 from cerebel.evaluation.diagnostics import (DEMO_DIST, DISPLACE_TRIES, NOISE_KINDS, NOISE_SALT,  # 诊断（默认关）
                                             DemoPointOffset, ObsPerturbation, choose_displacement,
@@ -198,6 +198,9 @@ def main():
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     policy, a, cfg, ck = load_policy(args.ckpt, dev)
+    policy_spec = policy_action_spec(a)                             # 旧 checkpoint 没有记录：OSC_POSE 的增量动作
+    if policy_spec.kind == "eef_target" and args.control != "absolute":
+        raise SystemExit("这个 checkpoint 输出末端目标位姿，要在绝对模式下评估：--control absolute")
     name = os.path.splitext(os.path.basename(args.ckpt))[0]
     noise_tag = f"_noise-{args.obs_noise}{args.noise_scale:g}" if args.obs_noise else ""
     if args.displace:
@@ -265,7 +268,8 @@ def main():
                     perturb = ObsPerturbation("offset", args.displace_scale, [args.displace_object], None,
                                               offset=[moved["offset"]])
             r = run_episode(scene, policy, start, fixtures, k, specs, instr_vecs[k], name_emb, cfg, args.max_steps,
-                            seed, dev, rec=rec, title=f"#{k} {spec['text']}", perturb=perturb, start_state=start_state)
+                            seed, dev, rec=rec, title=f"#{k} {spec['text']}", perturb=perturb, start_state=start_state,
+                            policy_spec=policy_spec)
             r.update(episode=ep, start=start_desc, seed=seed, fixtures="demo" if fixtures else "random")
             if perturb is not None:
                 r["obs_noise"] = perturb.summary()

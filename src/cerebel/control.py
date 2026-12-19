@@ -40,6 +40,9 @@ from cerebel.protocols import BASE, WORLD, ControlSpec, EefDelta, EefTarget, Pol
 # LIBERO-Goal 示教数据的动作空间（robosuite OSC_POSE 的默认配置：动作 1.0 = 5 厘米 / 0.5 弧度，20 Hz，取值范围 ±1）。
 # 现有的 checkpoint 没有记录动作空间，用它；以后训练时把动作空间存进 checkpoint。
 LIBERO_OSC_ACTIONS = ControlSpec(kind="eef_delta", dim=7, pos_scale=0.05, rot_scale=0.5, hz=20.0)
+# 末端目标位姿的动作空间（train_libero.py --action_space eef_target）：基座系 [位置 3（米）, 朝向 6D 6, 夹爪 1]。
+EEF_TARGET_ACTIONS = ControlSpec(kind="eef_target", dim=10, pos_scale=1.0, rot_scale=1.0, rot_frame=BASE, hz=20.0,
+                                 limit=float("inf"), rot_repr="rot6d")
 CANONICAL_GRIPPER = (-1.0, 1.0)   # EefDelta / EefTarget 的夹爪约定：-1 张开，+1 闭合
 
 

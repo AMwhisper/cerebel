@@ -22,7 +22,9 @@ from torch.utils.data import Dataset
 from cerebel.config import ROOT, Config
 from cerebel.obs.libero_goal import (MIN_RANGE, OBJECT_NAMES, RAW_KEYS, SITE_NAMES, build_obs, split_obs, token_obs,
                                      token_specs)   # 观测定义在 cerebel.obs（运行时与训练数据共用）
-from cerebel.envs.libero.specs import COMPOSITE_TASK, SPLIT_INSTRUCTIONS   # 任务常量定义在环境的对象表里，不载入 LIBERO
+from cerebel.envs.libero.specs import (COMPOSITE_TASK, ROBOT_BASE_POS, ROBOT_BASE_QUAT,  # 任务常量定义在环境的对象表里，
+                                       SPLIT_INSTRUCTIONS)                                   # 不载入 LIBERO
+from cerebel.actions import eef_target_labels                        # 末端目标位姿的动作标签（只依赖 numpy）
 
 TOP_DRAWER = 0          # fixture_qpos 的第 0 维是上层抽屉（顺序见 extract_states.py 的 JOINTS）
 EMBEDDINGS_PATH = ROOT / "data/cerebel/instruction_embeddings.pt"   # scripts/encode_instructions.py 的输出
@@ -78,12 +80,18 @@ class MinMaxNormalizer:
 # ======================================================================
 # 加载与组织
 # ======================================================================
-def load_segments(cfg: Config):
+def load_segments(cfg: Config, action_space="eef_delta"):
     """读取全部示教，返回原子片段列表和指令表。
 
-    每个片段：{"obs": [T,72], "action": [T,7], "instr": 指令编号, "task": 来源任务名, "demo": 示教名,
+    每个片段：{"obs": [T,72], "action": [T,7 或 10], "instr": 指令编号, "task": 来源任务名, "demo": 示教名,
               "start": 片段第一帧在示教中的帧号（任务 3 的第二段 = split_frame，其余为 0）}
+    action_space：
+      "eef_delta"（默认）：原始的增量动作（OSC_POSE，7 维）；
+      "eef_target"：每步控制器的目标位姿，基座系 [位置 3, 6D 6, 夹爪 1]（cerebel.actions.eef_target_labels，
+                    由实际末端位姿 eef_pos / eef_quat 与原始动作还原；scripts/verify_eef_targets.py 与 robosuite 核对过）。
+                    整条示教一起算再切分（"旋转全零沿用上一步目标"跨过任务 3 的切分点）；基座位姿取 specs.ROBOT_BASE_*。
     """
+    assert action_space in ("eef_delta", "eef_target"), action_space
     instructions, segments, split_info = [], [], []
 
     def instr_id(text):
@@ -97,7 +105,12 @@ def load_segments(cfg: Config):
             g = f[task]
             for dname in sorted(g.keys(), key=lambda s: int(s.split("_")[1])):
                 d = g[dname]
-                obs, act = build_obs(d), d["actions"][()].astype(np.float32)
+                obs = build_obs(d)
+                if action_space == "eef_delta":
+                    act = d["actions"][()].astype(np.float32)
+                else:                                          # 用 float64 的原始量算，最后才转 float32
+                    act = eef_target_labels(d["eef_pos"][()], d["eef_quat"][()], d["actions"][()],
+                                            ROBOT_BASE_POS, ROBOT_BASE_QUAT)[0].astype(np.float32)
 
                 if task != COMPOSITE_TASK:
                     segments.append(dict(obs=obs, action=act, instr=instr_id(g.attrs["language"]),
@@ -263,7 +276,7 @@ class LiberoGoalTokenDataset(Dataset):
 
         {"obs": {"objects": [To, 4, 9], "sites": [To, 7, 3], "fixture": [To, 4],
                  "proprio": [To, 11], "instruction": [To, 512]},
-         "action": [T, 7]}
+         "action": [T, 7]}            （action_space="eef_target" 时 [T, 10]，见 load_segments）
 
     全是原始量（未归一化）：归一化在策略内部完成，统计量由 stats() 提供给 policy.fit_normalizer。
     instruction 是该窗口所属指令的 CLIP 向量，在 To 帧上重复；窗口的指令编号在 self.window_instr。
@@ -283,9 +296,10 @@ class LiberoGoalTokenDataset(Dataset):
     """
 
     def __init__(self, cfg: Config, train=True, n_val_demos=2, seed=42, state_noise=0.0, object_names=False,
-                 segments=None, instructions=None, embeddings_path=EMBEDDINGS_PATH, aug_path=None):
+                 segments=None, instructions=None, embeddings_path=EMBEDDINGS_PATH, aug_path=None,
+                 action_space="eef_delta"):
         if segments is None:
-            segments, instructions, _ = load_segments(cfg)
+            segments, instructions, _ = load_segments(cfg, action_space)
         train_segs, val_segs = split_by_demo(segments, n_val_demos, seed)
         self.segments = train_segs if train else val_segs
         self.instructions = instructions                        # 全局指令表：编号 → 文本（训练/验证共用）

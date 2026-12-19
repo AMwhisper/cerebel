@@ -26,7 +26,7 @@ from cerebel.config import Config                                   # 数据路�
 from cerebel.data.libero_goal import LiberoGoalTokenDataset, load_segments  # 数据集
 from cerebel.obs.libero_goal import OBJECT_NAMES, SITE_NAMES      # 元素名字
 from cerebel.policies.diffusion import EMA                          # 权重的滑动平均
-from cerebel.policies.loading import build_policy                   # 按超参数构建策略（评估时用同一个函数）
+from cerebel.policies.loading import build_policy, policy_action_spec   # 按超参数构建策略（评估时用同一个函数）、动作空间
 
 
 def cosine_lr(step, total, warmup):                                 # 线性 warm-up，然后余弦衰减
@@ -88,6 +88,7 @@ def main():                                                         # 入口
     ap.add_argument("--amp", action="store_true")                   # GPU 上用 bf16 autocast
     ap.add_argument("--max_steps", type=int, default=0)             # >0：训练到这么多步就停（冒烟 / 核对用）
     ap.add_argument("--loss_trace", default=None)                   # 核对用：逐步 loss 与归一化缓冲区写成 JSON 行
+    ap.add_argument("--action_space", default="eef_delta", choices=("eef_delta", "eef_target"))  # 动作标签：增量（默认）/ 基座系目标位姿
     args = ap.parse_args()                                          # 解析
     if os.path.exists(os.path.join(args.out, "latest.pt")):         # 不覆盖已有实验的结果
         raise SystemExit(f"{args.out} 里已有 checkpoint，请换一个 --out")
@@ -95,8 +96,10 @@ def main():                                                         # 入口
     torch.manual_seed(args.seed); np.random.seed(args.seed)         # 固定随机种子
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")  # 设备
 
-    cfg = Config(n_obs_steps=args.n_obs_steps, horizon=args.horizon, n_action_steps=args.n_action_steps)  # 时间窗口
-    segments, instructions, _ = load_segments(cfg)                  # 只读一次数据，训练/验证共用
+    act_spec = policy_action_spec(args)                             # 动作空间（eef_delta：7 维；eef_target：10 维）
+    cfg = Config(n_obs_steps=args.n_obs_steps, horizon=args.horizon, n_action_steps=args.n_action_steps,
+                 action_dim=act_spec.dim)                           # 时间窗口
+    segments, instructions, _ = load_segments(cfg, args.action_space)   # 只读一次数据，训练/验证共用
     kw = dict(n_val_demos=args.n_val_demos, seed=args.split_seed, object_names=args.object_names,
               segments=segments, instructions=instructions)
     train_ds = LiberoGoalTokenDataset(cfg, train=True, state_noise=args.state_noise, aug_path=args.aug, **kw)  # 训练集（可加噪声、增强）
@@ -114,7 +117,9 @@ def main():                                                         # 入口
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: cosine_lr(s, total, args.warmup))  # 学习率
     meta = {"instructions": list(instructions),                     # 指令表：编号 → 文本
             "instruction_embeddings": train_ds.instr_emb,           # [n_instr, 512]，与指令表顺序一致
-            "embedding_model": train_ds.embedding_model}            # 用哪个 CLIP 模型编码的
+            "embedding_model": train_ds.embedding_model,            # 用哪个 CLIP 模型编码的
+            "action_space": {"kind": act_spec.kind, "dim": act_spec.dim, "frame": act_spec.rot_frame,   # 动作空间与坐标系
+                             "rot_repr": act_spec.rot_repr}}
     if args.object_names:                                           # 名字向量也存下来，评估时原样拼进元素
         meta["element_names"] = {"objects": list(OBJECT_NAMES), "sites": list(SITE_NAMES)}
         meta["name_embeddings"] = train_ds.name_emb                 # {"objects": [4, 512], "sites": [7, 512]}
