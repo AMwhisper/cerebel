@@ -13,6 +13,8 @@
     ph.grasped(object_name)     robosuite 的抓取判断：夹爪两侧指垫都接触到这个物体
     ph.contacts_of(object_name) 与这个自由物体接触的其他刚体（按根刚体名：table、设施的 *_main、robot0_base、别的物体）
     ph.translate_object(name, dpos)  把自由物体平移 dpos（世界系，米），速度清零并 forward（诊断用：真实挪动物体）
+    ph.arm_controller()         机械臂的控制器对象（robosuite 的 OSC；核对动作标签用，读它的 goal_pos / goal_ori）
+    ph.eef_rot_offset()         C = R_hand^T · R_site：State 里 eef_quat（手部刚体）到控制器跟踪的 grip site 的固定旋转
 每次访问都重新取仿真：scene.reset 的 hard_reset 会重建仿真，不能长期持有旧的 sim。
 """
 
@@ -96,3 +98,16 @@ class LiberoPhysics:
         d.qpos[a:a + 3] += dpos
         d.qvel[v:v + 6] = 0.0
         self.forward()
+
+    def arm_controller(self):
+        """机械臂的控制器（robosuite OSC）。每次 robot.reset 都会按配置重建，不要长期持有。"""
+        return self._env.robots[0].controller
+
+    def eef_rot_offset(self):
+        """C = R_hand^T · R_site（3×3）：State 的 eef_quat 是手部刚体（robot_model.eef_name）的朝向，控制器跟踪的是
+        grip site（controller.eef_name）的朝向，两者在同一个刚体链上，只差一个固定旋转：R_site = R_hand · C。"""
+        import numpy as np
+        rob, m, d = self._env.robots[0], self.model, self.data
+        Rh = np.array(d.body_xmat[m.body_name2id(rob.robot_model.eef_name)]).reshape(3, 3)
+        Rs = np.array(d.site_xmat[m.site_name2id(rob.controller.eef_name)]).reshape(3, 3)
+        return Rh.T @ Rs
