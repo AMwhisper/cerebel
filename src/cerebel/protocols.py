@@ -60,6 +60,7 @@ class ControlSpec:
     rot_frame: str = WORLD    # 朝向增量所在的坐标系（在该坐标系里左乘）
     gripper: tuple = (-1.0, 1.0)   # （张开，闭合）对应的命令值
     hz: float = 20.0          # 控制频率
+    limit: float = 1.0        # 命令每一维的取值范围 [-limit, limit]；超出的部分由环境截断（robosuite 的 OSC 就是这样）
 
 
 # ======================================================================

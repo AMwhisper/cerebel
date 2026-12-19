@@ -32,6 +32,7 @@ from run_chain import REGIONS_PATH                                  # 同目录�
 from run_upper import Eyes                                          # 同目录：上层的眼睛（渲染、缓存最近几帧）
 from cerebel.envs.libero import LiberoGoalScene, instruction_specs
 from cerebel.envs.render import VideoRecorder
+from cerebel.control import LIBERO_OSC_ACTIONS, ControlAdapter
 from cerebel.runtime import MAX_INSTR_STEPS, TICK_EVERY, Cerebel, Repositioner, StallDetector, run_episode
 from cerebel.upper import LLMPlanner, OpenAIClient
 
@@ -208,7 +209,8 @@ def main():
     regions = json.load(open(args.regions))["instructions"]
     scene = LiberoGoalScene(args.task_id, horizon=args.horizon)      # 调大步数上限（每次 reset 都设上）
     sp = scene.control_spec                                         # 动作 1.0 对应多少米 / 弧度
-    repositioner = None if args.no_reposition else Repositioner(pos_scale=sp.pos_scale, rot_scale=sp.rot_scale)
+    repositioner = None if args.no_reposition else Repositioner()
+    adapter = ControlAdapter(LIBERO_OSC_ACTIONS, sp)                # 策略动作与移位的末端增量 → 环境控制命令
     client = OpenAIClient(args.model, args.effort)
     cams = tuple(args.cams.split(","))
     viewer = Viewer(not args.no_show, args.show_size)
@@ -308,7 +310,7 @@ def main():
         t0 = time.time()
         print(f"  （执行中，Ctrl+C 中断）", flush=True)
         try:
-            r = run_episode(planner, mid, goal, state, seed, env_step, tick_every=TICK_EVERY,
+            r = run_episode(planner, mid, goal, state, seed, env_step, adapter=adapter, tick_every=TICK_EVERY,
                             max_total_steps=args.max_goal_steps, on_step=on_step)
             finish, steps = r["finish"], r["steps"]
         except KeyboardInterrupt:
@@ -331,7 +333,8 @@ def main():
         with open(log_path, "a") as f:                              # 每个目标一行，随时可以中途查看
             f.write(json.dumps({"time": time.strftime("%H:%M:%S"), "goal": text, "goal_sent": goal, "finish": finish,
                                 "why": why, "steps": steps, "seed": seed, "trace": planner.trace,
-                                "calls": planner.calls, "cost_usd": round(cost, 4), "video": video},
+                                "calls": planner.calls, "control": adapter.pop_stats(), "cost_usd": round(cost, 4),
+                                "video": video},
                                ensure_ascii=False) + "\n")
 
     viewer.close()

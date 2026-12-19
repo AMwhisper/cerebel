@@ -110,7 +110,7 @@ class LiberoGoalScene:
         assert np.allclose(ctrl.input_max, 1) and np.allclose(ctrl.input_min, -1) and np.allclose(ctrl.output_min, -ctrl.output_max)
         assert np.allclose(ctrl.output_max[:3], ctrl.output_max[0]) and np.allclose(ctrl.output_max[3:6], ctrl.output_max[3])
         return ControlSpec(kind="eef_delta", dim=int(e.action_dim), pos_scale=float(ctrl.output_max[0]),
-                           rot_scale=float(ctrl.output_max[3]), hz=float(e.control_freq))
+                           rot_scale=float(ctrl.output_max[3]), hz=float(e.control_freq), limit=float(ctrl.input_max[0]))
 
     @property
     def physics(self):

@@ -34,6 +34,7 @@ from run_chain import CHAINS, REGIONS_PATH, episode_key             # 同目录�
 from c3_world import HIGH_Z                                         # 同目录：酒瓶高于它算在酒架上
 from cerebel.envs.libero import JOINTS, OBJECTS, LiberoGoalScene, instruction_specs
 from cerebel.envs.render import VideoRecorder
+from cerebel.control import LIBERO_OSC_ACTIONS, ControlAdapter
 from cerebel.runtime import MAX_INSTR_STEPS, TICK_EVERY, Cerebel, Repositioner, StallDetector, run_episode
 from cerebel.upper import LLMPlanner, OpenAIClient, ScriptedClient
 from cerebel.upper.planner import SYSTEM_PROMPTS
@@ -184,7 +185,8 @@ def main():
         final_goals, default_goal = [goal_of[t] for t in plan], DEFAULT_GOALS[args.chain]
     goal = args.goal or default_goal
     sp = scene.control_spec                                         # 动作 1.0 对应多少米 / 弧度
-    repositioner = Repositioner(pos_scale=sp.pos_scale, rot_scale=sp.rot_scale) if args.reposition else None
+    repositioner = Repositioner() if args.reposition else None
+    adapter = ControlAdapter(LIBERO_OSC_ACTIONS, sp)                # 策略动作与移位的末端增量 → 环境控制命令
     max_total = 1000 - scene.settle_steps                           # LIBERO 环境 1000 步上限（含落稳的 10 步）
     client = OpenAIClient(args.model, args.effort) if args.client == "openai" else ScriptedClient(plan)
     cams = tuple(args.cams.split(","))
@@ -230,7 +232,7 @@ def main():
             for _ in range(HOLD if (ev is not None or new) else 1):
                 rec.capture(lines, highlight=ev is not None or bool(new))
 
-        r = run_episode(planner, mid, goal, state, seed, scene.step, tick_every=TICK_EVERY,
+        r = run_episode(planner, mid, goal, state, seed, scene.step, adapter=adapter, tick_every=TICK_EVERY,
                         max_total_steps=max_total, on_step=on_step)
         success = all(scene.check(g) for g in final_goals)
         st = mid.state                                              # 结束状态（只读）
@@ -245,6 +247,7 @@ def main():
         e = {"episode": ep, "seed": seed, "start": f"init_states[{ep % len(scene.init_states)}]",
              "success": bool(success), "finish": r["finish"], "steps": r["steps"], "events": r["events"],
              "commands": r["commands"], "trace": planner.trace, "calls": planner.calls,
+             "control": adapter.pop_stats(),                        # 适配层统计：命令数、超出 ±1 的命令数、最大绝对值
              "tokens": {"input": tok_in, "output": tok_out, "reasoning": tok_think},
              "cost_usd": round(tok_in / 1e6 * args.price_in + tok_out / 1e6 * args.price_out, 4),
              "state_success": all(state_preds),

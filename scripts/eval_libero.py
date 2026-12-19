@@ -31,6 +31,8 @@ from cerebel.config import ROOT, Config                             # 路径与�
 from cerebel.data.libero_goal import COMPOSITE_TASK, SPLIT_INSTRUCTIONS, load_segments, split_by_demo
 from cerebel.envs.libero import LiberoGoalScene, instruction_specs  # 场景、指令表
 from cerebel.obs.libero_goal import ObsHistory                      # 观测历史（与训练数据同一条路径）
+from cerebel.control import LIBERO_OSC_ACTIONS, ControlAdapter      # 策略动作 → 环境控制命令
+from cerebel.protocols import PolicyAction
 from cerebel.envs.render import VideoRecorder                       # 录视频
 
 RAW_DIR = ROOT / "data/LIBERO-datasets/libero_goal"                 # 原始示教（含 states）
@@ -94,6 +96,7 @@ def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, c
     返回 {success, steps, achieved, unavailable, goal_true_at_start}。"""
     goal = specs[k]["goal"]
     state = scene.reset(start, seed=seed, fixtures=fixtures)        # env.reset → [示教的设施位姿] → 起始状态 → 10 步不动
+    adapter = ControlAdapter(LIBERO_OSC_ACTIONS, scene.control_spec)  # 与环境相同时原样透传
     gen = torch.Generator(device=dev).manual_seed(seed)             # 扩散采样的随机数
     before = [scene.try_check(s["goal"]) for s in specs]            # 11 条指令的谓词：True / False / None（不可用）
     hist = ObsHistory(state, cfg.n_obs_steps)                       # 第一帧填满历史
@@ -110,7 +113,8 @@ def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, c
         obs = {m: v[None].to(dev) for m, v in hist.obs(instr_vec, name_emb, cfg).items()}  # 加 batch 维
         actions = policy.predict_action(obs, generator=gen)["action"][0].cpu().numpy()      # (Ta, 7)
         for act in actions:                                         # 执行前 Ta 步
-            hist.push(scene.step(act))
+            state = scene.step(adapter(PolicyAction(act), state))
+            hist.push(state)
             steps += 1
             success = scene.check(goal)                             # 每一步后检查完成谓词
             capture()
@@ -123,7 +127,7 @@ def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, c
     return {"success": bool(success), "steps": steps,
             "achieved": [j for j in range(len(specs)) if before[j] is False and after[j] is True],
             "unavailable": [j for j in range(len(specs)) if before[j] is None or after[j] is None],
-            "goal_true_at_start": bool(before[k])}
+            "goal_true_at_start": bool(before[k]), "control": adapter.pop_stats()}
 
 
 def main():

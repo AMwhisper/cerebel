@@ -18,6 +18,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(__file__))
 
 from cerebel.envs.libero import JOINTS, OBJECTS, SITES, LiberoGoalScene, instruction_specs, task_id_by_name  # noqa: E402
+from cerebel.control import LIBERO_OSC_ACTIONS  # noqa: E402
 from cerebel.protocols import ControlSpec, Scene, StateSpec  # noqa: E402
 
 TASK = "open_the_middle_drawer_of_the_cabinet"
@@ -52,7 +53,8 @@ def test_members_and_specs():
     assert len(sp.base_pos) == 3 and abs(np.linalg.norm(sp.base_quat) - 1) < 1e-9
     cs = s.control_spec
     assert isinstance(cs, ControlSpec)
-    assert (cs.kind, cs.dim, cs.pos_scale, cs.rot_scale, cs.hz) == ("eef_delta", 7, 0.05, 0.5, 20.0), cs
+    assert (cs.kind, cs.dim, cs.pos_scale, cs.rot_scale, cs.hz, cs.limit) == ("eef_delta", 7, 0.05, 0.5, 20.0, 1.0), cs
+    assert cs == LIBERO_OSC_ACTIONS                     # 与策略的动作空间完全相同：适配层走透传（同一个数组）
     assert s.cameras == ("agentview", "robot0_eye_in_hand") and isinstance(s.capabilities, dict)
 
 

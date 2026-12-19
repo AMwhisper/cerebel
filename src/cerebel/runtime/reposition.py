@@ -2,6 +2,8 @@
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from cerebel.protocols import EefDelta
+
 
 def angle_between(q1, q2):
     """两个 xyzw 四元数之间的夹角（弧度）。"""
@@ -9,7 +11,7 @@ def angle_between(q1, q2):
 
 
 class Repositioner:
-    """把末端移到一条指令的起始区域：固定的 OSC 增量动作，不学习。夹爪始终张开。
+    """把末端移到一条指令的起始区域：固定的末端增量动作，不学习。夹爪始终张开。
 
       lift     末端升到 max(当前高度, 目标高度)，水平位置不动
       move_xy  水平移到目标的 xy，高度不变
@@ -19,20 +21,19 @@ class Repositioner:
     已知局限：OSC 只控制末端、不控制关节构型。从手伸得很远的姿态（如"打开中层抽屉"结束时）往回收，
     可能把肘关节拉直到限位（奇异位形）而卡住，到不了起始区域；结果里记录移位后的距离（见 CLAUDE.md）。
     每步的位置增量 = 误差（模长最多 max_speed 米），旋转增量 = 轴角误差（最多 max_rot 弧度，世界坐标系左乘，
-    与 robosuite OSC 的 set_goal_orientation 一致），再按 OSC 的动作尺度换算：动作 1.0 对应 pos_scale 米 / rot_scale 弧度。
+    与 robosuite OSC 的 set_goal_orientation 一致），输出 EefDelta（米 / 弧度）；
+    换算成环境的控制命令（OSC：动作 1.0 对应多少米 / 弧度）由控制适配层做（cerebel.control）。
     状态里的 eef_quat 与目标朝向来自同一个量（robot0_eef_quat），它与 OSC 控制的坐标系之间的固定偏差在相对旋转里抵消。
     """
     PHASES = ("lift", "move_xy", "lower", "rotate")
 
-    def __init__(self, pos_scale, rot_scale, max_speed=0.05, max_rot=0.5, pos_tol=0.005,
-                 ang_tol=np.radians(2.0), max_phase_steps=60):
-        self.pos_scale, self.rot_scale = pos_scale, rot_scale
+    def __init__(self, max_speed=0.05, max_rot=0.5, pos_tol=0.005, ang_tol=np.radians(2.0), max_phase_steps=60):
         self.max_speed, self.max_rot, self.pos_tol, self.ang_tol = max_speed, max_rot, pos_tol, ang_tol
         self.max_phase_steps = max_phase_steps
 
     def params(self):
         return {k: float(getattr(self, k)) for k in
-                ("pos_scale", "rot_scale", "max_speed", "max_rot", "pos_tol", "ang_tol", "max_phase_steps")}
+                ("max_speed", "max_rot", "pos_tol", "ang_tol", "max_phase_steps")}
 
     def start(self, state, target_pos, target_quat):
         """开始移位。返回 False 表示已经在目标处（不需要动作）。"""
@@ -71,7 +72,7 @@ class Repositioner:
         return self.phase >= len(self.PHASES)
 
     def action(self, state):
-        """当前相的 7 维 OSC 动作：[Δ位置 3, Δ朝向（轴角）3, 夹爪 -1（张开）]。"""
+        """当前相的末端增量 EefDelta：Δ位置（米）、Δ朝向（轴角，弧度，世界系左乘）、夹爪 -1（张开）。"""
         g, gq = self._goal()
         dp = g - state["eef_pos"]
         n = np.linalg.norm(dp)
@@ -79,7 +80,7 @@ class Repositioner:
         dr = (Rotation.from_quat(gq) * Rotation.from_quat(state["eef_quat"]).inv()).as_rotvec()
         a = np.linalg.norm(dr)
         dr = dr if a <= self.max_rot else dr * self.max_rot / a
-        return np.r_[dp / self.pos_scale, dr / self.rot_scale, -1.0]
+        return EefDelta(dpos=dp, drot=dr, gripper=-1.0)
 
     def update(self, state):
         """执行一步之后调用：计数，必要时进入下一相；全部完成时返回 True。"""

@@ -69,6 +69,7 @@ from cerebel.envs.libero import JOINTS, OBJECTS, OPEN_TOP_DRAWER, LiberoGoalScen
 from cerebel.envs.libero import probes                              # 评估方的接触、抓取、路线几何（只读仿真）
 from cerebel.envs.render import VideoRecorder
 from route_metrics import first_contacts                            # 同目录：接触记录的整理
+from cerebel.control import LIBERO_OSC_ACTIONS, ControlAdapter     # 策略动作 → 环境控制命令
 from cerebel.runtime import (MAX_INSTR_STEPS, REGION_K, REGION_MIN, STALL_DIST, STALL_WINDOW, TICK_EVERY, Cerebel,
                              Repositioner, ScriptedPlanner, StallDetector, run_episode)
 
@@ -260,7 +261,9 @@ def main():
         task, final_goals = f"{args.chain}: " + " -> ".join(t for t, _ in plan), [goal_of[t] for t, _ in plan]
     monitor = plan[1][1]                                            # 阶段 2 的前置条件（只有任务 3 有）：逐步记录它何时变假
     sp = scene.control_spec                                         # 动作 1.0 对应多少米 / 弧度（从控制器读，见 LiberoGoalScene）
-    repositioner = Repositioner(pos_scale=sp.pos_scale, rot_scale=sp.rot_scale) if args.reposition else None
+    repositioner = Repositioner() if args.reposition else None
+    repo_params = {"pos_scale": sp.pos_scale, "rot_scale": sp.rot_scale, **repositioner.params()} if repositioner else None
+    adapter = ControlAdapter(LIBERO_OSC_ACTIONS, sp)                # 动作 1.0 = 5 厘米 / 0.5 弧度；与环境相同时原样透传
     max_total = 1000 - scene.settle_steps                           # LIBERO 环境 1000 步上限（含落稳的 10 步）
     assert len(plan) * args.max_steps + (4 * repositioner.max_phase_steps if repositioner else 0) <= max_total
 
@@ -289,7 +292,7 @@ def main():
     print(f"任务：{task}；场景 {scene.task.name}；计划 {plan}；最终目标 {final_goals}")
     print(f"stalled：{args.on_stall}；timeout：{args.on_timeout}；前置条件：{'每 %d 步检查，最多插入 %d 次' % (args.tick_every, args.max_inserts) if args.preconditions else '不检查'}；"
           f"起始区域：阈值 max({REGION_K:g} × rms 半径, {REGION_MIN * 100:g} 厘米)，"
-          f"{'移位 ' + json.dumps(repositioner.params()) if repositioner else '只记录、不移位'}；"
+          f"{'移位 ' + json.dumps(repo_params) if repositioner else '只记录、不移位'}；"
           f"停滞检测 W={args.stall_window} 步、D={args.stall_dist * 100:g} 厘米；单条指令上限 {args.max_steps} 步；"
           f"done 消抖 {args.done_hold} 步；{'诊断：放碗时旋钮置 0；' if args.zero_knob else ''}"
           f"{'诊断：没动过的关节换成训练值；' if args.reset_unmoved else ''}"
@@ -381,7 +384,7 @@ def main():
             for _ in range(HOLD if hold else 1):                    # 事件或上层命令：停留 0.5 秒并加红框
                 rec.capture(lines, highlight=hold)
 
-        r = run_episode(planner, mid, task, state, seed, env_step, tick_every=args.tick_every,
+        r = run_episode(planner, mid, task, state, seed, env_step, adapter=adapter, tick_every=args.tick_every,
                         max_total_steps=max_total, on_step=on_step)
         success = all(scene.check(g) for g in final_goals)
         for _ in range(rec.fps):                                    # 结尾停留 1 秒
@@ -390,6 +393,7 @@ def main():
         e = {"episode": ep, "seed": seed, "start": f"init_states[{ep % len(scene.init_states)}]",
              "success": bool(success), "finish": r["finish"], "steps": r["steps"], "events": r["events"],
              "commands": r["commands"], "trace": planner.trace, "start_checks": mid.start_checks,
+             "control": adapter.pop_stats(),                        # 适配层统计：命令数、超出 ±1 的命令数、最大绝对值
              "first_goal_after_reposition": mon["first_after_repo"], "stage1_first_true": mon["first_true1"],
              "end": {"predicates": {t: bool(scene.check(goal_of[t])) for t, _ in plan},
                      "eef_pos": np.round(mid.state["eef_pos"], 4).tolist()}}
@@ -597,7 +601,7 @@ def main():
               "task": task, "scene_task": scene.task.name, "plan": plan, "restore": RESTORE, "final_goals": final_goals,
               "start_region": {"path": args.regions, "k": REGION_K, "min": REGION_MIN,
                                "thresholds": {t: max(REGION_K * regions[t]["rms_radius"], REGION_MIN) for t, _ in plan}},
-              "repositioner": repositioner.params() if repositioner else None, "reposition_summary": repo_summary,
+              "repositioner": repo_params, "reposition_summary": repo_summary,
               "success_rate": p, "successes": k, "n": n, "stderr": float(np.sqrt(p * (1 - p) / n)), "stages": stage_res,
               "first_goal_lost_after_stage2": lost1, "stalls": {"events": n_stalls, "episodes": stall_eps},
               "reset_unmoved": unmoved, "reset_unmoved_objects": unmoved_objs, "compare": compare, "episodes": episodes}

@@ -3,7 +3,17 @@ import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
 
+from cerebel.control import ControlAdapter
+from cerebel.protocols import ControlSpec
 from cerebel.runtime import Cerebel, Repositioner, ScriptedPlanner, StallDetector, run_episode
+
+SPEC = ControlSpec(kind="eef_delta", dim=7, pos_scale=0.05, rot_scale=0.5)   # 假环境：与 LIBERO 的 OSC 相同的尺度
+ADAPT = ControlAdapter(SPEC, SPEC)                  # 策略动作原样透传；移位的末端增量按 5 厘米 / 0.5 弧度换算
+
+
+def run(*args, **kw):                               # 自检里的回合都经过同一个控制适配层
+    return run_episode(*args, adapter=ADAPT, **kw)
+
 
 # 自检：用一个假的"环境 + 策略"检查事件、交接与上层逻辑，不需要 LIBERO 和 checkpoint。
 from cerebel.config import Config
@@ -44,7 +54,7 @@ def env_step(a):                                    # "a" 阶段每步前进 1 �
     x["n"] += mid.instruction == "a"
     return state(0.001 * x["n"])
 
-out = run_episode(ScriptedPlanner({"task": ["a", "b"]}, on_stall="retry"), mid, "task", state(0), 0, env_step)
+out = run(ScriptedPlanner({"task": ["a", "b"]}, on_stall="retry"), mid, "task", state(0), 0, env_step)
 assert summary(out) == [("done", "a", 11, 11, 0), ("stalled", "b", 31, 20, 0), ("stalled", "b", 51, 40, 1)], summary(out)
 assert out["finish"] == "stalled"
 assert pol.calls == 2 + 3 + 3, pol.calls            # a：2 块（丢弃第 2 块剩下的 5 步）；b：20 步 3 块，重新下达后再 3 块
@@ -54,7 +64,7 @@ assert len(mid.hist.frames) == cfg.n_obs_steps
 x["n"], pol = 0, FakePolicy()
 mid = Cerebel(pol, cfg, encode=enc.__getitem__, is_done=lambda t: done_at[t](), max_instr_steps=50,
               stall=StallDetector(window=20, dist=0.01))
-out = run_episode(ScriptedPlanner({"task": ["a", "b"]}), mid, "task", state(0), 0, env_step)
+out = run(ScriptedPlanner({"task": ["a", "b"]}), mid, "task", state(0), 0, env_step)
 assert summary(out) == [("done", "a", 11, 11, 0), ("stalled", "b", 31, 20, 0), ("stalled", "b", 51, 40, 0),
                         ("timeout", "b", 61, 50, 0)], summary(out)
 assert pol.calls == 2 + 7, pol.calls                # b：50 步连续执行 = 7 块，stalled 没有清空队列
@@ -80,7 +90,7 @@ mk_mid = lambda: Cerebel(FakePolicy(), cfg, encode=enc.__getitem__, is_done=lamb
 mk_planner = lambda: ScriptedPlanner({"task": [("a", None), ("b", DOOR)]}, check=lambda p: w["door"],
                                      restore=[(DOOR, "a")], max_inserts=2)
 mid, planner = mk_mid(), mk_planner()
-out = run_episode(planner, mid, "task", state(0), 0, env_step2, tick_every=4)
+out = run(planner, mid, "task", state(0), 0, env_step2, tick_every=4)
 # 第 5 步 a 完成 → b；第 12 步（b 的第 7 步）门被关，第 12 步正好是 tick → 插入 a；第 17 步 a 完成 → 回到 b（第 7 步）；b 再走 23 步
 assert summary(out) == [("done", "a", 5, 5, 0), ("done", "a", 17, 5, 0), ("done", "b", 40, 30, 0)], summary(out)
 assert [(c["step"], c["kind"], c["instruction"], c["mode"]) for c in out["commands"]] == [
@@ -91,7 +101,7 @@ assert out["finish"] == "plan_complete" and planner.inserts == 1
 # 5. 最多插入 2 次：门在 b 的第 7、14、21 步各被关一次 → 前两次插入 a，第三次只记录；之后门一直关着，b 照常执行到完成
 w.update(door=False, a=0, b=0, close_at={7, 14, 21})
 mid, planner = mk_mid(), mk_planner()
-out = run_episode(planner, mid, "task", state(0), 0, env_step2, tick_every=4)
+out = run(planner, mid, "task", state(0), 0, env_step2, tick_every=4)
 pf = [t for t in planner.trace if t["what"] == "precondition_false"]
 assert planner.inserts == 2 and [t["inserted"] for t in pf[:2]] == ["a", "a"] and all(t["inserted"] is None for t in pf[2:])
 assert out["finish"] == "plan_complete" and out["events"][-1]["instr_step"] == 30
@@ -105,14 +115,14 @@ def moving(a):
     x["n"] += 1
     return state(0.001 * x["n"])
 
-out = run_episode(ScriptedPlanner({"task": ["a"]}), mid, "task", state(0), 0, moving)
+out = run(ScriptedPlanner({"task": ["a"]}), mid, "task", state(0), 0, moving)
 assert [(e["kind"], e["step"]) for e in out["events"]] == [("timeout", 30)] and out["finish"] == "timeout"
 # 6b. on_timeout="reissue"：第一次 timeout 后以 new 模式重新下达同一条（步数从 0 计），第二次 timeout 才结束；
 #     a 完成后计数清零，b 也能重下一次
 x["n"] = 0
 mid = Cerebel(FakePolicy(), cfg, encode=enc.__getitem__, is_done=lambda t: False, max_instr_steps=30,
               stall=StallDetector(window=20, dist=0.01))
-out = run_episode(ScriptedPlanner({"task": ["a"]}, on_timeout="reissue"), mid, "task", state(0), 0, moving)
+out = run(ScriptedPlanner({"task": ["a"]}, on_timeout="reissue"), mid, "task", state(0), 0, moving)
 assert [(e["kind"], e["step"], e["instr_step"]) for e in out["events"]] == [("timeout", 30, 30), ("timeout", 60, 30)]
 assert [(c["step"], c["kind"], c["mode"], c["reason"]) for c in out["commands"]] == [
     (0, "instruct", "new", ""), (30, "instruct", "new", "reissue"), (60, "finish", "new", "timeout")], out["commands"]
@@ -120,7 +130,7 @@ x["n"] = 0
 done_a = {"a": lambda: x["n"] >= 40, "b": lambda: False}          # a 第一次超时（第 30 步），重下后第 40 步完成
 mid = Cerebel(FakePolicy(), cfg, encode=enc.__getitem__, is_done=lambda t: done_a[t](), max_instr_steps=30,
               stall=StallDetector(window=20, dist=0.01))
-out = run_episode(ScriptedPlanner({"task": ["a", "b"]}, on_timeout="reissue"), mid, "task", state(0), 0, moving)
+out = run(ScriptedPlanner({"task": ["a", "b"]}, on_timeout="reissue"), mid, "task", state(0), 0, moving)
 assert [(e["kind"], e["instruction"], e["step"]) for e in out["events"]] == [
     ("timeout", "a", 30), ("done", "a", 40), ("timeout", "b", 70), ("timeout", "b", 100)], out["events"]
 assert out["finish"] == "timeout"
@@ -146,8 +156,8 @@ def kin_step(act):
 
 is_done2 = {"a": lambda: kin["p"][0] >= 0.2 - 1e-9, "b": lambda: mid.instr_step >= 5}
 mid = Cerebel(FakePolicy(), cfg, encode=enc.__getitem__, is_done=lambda t: is_done2[t](), start_regions=regions,
-              repositioner=Repositioner(0.05, 0.5), stall=StallDetector(window=1000))
-out = run_episode(ScriptedPlanner({"task": ["a", "b"]}), mid, "task", kstate(), 0, kin_step)
+              repositioner=Repositioner(), stall=StallDetector(window=1000))
+out = run(ScriptedPlanner({"task": ["a", "b"]}), mid, "task", kstate(), 0, kin_step)
 kinds = [(e["kind"], e["instruction"], e["instr_step"]) for e in out["events"]]
 assert kinds == [("done", "a", 10), ("reposition", "b", 0), ("done", "b", 5)], kinds
 rp_ev = out["events"][1]["info"]
@@ -158,8 +168,8 @@ assert out["events"][2]["step"] == out["events"][1]["step"] + 5           # 移�
 kin.update(p=np.array([-0.2, 0.1, 1.2]), q=Rotation.from_quat(regions["b"]["quat_mean_xyzw"]))
 is_done2["a"] = lambda: True
 mid = Cerebel(FakePolicy(), cfg, encode=enc.__getitem__, is_done=lambda t: is_done2[t](), start_regions=regions,
-              repositioner=Repositioner(0.05, 0.5), stall=StallDetector(window=1000))
-out = run_episode(ScriptedPlanner({"task": ["a", "b"]}), mid, "task", kstate(), 0, kin_step)
+              repositioner=Repositioner(), stall=StallDetector(window=1000))
+out = run(ScriptedPlanner({"task": ["a", "b"]}), mid, "task", kstate(), 0, kin_step)
 assert [e["kind"] for e in out["events"]] == ["done", "done"] and not mid.start_checks[0]["outside"]
 
 # 8. done 消抖：a 的完成谓词在第 11 步成立、第 12 步变假（物体晃了一下）、第 13 步起一直成立。
@@ -169,7 +179,7 @@ for hold, expect in ((1, 11), (3, 15)):
     x["n"] = 0
     mid = Cerebel(FakePolicy(), cfg, encode=enc.__getitem__, is_done=lambda t: flicker(x["n"]), done_hold=hold,
                   stall=StallDetector(window=1000))
-    out = run_episode(ScriptedPlanner({"task": ["a"]}), mid, "task", state(0), 0, moving)
+    out = run(ScriptedPlanner({"task": ["a"]}), mid, "task", state(0), 0, moving)
     assert [(e["kind"], e["step"]) for e in out["events"]] == [("done", expect)], (hold, out["events"])
 
 # 9. 观测变换只改变策略看到的观测：b 执行时把旋钮（fixture 第 4 维）置 0；完成判断用的仍是真实状态
@@ -195,7 +205,7 @@ spy = SpyPolicy()
 x["n"] = 0
 mid = Cerebel(spy, cfg, encode=enc.__getitem__, stall=StallDetector(window=1000), obs_transform=zero_knob,
               is_done=lambda t: (seen_true.append(float(mid.state["fixture_qpos"][3])) or True) and x["n"] >= 10)
-out = run_episode(ScriptedPlanner({"task": ["a", "b"]}), mid, "task", state(0, joint=0.8), 0,
+out = run(ScriptedPlanner({"task": ["a", "b"]}), mid, "task", state(0, joint=0.8), 0,
                   lambda a: (x.__setitem__("n", x["n"] + 1), state(0.001 * x["n"], joint=0.8))[1])
 # a 在第 10 步完成：a 采样了 2 块（第 0、8 步），切换到 b 后采样 1 块，b 随即完成
 assert len(spy.knob) == 3, spy.knob
@@ -214,9 +224,9 @@ def first_outside(check_first):
     global mid                                          # kin_step 读的是模块级的 mid
     kin.update(p=np.array([0.0, 0.0, 1.0]), q=Rotation.identity())
     mid = Cerebel(FakePolicy(), cfg, encode=enc.__getitem__, is_done=lambda t: mid.instr_step >= 5, start_regions=regions,
-                  repositioner=Repositioner(0.05, 0.5), stall=StallDetector(window=1000), check_first=check_first)
+                  repositioner=Repositioner(), stall=StallDetector(window=1000), check_first=check_first)
     snaps = []
-    out = run_episode(ScriptedPlanner({"task": ["b"]}), mid, "task", kstate(), 0, kin_step,
+    out = run(ScriptedPlanner({"task": ["b"]}), mid, "task", kstate(), 0, kin_step,
                       on_step=lambda ev, cmds: snaps.append(mid.status()))
     return mid, out, snaps
 

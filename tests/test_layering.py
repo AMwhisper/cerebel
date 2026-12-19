@@ -4,7 +4,7 @@
     PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest tests/test_layering.py
 
 每个模块在一个新的 Python 进程里单独导入，再看 sys.modules 里多了哪些不该有的模块：
-  cerebel.protocols  只依赖 numpy / typing：连 torch 都不该载入
+  cerebel.protocols、cerebel.control  只依赖 numpy / typing：连 torch 都不该载入
   cerebel.runtime、cerebel.upper、cerebel.obs  可以用 torch，但不能载入 LIBERO、robosuite、MuJoCo、h5py、rclpy，
                      也不能载入训练数据集模块（cerebel.data.*）和环境实现（cerebel.envs.*）
 """
@@ -15,6 +15,7 @@ import sys
 ENV_AND_DATA = ("libero", "robosuite", "mujoco", "h5py", "rclpy", "cerebel.data", "cerebel.envs")
 RULES = {
     "cerebel.protocols": ENV_AND_DATA + ("torch", "scipy"),
+    "cerebel.control": ENV_AND_DATA + ("torch", "scipy"),
     "cerebel.runtime": ENV_AND_DATA,
     "cerebel.upper": ENV_AND_DATA + ("openai", "cv2"),   # openai、cv2 只在真正调用模型时才导入
     "cerebel.obs.libero_goal": ENV_AND_DATA,

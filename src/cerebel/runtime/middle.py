@@ -5,7 +5,7 @@ import numpy as np
 import torch
 
 from cerebel.obs.libero_goal import ObsHistory, build_obs, stack_states, token_obs
-from cerebel.protocols import Event, MiddleStatus
+from cerebel.protocols import Event, MiddleStatus, PolicyAction
 from cerebel.runtime.reposition import angle_between
 from cerebel.runtime.stall import StallDetector
 
@@ -94,14 +94,15 @@ class Cerebel:
 
     @torch.no_grad()
     def act(self):
-        """下一步动作：移位中用 Repositioner 的固定动作；否则队列空了就用当前观测历史预测一个动作块（Ta 步）。"""
+        """下一步动作命令：移位中是 Repositioner 的 EefDelta；否则是策略的 PolicyAction（队列空了就用当前观测历史
+        预测一个动作块，Ta 步）。换算成环境的控制命令由运行循环里的控制适配层做（cerebel.control）。"""
         if self.repositioning:
             return self.repositioner.action(self.state)
         if not self.queue:
             obs = {m: v[None].to(self.device) for m, v in self.policy_obs().items()}
             chunk = self.policy.predict_action(obs, generator=self.gen)["action"][0].cpu().numpy()   # (Ta, 7)
             self.queue.extend(chunk)
-        return self.queue.popleft()
+        return PolicyAction(self.queue.popleft())
 
     def policy_obs(self):
         """策略输入的模态字典（未加 batch 维）。没有 obs_transform 时与 ObsHistory.obs 是同一条路径、逐位相同；
