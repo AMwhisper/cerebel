@@ -63,7 +63,8 @@ import numpy as np                                                  # 数值计�
 import torch                                                        # 策略推理
 from eval_libero import load_policy                                 # 同目录：按 checkpoint 重建策略、载入 EMA 权重
 from cerebel.config import ROOT
-from cerebel.data.libero_goal import SPLIT_INSTRUCTIONS, load_segments, split_by_demo, split_obs
+from cerebel.data.libero_goal import SPLIT_INSTRUCTIONS, load_segments, split_by_demo
+from cerebel.obs.libero_goal import split_obs
 from cerebel.envs.libero_goal import JOINTS, OBJECTS, OPEN_TOP_DRAWER, LiberoGoalScene, instruction_specs
 from cerebel.envs.render import VideoRecorder
 from route_metrics import (contact_tables, first_contacts, route_geometry,   # 同目录：接触与路线几何（评估方记录）

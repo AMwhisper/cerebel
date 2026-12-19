@@ -38,7 +38,7 @@ import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
 
-from cerebel.data.libero_goal import ObsHistory, build_obs, stack_states, token_obs
+from cerebel.obs.libero_goal import ObsHistory, build_obs, stack_states, token_obs
 
 # 停滞检测的默认参数，由 scripts/calibrate_stall.py 在 550 段示教上校准（示教都是成功的，任何触发都是误报）：
 # W ∈ {20, 40, 60}、D ∈ {0.5, 1, 2} 厘米中，W = 20 在三个 D 下都有误报（1 / 2 / 21 段），W = 40、60 全部为 0；

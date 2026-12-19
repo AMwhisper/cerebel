@@ -29,8 +29,8 @@ import torch                                                        # 策略推�
 import train_libero as tl                                           # 同目录：build_policy，保证结构与训练一致
 from cerebel.config import ROOT, Config                             # 路径与时间窗口
 from cerebel.data.libero_goal import COMPOSITE_TASK, SPLIT_INSTRUCTIONS, load_segments, split_by_demo
-from cerebel.envs.libero_goal import (LiberoGoalScene, ObsHistory, demo_fixture_placement,  # 场景、观测历史
-                                     instruction_specs)                                   # 指令表
+from cerebel.envs.libero_goal import LiberoGoalScene, demo_fixture_placement, instruction_specs  # 场景、设施摆放、指令表
+from cerebel.obs.libero_goal import ObsHistory                      # 观测历史（与训练数据同一条路径）
 from cerebel.envs.render import VideoRecorder                       # 录视频
 
 RAW_DIR = ROOT / "data/LIBERO-datasets/libero_goal"                 # 原始示教（含 states）

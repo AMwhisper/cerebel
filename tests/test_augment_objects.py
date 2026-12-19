@@ -24,8 +24,8 @@ import h5py
 import numpy as np
 
 from cerebel.config import ROOT, Config
-from cerebel.data.libero_goal import (COMPOSITE_TASK, build_obs, load_segments, load_variants, split_by_demo,
-                                      variant_obs)
+from cerebel.data.libero_goal import COMPOSITE_TASK, load_segments, load_variants, split_by_demo, variant_obs
+from cerebel.obs.libero_goal import build_obs
 from cerebel.envs.libero_goal import OBJECTS, SITES, LiberoGoalScene, instruction_specs, task_id_by_name
 
 sys.path.insert(0, str(ROOT / "scripts"))

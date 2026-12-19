@@ -6,7 +6,7 @@
     python -u scripts/train_libero.py --out runs/libero/names_aug --object_names --aug data/cerebel/libero_goal_states_aug.hdf5
     python -u scripts/train_libero.py --out /tmp/smoke --epochs 1 --max_steps 300 --loss_trace /tmp/smoke.jsonl   # 冒烟 / 核对
 
-观测模态见 cerebel.data.libero_goal.token_specs：objects / sites 是 set，fixture / proprio / instruction 是 lowdim。
+观测模态见 cerebel.obs.libero_goal.token_specs：objects / sites 是 set，fixture / proprio / instruction 是 lowdim。
 训练/验证按示教划分（每条指令 2 条验证示教，任务 3 整条示教留出），归一化统计量只来自训练集。
 --aug：反事实变体文件，可以给多个（A′ 设施变体 scripts/augment_fixtures.py、物体变体 scripts/augment_objects.py；
 多个文件时每个片段的变体合在一起）。训练集每次取样本时从原片段和它的变体里均匀挑一个，
@@ -23,8 +23,8 @@ import argparse, hashlib, json, math, os, time                      # 标准库
 import numpy as np                                                  # 数值计算
 import torch                                                        # 张量
 from cerebel.config import Config                                   # 数据路径与时间窗口
-from cerebel.data.libero_goal import (OBJECT_NAMES, SITE_NAMES, LiberoGoalTokenDataset,  # 数据集与模态定义
-                                      load_segments, token_specs)
+from cerebel.data.libero_goal import LiberoGoalTokenDataset, load_segments  # 数据集
+from cerebel.obs.libero_goal import OBJECT_NAMES, SITE_NAMES, token_specs   # 模态定义与元素名字
 from cerebel.policies.diffusion import TransformerDiffusionPolicy, EMA  # 策略
 
 

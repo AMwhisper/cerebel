@@ -21,7 +21,8 @@ import torch
 from transformers import CLIPModel, CLIPTokenizer
 
 from cerebel.config import Config
-from cerebel.data.libero_goal import COMPOSITE_TASK, OBJECT_NAMES, SITE_NAMES, SPLIT_INSTRUCTIONS
+from cerebel.data.libero_goal import COMPOSITE_TASK, SPLIT_INSTRUCTIONS
+from cerebel.obs.libero_goal import OBJECT_NAMES, SITE_NAMES
 
 # 同义改写：只用于以后的语言泛化测试，绝不能混进训练数据
 PARAPHRASES = {

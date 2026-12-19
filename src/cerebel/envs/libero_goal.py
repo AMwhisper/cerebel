@@ -2,7 +2,7 @@
 
 两件事必须和训练数据严格一致，否则评估结果没有意义（参考 Push-T 关键点检查的教训）：
   1. read_state() 读出的状态，与 scripts/extract_states.py 回放提取的数据逐项相同
-  2. 物体、标记点、关节的顺序与 data/libero_goal.py 的 72 维布局一致
+  2. 物体、标记点、关节的顺序与 obs/libero_goal.py 的 72 维布局一致
 
 完成判断直接调用 LIBERO 自己的 BDDL 谓词（open、on、in、turnon ...），
 不手写阈值。所以"是否成功"的定义和官方基准完全一致。
@@ -19,7 +19,8 @@ from libero.libero import benchmark, get_libero_path
 from libero.libero.envs import OffScreenRenderEnv
 from libero.libero.envs.bddl_utils import robosuite_parse_problem
 
-from cerebel.data.libero_goal import COMPOSITE_TASK, SPLIT_INSTRUCTIONS, ObsHistory  # noqa: F401（ObsHistory 在 data 里定义，这里保留旧的导入路径）
+from cerebel.data.libero_goal import COMPOSITE_TASK, SPLIT_INSTRUCTIONS
+from cerebel.obs.libero_goal import ObsHistory  # noqa: F401（ObsHistory 在 cerebel.obs 里定义，这里保留旧的导入路径）
 
 # 顺序必须与 extract_states.py 和 data/libero_goal.py 完全一致
 OBJECTS = ["akita_black_bowl_1", "cream_cheese_1", "wine_bottle_1", "plate_1"]
