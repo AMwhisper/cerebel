@@ -10,6 +10,7 @@
   - 评估的裁判（仿真真值）
   - 运行时的完成判断（暂时代替以后的视觉判断，对应对照实验里的"真值"那一档）
 """
+import hashlib
 import os
 import re
 
@@ -38,11 +39,27 @@ JOINTS = [
     "flat_stove_1_button",              # 炉灶旋钮，弧度
 ]
 NOOP = np.array([0, 0, 0, 0, 0, 0, -1], dtype=np.float64)   # 不动、夹爪张开：重置后让物体落稳用
+TRACE_ENV = "CEREBEL_TRACE"   # 设了这个环境变量（文件路径）时，reset / step 逐步追加动作与状态的摘要（核对重构用，默认关）
 
 # 复合任务 3 的 BDDL 目标里只有 ['in', 碗, 上层抽屉区域]，没有 open 谓词。
 # "打开上层抽屉"这条拆出来的指令，仿照任务 0 的写法 ['open', 'wooden_cabinet_1_middle_region']，
 # 显式给出上层抽屉的 open 谓词。判断仍由 LIBERO 自己的 open 实现完成，不手写阈值。
 OPEN_TOP_DRAWER = [["open", "wooden_cabinet_1_top_region"]]
+
+
+def digest(*arrays):
+    """若干数组 → 16 位十六进制摘要（sha256 的前 16 位；dtype、形状和字节都算进去）。"""
+    h = hashlib.sha256()
+    for a in arrays:
+        a = np.ascontiguousarray(a)
+        h.update(f"{a.dtype.str}{a.shape}".encode())
+        h.update(a.tobytes())
+    return h.hexdigest()[:16]
+
+
+def state_digest(state):
+    """状态字典的摘要：按键名排序后拼接各数组（与字典里键的先后顺序无关）。"""
+    return digest(*(state[k] for k in sorted(state)))
 
 
 def read_state(env, obs):
@@ -153,6 +170,8 @@ class LiberoGoalScene:
         self.init_states = suite.get_task_init_states(task_id)   # 官方基准的 50 个初始状态
         self.settle_steps = settle_steps
         self._obs = None
+        path = os.environ.get(TRACE_ENV)                        # 核对用的逐步摘要（只读，不影响仿真）
+        self._trace = open(path, "a", buffering=1) if path else None
 
     # ---------------- 状态 ----------------
     def set_state(self, flat_state):
@@ -180,7 +199,10 @@ class LiberoGoalScene:
         self.set_state(flat_state)
         for _ in range(self.settle_steps):
             self._obs, _, _, _ = self.env.step(NOOP)
-        return read_state(self.env, self._obs)
+        state = read_state(self.env, self._obs)
+        if self._trace:
+            self._trace.write(f"reset seed={seed} fixtures={int(bool(fixtures))} {state_digest(state)}\n")
+        return state
 
     def fixture_root_bodies(self):
         """设施的根刚体名（reset 时 LIBERO 改的就是它们的 model.body_pos / body_quat）。"""
@@ -204,8 +226,12 @@ class LiberoGoalScene:
 
     def step(self, action):
         """执行一步 7 维动作，返回新的状态。"""
-        self._obs, _, _, _ = self.env.step(np.asarray(action, dtype=np.float64))
-        return read_state(self.env, self._obs)
+        a = np.asarray(action, dtype=np.float64)
+        self._obs, _, _, _ = self.env.step(a)
+        state = read_state(self.env, self._obs)
+        if self._trace:
+            self._trace.write(f"step {digest(a)} {state_digest(state)}\n")
+        return state
 
     def image(self, camera="agentview"):
         """当前相机画面。v0 不用，留给以后的视觉完成判断。"""
@@ -241,4 +267,7 @@ class LiberoGoalScene:
             return None
 
     def close(self):
+        if self._trace:
+            self._trace.close()
+            self._trace = None
         self.env.close()

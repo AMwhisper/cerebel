@@ -4,6 +4,7 @@
     python -u scripts/train_libero.py --out runs/libero/noise5mm --state_noise 0.005   # 位置加 5 毫米噪声
     python -u scripts/train_libero.py --out runs/libero/names --object_names           # 元素拼上名字的 CLIP 向量
     python -u scripts/train_libero.py --out runs/libero/names_aug --object_names --aug data/cerebel/libero_goal_states_aug.hdf5
+    python -u scripts/train_libero.py --out /tmp/smoke --epochs 1 --max_steps 300 --loss_trace /tmp/smoke.jsonl   # 冒烟 / 核对
 
 观测模态见 cerebel.data.libero_goal.token_specs：objects / sites 是 set，fixture / proprio / instruction 是 lowdim。
 训练/验证按示教划分（每条指令 2 条验证示教，任务 3 整条示教留出），归一化统计量只来自训练集。
@@ -14,8 +15,11 @@
 每个 epoch 打印总体均值、11 条指令的平均值和最差的 3 条，全部 11 个值存进 checkpoint。
 每 --save_every 个 epoch 保存 ep*.pt，每个 epoch 覆盖 latest.pt；checkpoint 里同时保存指令表和对应的 CLIP 向量。
 这一版不做环境评估：验证 loss 只用来确认训练正常，选模型要看以后的评估成功率。
+--max_steps N（默认 0 = 不限）：训练到第 N 步就停（这个 epoch 照常算验证 loss、存 checkpoint）；学习率曲线仍按 --epochs 算。
+--loss_trace 文件（默认不写）：核对用，JSON 行——第一行是归一化器的全部缓冲区（数值原样），之后每步一行 loss，
+最后一行是验证 loss 和最终权重（policy、EMA）的摘要。两个开关都不改变训练本身。
 """
-import argparse, math, os, time                                     # 标准库
+import argparse, hashlib, json, math, os, time                      # 标准库
 import numpy as np                                                  # 数值计算
 import torch                                                        # 张量
 from cerebel.config import Config                                   # 数据路径与时间窗口
@@ -46,6 +50,15 @@ def val_losses(model, vdl, val_ds, n_instr, dev):                  # 验证集�
     assert len(per) == len(instr), (len(per), len(instr))
     by_instr = torch.stack([per[instr == k].mean() for k in range(n_instr)])  # 每条指令的平均 loss
     return per.mean().item(), by_instr                              # 总体均值（按窗口），逐指令
+
+
+def weights_digest(state_dict):                                     # 权重的摘要（核对用）：按名字排序，dtype、形状、字节都算进去
+    h = hashlib.sha256()
+    for k in sorted(state_dict):
+        t = state_dict[k].detach().cpu().contiguous()
+        h.update(f"{k}{t.dtype}{tuple(t.shape)}".encode())
+        h.update(t.numpy().tobytes() if t.dtype != torch.bfloat16 else t.view(torch.int16).numpy().tobytes())
+    return h.hexdigest()[:16]
 
 
 def build_policy(args, cfg):                                        # 按超参数构建策略（以后的评估脚本复用）
@@ -80,6 +93,8 @@ def main():                                                         # 入口
     ap.add_argument("--out", default="runs/libero/tdp")             # checkpoint 目录，每个实验用新的
     ap.add_argument("--workers", type=int, default=8)               # DataLoader 进程数
     ap.add_argument("--amp", action="store_true")                   # GPU 上用 bf16 autocast
+    ap.add_argument("--max_steps", type=int, default=0)             # >0：训练到这么多步就停（冒烟 / 核对用）
+    ap.add_argument("--loss_trace", default=None)                   # 核对用：逐步 loss 与归一化缓冲区写成 JSON 行
     args = ap.parse_args()                                          # 解析
     if os.path.exists(os.path.join(args.out, "latest.pt")):         # 不覆盖已有实验的结果
         raise SystemExit(f"{args.out} 里已有 checkpoint，请换一个 --out")
@@ -121,6 +136,10 @@ def main():                                                         # 入口
     print("按最小范围（或常数规则）放宽的维度：" + "，".join(f"{k} {n}" for k, n in policy.normalizer.n_widened.items()), flush=True)
     for k, text in enumerate(instructions):                         # 指令表：日志里用编号指代
         print(f"  #{k:<2d} {text}", flush=True)
+    trace = open(args.loss_trace, "w", buffering=1) if args.loss_trace else None   # 核对用的逐步记录
+    if trace:
+        trace.write(json.dumps({"buffers": {k: v.detach().cpu().double().flatten().tolist()
+                                            for k, v in policy.normalizer.state_dict().items()}}) + "\n")
 
     step = 0                                                        # 全局步数
     for epoch in range(args.epochs):                                # 逐 epoch
@@ -134,6 +153,10 @@ def main():                                                         # 入口
             torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)  # 梯度裁剪
             opt.step(); sched.step(); ema.update(policy)            # 更新权重、学习率、EMA
             losses.append(loss.item()); step += 1                   # 记录
+            if trace:
+                trace.write(json.dumps({"step": step, "loss": losses[-1]}) + "\n")
+            if args.max_steps and step >= args.max_steps:           # 冒烟：到步数就停
+                break
         vl, by_instr = val_losses(ema.model, vdl, val_ds, len(instructions), dev)  # 用 EMA 权重算验证 loss
         worst = by_instr.argsort(descending=True)[:3].tolist()      # 最差的 3 条指令
         print(f"ep {epoch:4d}  train {np.mean(losses):.4f}  val {vl:.4f}  "
@@ -144,6 +167,13 @@ def main():                                                         # 入口
         if (epoch + 1) % args.save_every == 0:                      # 定期保留
             torch.save(ck, os.path.join(args.out, f"ep{epoch + 1:04d}.pt"))
         torch.save(ck, os.path.join(args.out, "latest.pt"))         # 最新
+        if args.max_steps and step >= args.max_steps:
+            break
+    if trace:
+        trace.write(json.dumps({"final": {"steps": step, "val": vl, "val_per_instr": by_instr.tolist(),
+                                          "policy": weights_digest(policy.state_dict()),
+                                          "ema": weights_digest(ema.model.state_dict())}}) + "\n")
+        trace.close()
 
 
 if __name__ == "__main__":                                          # 脚本入口

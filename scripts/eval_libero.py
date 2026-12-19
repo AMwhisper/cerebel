@@ -3,6 +3,7 @@
     python -u scripts/eval_libero.py --ckpt runs/libero/base/ep0100.pt
     python -u scripts/eval_libero.py --ckpt runs/libero/base/ep0100.pt --episodes 2 --videos 1   # 快速跑通
     python -u scripts/eval_libero.py --ckpt ... --instr 3,4          # 只评估部分指令（编号见日志）
+    python -u scripts/eval_libero.py --ckpt ... --compare_to <另一次的 results.json>   # 逐回合对照
 
 每条指令：
   起始状态  9 条原子任务和"打开上层抽屉"：LIBERO 官方的 50 个初始状态（scene.init_states）；
@@ -62,6 +63,26 @@ def split_frame_starts(cfg, a, scene):
     return starts
 
 
+EPISODE_KEYS = ("success", "steps", "achieved", "unavailable", "goal_true_at_start", "seed", "start", "fixtures")
+
+
+def compare_runs(results, ref_path):
+    """与另一次运行逐回合对照：同一条指令、同一个回合号，比较 EPISODE_KEYS。只比两边都有的回合。"""
+    ref = {r["index"]: {e["episode"]: e for e in r["episodes"]} for r in json.load(open(ref_path))["per_instruction"]}
+    out = {"path": ref_path, "n": 0, "same": 0, "differs": []}
+    for res in results:
+        for e in res["episodes"]:
+            r = ref.get(res["index"], {}).get(e["episode"])
+            if r is None:
+                continue
+            out["n"] += 1
+            if all(e[k] == r[k] for k in EPISODE_KEYS):
+                out["same"] += 1
+            else:
+                out["differs"].append([res["index"], e["episode"]])
+    return out
+
+
 def fmt_goal(goal):                                                 # [['in', 'a', 'b']] → "in(a, b)"
     return " & ".join(f"{p[0]}({', '.join(p[1:])})" for p in goal)
 
@@ -114,6 +135,7 @@ def main():
     ap.add_argument("--max_steps", type=int, default=300)           # 每回合上限
     ap.add_argument("--instr", default=None)                        # 只评估这些指令编号，逗号分隔（默认全部）
     ap.add_argument("--out", default=None)                          # 结果目录（默认在 checkpoint 旁边）
+    ap.add_argument("--compare_to", default=None)                   # 另一次运行的 results.json，逐回合对照
     args = ap.parse_args()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -205,12 +227,18 @@ def main():
     print(f"\n{len(results)} 条指令的平均成功率 {mean_rate:.1%}")
     for k, t in enumerate(texts):
         print(f"  #{k:<2d} {t}")
+    compare = compare_runs(results, args.compare_to) if args.compare_to else None
+    if compare:
+        print(f"与 {args.compare_to} 逐回合对照（{'、'.join(EPISODE_KEYS)}）：{compare['same']}/{compare['n']} 相同；"
+              f"不同（指令, 回合）{compare['differs']}")
 
     report = {"ckpt": os.path.abspath(args.ckpt), "epoch": ck["epoch"] + 1, "train_args": ck["args"],
               "eval_args": vars(args), "instructions": texts, "mean_success_rate": mean_rate,
               "per_instruction": results,
               "confusion": {"rows": "下达的指令", "cols": "实际达成的指令（开始时为假、结束时为真）",
                             "counts": counts.tolist(), "available": available.tolist()}}
+    if compare:
+        report["compare"] = compare
     with open(os.path.join(out, "results.json"), "w") as f:
         json.dump(report, f, ensure_ascii=False, indent=1)
     print(f"结果已保存到 {os.path.join(out, 'results.json')}")
