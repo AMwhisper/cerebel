@@ -10,7 +10,7 @@
 
 接口按"将来接大模型"设计：
   - 上层只看到事件（Event）和自己的感知，回复命令（Command），不接触动作和中间层的数值状态。
-    将来换成大模型时，事件和 on_tick 就是它收到的消息，Command 就是它的回复；现在用 ScriptedPlanner 写死。
+    事件和 on_tick 就是上层收到的消息，Command 就是它的回复；上层的实现（ScriptedPlanner、LLMPlanner）在 cerebel.upper。
   - 中间层只对当前原子指令负责：执行它，并报告完成 / 停滞 / 超时。整个任务是否完成由上层决定。
   - 完成判断由外部注入（is_done）：v0 用 LIBERO 的 BDDL 谓词（仿真真值），将来可换成视觉判断。
   - 上层的感知（ScriptedPlanner 的 check，用来判断前置条件）也由外部注入：v0 同样用仿真谓词（真值），将来换成视觉判断。
@@ -31,11 +31,10 @@
   - stalled：报告一次后停滞检测从当前状态重新计时（仍然不动时每 W 步再报告一次）。
   - 同一步里同时满足时，done 优先于 timeout，timeout 优先于 stalled。
 
-包的结构（2026-12 由 runtime.py 拆成包，公开的名字不变，都可以从 cerebel.runtime 导入）：
+包的结构（2026-12 由 runtime.py 拆成包，公开的名字都从 cerebel.runtime 导入；只有中间层和运行循环，上层在 cerebel.upper）：
   stall.py       StallDetector 与停滞检测的默认参数
   reposition.py  Repositioner（移到起始区域）
   middle.py      中间层 Cerebel
-  scripted.py    写死的上层 ScriptedPlanner
   loop.py        run_episode
   __main__.py    自检：python -m cerebel.runtime
 Event、Command、CONTINUE 定义在 cerebel.protocols（上层、中间层、环境之间的接口），这里重新导出。
@@ -45,5 +44,4 @@ from cerebel.runtime.stall import (STALL_DIST, STALL_JOINT_TOL, STALL_OBJ_TOL, S
                                    StallDetector, motion_range)
 from cerebel.runtime.reposition import Repositioner, angle_between  # noqa: F401
 from cerebel.runtime.middle import DONE_HOLD, MAX_INSTR_STEPS, REGION_K, REGION_MIN, Cerebel  # noqa: F401
-from cerebel.runtime.scripted import ScriptedPlanner  # noqa: F401
 from cerebel.runtime.loop import TICK_EVERY, run_episode  # noqa: F401

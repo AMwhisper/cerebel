@@ -72,7 +72,8 @@ from cerebel.evaluation.diagnostics import (OBJ_UNMOVED_TOL, compose, reset_obje
 from cerebel.policies.loading import load_policy                    # 按 checkpoint 重建策略、载入 EMA 权重
 from cerebel.control import LIBERO_OSC_ACTIONS, ControlAdapter     # 策略动作 → 环境控制命令
 from cerebel.runtime import (MAX_INSTR_STEPS, REGION_K, REGION_MIN, STALL_DIST, STALL_WINDOW, TICK_EVERY, Cerebel,
-                             Repositioner, ScriptedPlanner, StallDetector, run_episode)
+                             Repositioner, StallDetector, run_episode)
+from cerebel.upper import ScriptedPlanner
 
 HOLD = 10                                                           # 事件或上层命令发生时画面停留的帧数（0.5 秒）
 

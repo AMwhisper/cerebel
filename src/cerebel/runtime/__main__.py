@@ -5,7 +5,8 @@ from scipy.spatial.transform import Rotation
 
 from cerebel.control import ControlAdapter
 from cerebel.protocols import ControlSpec
-from cerebel.runtime import Cerebel, Repositioner, ScriptedPlanner, StallDetector, run_episode
+from cerebel.runtime import Cerebel, Repositioner, StallDetector, run_episode
+from cerebel.upper import ScriptedPlanner   # 自检用写死的上层驱动循环（runtime 包本身不依赖 upper）
 
 SPEC = ControlSpec(kind="eef_delta", dim=7, pos_scale=0.05, rot_scale=0.5)   # 假环境：与 LIBERO 的 OSC 相同的尺度
 ADAPT = ControlAdapter(SPEC, SPEC)                  # 策略动作原样透传；移位的末端增量按 5 厘米 / 0.5 弧度换算

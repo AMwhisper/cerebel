@@ -23,7 +23,7 @@ from cerebel.data.libero_goal import (AUG_PATH, EMBEDDINGS_PATH, LiberoGoalToken
                                       variant_obs, window_indices)
 from cerebel.envs.libero.specs import COMPOSITE_TASK
 from cerebel.obs.libero_goal import MIN_RANGE, OBJECT_NAMES, SITE_NAMES, token_specs
-from cerebel.data.normalizer import LinearNormalizer
+from cerebel.policies.normalizer import LinearNormalizer
 from cerebel.policies.diffusion import TransformerDiffusionPolicy, EMA
 
 To, T, Ta = 2, 16, 8

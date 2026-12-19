@@ -378,7 +378,7 @@ if __name__ == "__main__":
     print(f"\n单个样本：obs {tuple(s['obs'].shape)}，action {tuple(s['action'].shape)}，instr {s['instr'].item()}")
 
     # token 接口：训练/验证按示教划分，归一化统计量在 set 元素之间共享
-    from cerebel.data.normalizer import LinearNormalizer
+    from cerebel.policies.normalizer import LinearNormalizer
     kw = dict(segments=ds.segments, instructions=ds.instructions)
     tr, va = LiberoGoalTokenDataset(cfg, train=True, **kw), LiberoGoalTokenDataset(cfg, train=False, **kw)
     print(f"\ntoken 接口：训练窗口 {len(tr)}，验证窗口 {len(va)}（合计 {len(tr) + len(va)}），"
