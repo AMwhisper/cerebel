@@ -7,5 +7,16 @@ name = "cerebel"                                 # 包名
 version = "0.1.0"                                # 版本号
 requires-python = ">=3.10"                       # 和 cerebel 环境的 Python 版本一致
 
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.15"]                # 开发：单元测试、静态检查
+
 [tool.setuptools.packages.find]
 where = ["src"]                                  # 告诉 setuptools 去 src 目录下找包
+
+# 静态检查：只用 ruff 的检查，规则只选 F（pyflakes：未定义的名字、没用到的导入 / 变量、重复定义等）；
+# 不用它的自动格式化（ruff format），不改代码风格。运行：python -m ruff check .
+[tool.ruff]
+extend-exclude = ["third_party", "runs", "data", "tests/reference"]   # 官方仓库、实验输出、数据、对照用的参考实现（不改）
+
+[tool.ruff.lint]
+select = ["F"]

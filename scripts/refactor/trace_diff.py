@@ -30,7 +30,7 @@ def episodes(path):
 def compare(ref_path, new_path):
     """→ (是否相同, 说明)。"""
     ref, new = episodes(ref_path), episodes(new_path)
-    n_ref, n_new = sum(map(len, ref)), sum(map(len, new))
+    n_ref = sum(map(len, ref))
     for i, (a, b) in enumerate(zip(ref, new)):
         for j, (x, y) in enumerate(zip(a, b)):
             if x != y:

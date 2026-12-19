@@ -299,7 +299,7 @@ def main():
                                                            actor="p") if mon["policy2_start"] is not None else {})
         if ep % args.video_every == 0 or not success:
             e["video"] = str(rec.save(os.path.join(out, "videos", f"chain_ep{ep:02d}_{'succ' if success else 'fail'}.mp4")))
-        del rec
+        rec = None                                                  # 释放这个回合的录像缓冲
         episodes.append(e)
         ev_str = ", ".join(f"{x['kind']}@{x['step']}" for x in r["events"])
         ins = [c["step"] for c in r["commands"] if c["reason"] == "precondition"]

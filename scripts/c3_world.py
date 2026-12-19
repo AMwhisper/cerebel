@@ -46,7 +46,7 @@ def main():
     ap.add_argument("runs", nargs="+")                              # run_chain.py 的结果目录（含 results.json）
     ap.add_argument("--episodes", action="store_true")
     args = ap.parse_args()
-    print(f"| 结果目录 | 酒瓶在酒架上 | 其中谓词成立 | 其中谓词不成立 | 在桌上 | 架上倾斜（谓词成立 / 不成立，中位） | 早接触（架上 / 桌上） |")
+    print("| 结果目录 | 酒瓶在酒架上 | 其中谓词成立 | 其中谓词不成立 | 在桌上 | 架上倾斜（谓词成立 / 不成立，中位） | 早接触（架上 / 桌上） |")
     print("|---|---|---|---|---|---|---|")
     data = {}
     for d in args.runs:
@@ -58,7 +58,7 @@ def main():
         med = lambda t: f"{np.median(t):.0f}°" if t else "—"
         print(f"| `{d}` | {frac(hi)} | {frac([x for x in hi if x['pred']])} | {frac([x for x in hi if not x['pred']])} | {frac(lo)} "
               f"| {med(tp)} / {med(tn)} | {sum(x['early'] for x in hi)}/{len(hi)} / {sum(x['early'] for x in lo)}/{len(lo)} |")
-    print(f"\n| 结果目录 | 阶段 2 失败 | " + " | ".join(KINDS) + " | 早接触 | 合爪 | 成功回合里合爪 |")
+    print("\n| 结果目录 | 阶段 2 失败 | " + " | ".join(KINDS) + " | 早接触 | 合爪 | 成功回合里合爪 |")
     print("|---|---|" + "---|" * len(KINDS) + "---|---|---|")
     for d, xs in data.items():
         f = [x for x in xs if not x["success"]]

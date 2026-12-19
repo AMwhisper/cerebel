@@ -309,7 +309,7 @@ def main():
             return latest["state"]
 
         t0 = time.time()
-        print(f"  （执行中，Ctrl+C 中断）", flush=True)
+        print("  （执行中，Ctrl+C 中断）", flush=True)
         try:
             r = run_episode(planner, mid, goal, state, seed, env_step, adapter=adapter, tick_every=TICK_EVERY,
                             max_total_steps=args.max_goal_steps, on_step=on_step)

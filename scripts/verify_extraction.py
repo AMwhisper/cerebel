@@ -108,7 +108,7 @@ def main():
     if not a_ok:
         print("    最大差异：", {k: v for k, v in worst_a.items() if v})
     e_new, e_old = np.array(site_err_new) * 1000, np.array(site_err_old) * 1000
-    print(f"\n[b] site_pos 与 model_file（XML 直接计算）的偏差")
+    print("\n[b] site_pos 与 model_file（XML 直接计算）的偏差")
     print(f"    新数据：每条示教的最大偏差，最大 {e_new.max():.4f} 毫米  {'✓' if e_new.max() < 0.01 else '✗'}")
     print(f"    旧数据：每条示教的平均偏差，均值 {e_old.mean():.1f} 毫米，最大 {e_old.max():.1f} 毫米（v1 的问题）")
     for tag in ("new", "old"):

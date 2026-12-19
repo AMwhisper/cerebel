@@ -243,7 +243,7 @@ def test_variant_obs_and_loading():
         assert np.array_equal(both.n_variants - one.n_variants, np.eye(len(one.n_variants), dtype=int)[k])
         assert np.array_equal(both.var_obs72[:len(one.var_obs72)], one.var_obs72)
         assert np.array_equal(both.var_obs72[both.var_start[k][-1]:both.var_start[k][-1] + n], obs)
-    print(f"  variant_obs 只改酒瓶的 9 维；load_variants 读到 1 个物体变体；A′ + 物体变体合并后该片段多 1 个变体，A′ 部分不变")
+    print("  variant_obs 只改酒瓶的 9 维；load_variants 读到 1 个物体变体；A′ + 物体变体合并后该片段多 1 个变体，A′ 部分不变")
 
 
 def teardown_module(module=None):

@@ -28,8 +28,8 @@ import h5py
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from cerebel.evaluation.contacts import EARLY, first_contacts, part  # noqa: F401（接触记录的整理移到了 evaluation.contacts）
-from cerebel.envs.libero.probes import (HANDLE_DEPTH, contact_tables, label_fixtures,  # noqa: F401（接触与几何移到了 envs.libero.probes）
+from cerebel.evaluation.contacts import EARLY                       # 接触记录的整理在 evaluation.contacts
+from cerebel.envs.libero.probes import (contact_tables, label_fixtures,  # 接触与几何在 envs.libero.probes
                                         route_geometry, target_drawer_joint, touched_labels)
 
 APPROACH_BAND = 0.05                                                # 柜面外侧 5 厘米
@@ -136,7 +136,7 @@ def table(model_dirs):
 
     有逐步记录（contacts、route_geom）的结果优先；只有旧结果时早接触记为"—"。早接触 = 阶段 2 策略开始后不到 EARLY 步碰到柜子。
     """
-    print(f"| 模型 | 设置 | 结果目录 | 酒瓶在架上：阶段 2 成功 | 早接触 | 已掉下：阶段 2 成功 | 早接触 |")
+    print("| 模型 | 设置 | 结果目录 | 酒瓶在架上：阶段 2 成功 | 早接触 | 已掉下：阶段 2 成功 | 早接触 |")
     print("|---|---|---|---|---|---|---|")
     for md in model_dirs:
         for name, cands in TABLE_SETTINGS:

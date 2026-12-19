@@ -8,7 +8,6 @@ A modality that is absent from the obs dict (or marked invalid per sample) is ma
 from dataclasses import dataclass, field                            # simple config records
 import torch                                                        # tensors
 import torch.nn as nn                                               # layers
-import torch.nn.functional as F                                     # functional ops
 
 
 @dataclass
