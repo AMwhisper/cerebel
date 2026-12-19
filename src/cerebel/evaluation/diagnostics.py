@@ -2,7 +2,8 @@
 
   run_chain.py：--zero_knob、--reset_unmoved、--reset_unmoved_objects。规则完全来自训练数据（与 train_libero.py 相同的划分）；
                 scripts/augment_objects.py 也用同一条规则。
-  eval_libero.py：--obs_noise（ObsPerturbation：感知扰动，物体 / 标记点位姿的偏移、抖动、朝向跳变）。
+  eval_libero.py：--obs_noise（ObsPerturbation：感知扰动，物体 / 标记点位姿的偏移、抖动、朝向跳变）；
+                  --displace（choose_displacement：被操作物体的观测位置或真实位置挪一个固定的水平偏移）。
 完成判断与评估一律用真实状态；这些变换只用于诊断，不进入系统。
 """
 import numpy as np
@@ -123,13 +124,16 @@ class ObsPerturbation:
     末端、夹爪、设施关节一律不动；jitter 以外的种类不动标记点。
     """
 
-    def __init__(self, kind, scale, objects, rng, prob=0.1):
+    def __init__(self, kind, scale, objects, rng, prob=0.1, offset=None):
+        """offset（只用于 offset 种类）：直接给定每个物体的偏移 [物体数, 3]（米），不再随机抽方向。"""
         assert kind in NOISE_KINDS, kind
         self.kind, self.scale, self.prob, self.rng = kind, float(scale), float(prob), rng
         self.objects = list(objects)
         self.idx = [OBJECTS.index(o) for o in self.objects]
         self.offset = None
-        if kind == "offset":
+        if kind == "offset" and offset is not None:
+            self.offset = np.asarray(offset, dtype=np.float64).reshape(len(self.idx), 3)
+        elif kind == "offset":
             th = rng.uniform(0, 2 * np.pi, len(self.idx))
             self.offset = self.scale * np.stack([np.cos(th), np.sin(th), np.zeros_like(th)], axis=1)
         elif kind == "bias":
@@ -163,3 +167,55 @@ class ObsPerturbation:
                 "offset": None if self.offset is None else np.round(self.offset, 5).tolist(),
                 "frames": self.frames, "flips": self.flips if self.kind == "yawflip" else None,
                 "prob": self.prob if self.kind == "yawflip" else None}
+
+
+# ======================================================================
+# 挪动被操作物体（eval_libero.py --displace：观测位置 obs 或真实位置 real）
+# ======================================================================
+DISPLACE_TRIES = 5                                                  # 每回合最多试几个方向
+DISPLACE_SETTLE = 10                                                # 真实挪动后"不动"落稳的步数
+DISPLACE_Z_TOL = 0.01                                               # 落稳前后物体高度变化超过它（米）算没放稳
+
+
+def choose_displacement(scene, start, seed, fixtures, obj, scale, goal, rng, tries=DISPLACE_TRIES):
+    """为一个回合选一个有效的水平偏移，并把物体真实挪过去。
+
+    每次尝试：scene.reset(start, seed, fixtures)（与不挪时完全相同的起点）→ 方向在水平面上均匀、大小 scale 的偏移 →
+    把 obj 真实平移过去（速度清零）→ 检查 → DISPLACE_SETTLE 步"不动"落稳 → 再检查。有效 = 两次检查都满足：
+      只与桌面接触（不碰别的物体、设施、机械臂，也没有悬空）；落稳前后高度变化 < DISPLACE_Z_TOL；指令谓词 goal 为假。
+    无效就换一个方向重来（重新 reset），最多 tries 次。rng 只用来抽方向：同一回合的观测挪动（obs）与真实挪动（real）
+    用同一个 rng 种子，选出的方向相同。
+    返回 (说明, 状态)：有效时状态是挪动并落稳之后的真实状态（场景停在这里），无效时为 None。
+    说明 {"ok", "offset"（选中的偏移，米）, "tries"（用了几次）, "attempts"（每次的偏移与无效原因）,
+          "actual"（落稳后物体相对挪动前的实际位移，米）}。
+    """
+    from cerebel.envs.libero.scene import NOOP
+    i = OBJECTS.index(obj)
+    attempts = []
+    for _ in range(tries):
+        th = rng.uniform(0, 2 * np.pi)
+        off = scale * np.array([np.cos(th), np.sin(th), 0.0])
+        state = scene.reset(start, seed=seed, fixtures=fixtures)
+        p0 = np.array(state["obj_pos"][i])
+        ph = scene.physics
+        ph.translate_object(obj, off)
+        why = None
+        c = ph.contacts_of(obj)
+        if c != {"table"}:
+            why = "moved:" + (",".join(sorted(c)) or "no_contact")
+        else:
+            for _ in range(DISPLACE_SETTLE):
+                state = scene.step(NOOP)
+            c = ph.contacts_of(obj)
+            dz = float(state["obj_pos"][i][2] - p0[2])
+            if c != {"table"}:
+                why = "settled:" + (",".join(sorted(c)) or "no_contact")
+            elif abs(dz) >= DISPLACE_Z_TOL:
+                why = f"dz={dz:.4f}"
+            elif scene.check(goal):
+                why = "goal_true"
+        attempts.append({"offset": np.round(off, 5).tolist(), "invalid": why})
+        if why is None:
+            return {"ok": True, "offset": off.tolist(), "tries": len(attempts), "attempts": attempts,
+                    "actual": np.round(np.array(state["obj_pos"][i]) - p0, 5).tolist()}, state
+    return {"ok": False, "offset": None, "tries": len(attempts), "attempts": attempts, "actual": None}, None

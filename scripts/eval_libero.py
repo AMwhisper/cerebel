@@ -20,6 +20,8 @@
 回合结果不依赖之前跑过什么，只评估部分指令时结果不变。
 诊断（默认关）：--obs_noise offset / jitter / bias / yawflip 只改策略看到的物体 / 标记点位姿（evaluation.diagnostics.ObsPerturbation，
            扰动的随机数另用 (NOISE_SALT, 回合种子)）；完成判断与混淆矩阵仍用真实状态。每个回合的结果里记下扰动的说明（obs_noise）。
+           --displace obs / real --displace_object 物体：被操作物体挪一个固定的水平偏移（--displace_scale，方向每回合随机，
+           两种模式同一回合方向相同）：obs 只改观测位置，real 真实挪动并落稳、观测如实（evaluation.diagnostics.choose_displacement）。
 
 输出：每条指令的成功率 ± 标准误 √(p(1-p)/n)、成功回合的平均步数、混淆矩阵；
 结果存成 JSON（默认在 checkpoint 旁边的 eval_<名字>_n<回合数>_s<种子>/results.json），视频在同一目录的 videos/ 下。
@@ -33,7 +35,8 @@ from cerebel.data.libero_goal import load_segments, split_by_demo
 from cerebel.envs.libero.specs import COMPOSITE_TASK, SPLIT_INSTRUCTIONS
 from cerebel.policies.loading import load_policy                    # 按 checkpoint 重建策略（与训练相同的结构）、载入 EMA 权重
 from cerebel.envs.libero import OBJECTS, LiberoGoalScene, instruction_specs  # 场景、物体顺序、指令表
-from cerebel.evaluation.diagnostics import NOISE_KINDS, NOISE_SALT, ObsPerturbation   # 诊断：感知扰动（默认关）
+from cerebel.evaluation.diagnostics import (DISPLACE_TRIES, NOISE_KINDS, NOISE_SALT, ObsPerturbation,  # 诊断（默认关）
+                                            choose_displacement)
 from cerebel.obs.libero_goal import ObsHistory                      # 观测历史（与训练数据同一条路径）
 from cerebel.control import LIBERO_OSC_ACTIONS, ControlAdapter      # 策略动作 → 环境控制命令
 from cerebel.protocols import PolicyAction
@@ -86,13 +89,15 @@ def fmt_goal(goal):                                                 # [['in', 'a
 
 @torch.no_grad()
 def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, cfg, max_steps, seed, dev,
-                rec=None, title="", perturb=None):
+                rec=None, title="", perturb=None, start_state=None):
     """一个回合。seed 同时决定设施的随机位置（fixtures 为 None 时）和扩散采样噪声。
     perturb（诊断用，默认 None）：state → 策略看到的 state，每帧进入观测历史时调用一次；完成判断与谓词仍用真实状态。
+    start_state（诊断用，默认 None）：场景已经准备好（如 --displace real 挪过物体），不再 reset，从这个状态开始。
     返回 {success, steps, achieved, unavailable, goal_true_at_start}。"""
     see = perturb if perturb is not None else (lambda s: s)
     goal = specs[k]["goal"]
-    state = scene.reset(start, seed=seed, fixtures=fixtures)        # env.reset → [示教的设施位姿] → 起始状态 → 10 步不动
+    state = (scene.reset(start, seed=seed, fixtures=fixtures)      # env.reset → [示教的设施位姿] → 起始状态 → 10 步不动
+             if start_state is None else start_state)
     adapter = ControlAdapter(LIBERO_OSC_ACTIONS, scene.control_spec)  # 与环境相同时原样透传
     gen = torch.Generator(device=dev).manual_seed(seed)             # 扩散采样的随机数
     before = [scene.try_check(s["goal"]) for s in specs]            # 11 条指令的谓词：True / False / None（不可用）
@@ -142,12 +147,20 @@ def main():
     ap.add_argument("--noise_scale", type=float, default=0.0)       # 米（offset、bias：偏移大小；jitter：σ）
     ap.add_argument("--noise_objects", default=",".join(OBJECTS))   # offset / bias / yawflip 作用的物体，逗号分隔
     ap.add_argument("--noise_prob", type=float, default=0.1)        # yawflip：每帧跳变的概率
+    # 诊断（默认关）：被操作物体挪一个固定的水平偏移（每回合方向随机），obs = 只改观测位置，real = 真实挪动、观测如实
+    ap.add_argument("--displace", default=None, choices=("obs", "real"))
+    ap.add_argument("--displace_object", default=None)              # 被挪的物体（OBJECTS 里的名字）
+    ap.add_argument("--displace_scale", type=float, default=0.05)   # 偏移大小（米）
     args = ap.parse_args()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     policy, a, cfg, ck = load_policy(args.ckpt, dev)
     name = os.path.splitext(os.path.basename(args.ckpt))[0]
     noise_tag = f"_noise-{args.obs_noise}{args.noise_scale:g}" if args.obs_noise else ""
+    if args.displace:
+        assert not args.obs_noise, "--displace 与 --obs_noise 不能同时用"
+        assert args.displace_object in OBJECTS, f"--displace_object 只能是 {OBJECTS}"
+        noise_tag = f"_displace-{args.displace}{args.displace_scale:g}"
     out = args.out or os.path.join(os.path.dirname(args.ckpt), f"eval_{name}_n{args.episodes}_s{args.seed}{noise_tag}")
     noise_objects = [o for o in args.noise_objects.split(",") if o]
     assert all(o in OBJECTS for o in noise_objects), f"--noise_objects 只能是 {OBJECTS}"
@@ -182,7 +195,7 @@ def main():
             source = (f"LIBERO 官方初始状态 scene.init_states（{len(starts)} 个，循环使用），"
                       f"设施位置由 env.reset() 按回合种子随机放置")
         slug = re.sub(r"[^a-z0-9]+", "_", spec["text"].lower()).strip("_")
-        episodes = []
+        episodes, skipped = [], []
         for ep in range(args.episodes):
             start, start_desc, fixtures = starts[ep % len(starts)]
             seed = args.seed + 1000 * k + ep                        # 本回合的种子
@@ -190,11 +203,25 @@ def main():
             perturb = (ObsPerturbation(args.obs_noise, args.noise_scale, noise_objects,
                                        np.random.default_rng([NOISE_SALT, seed]), prob=args.noise_prob)
                        if args.obs_noise else None)
+            start_state, moved = None, None
+            if args.displace:                                       # 选方向（与真实挪动同一个随机数种子 → 同一个方向）
+                moved, start_state = choose_displacement(scene, start, seed, fixtures, args.displace_object,
+                                                         args.displace_scale, spec["goal"],
+                                                         np.random.default_rng([NOISE_SALT, seed]))
+                if not moved["ok"]:                                 # 几个方向都无效：不跑这个回合，单独记下
+                    skipped.append({"episode": ep, "seed": seed, "start": start_desc, "displace": moved})
+                    continue
+                if args.displace == "obs":                          # 只改观测：重新 reset（与不挪时相同的起点），观测里挪
+                    start_state = None
+                    perturb = ObsPerturbation("offset", args.displace_scale, [args.displace_object], None,
+                                              offset=[moved["offset"]])
             r = run_episode(scene, policy, start, fixtures, k, specs, instr_vecs[k], name_emb, cfg, args.max_steps,
-                            seed, dev, rec=rec, title=f"#{k} {spec['text']}", perturb=perturb)
+                            seed, dev, rec=rec, title=f"#{k} {spec['text']}", perturb=perturb, start_state=start_state)
             r.update(episode=ep, start=start_desc, seed=seed, fixtures="demo" if fixtures else "random")
             if perturb is not None:
                 r["obs_noise"] = perturb.summary()
+            if moved is not None:
+                r["displace"] = dict(moved, mode=args.displace, object=args.displace_object)
             if rec is not None:
                 r["video"] = str(rec.save(os.path.join(out, "videos", f"{k:02d}_{slug}_ep{ep:02d}_"
                                                                      f"{'succ' if r['success'] else 'fail'}.mp4")))
@@ -208,9 +235,14 @@ def main():
                "mean_steps_success": float(np.mean([e["steps"] for e in succ])) if succ else None,
                "goal_true_at_start": sum(e["goal_true_at_start"] for e in episodes),
                "episodes": episodes}
+        if args.displace:                                           # 挪动无效、没有跑的回合（不计入 n）
+            res["skipped_episodes"] = skipped
         results.append(res)
         steps = f"{res['mean_steps_success']:.1f}" if succ else "-"
         warn = f"  ⚠ 开始时目标已成立 {res['goal_true_at_start']} 回合" if res["goal_true_at_start"] else ""
+        if args.displace:
+            retried = sum(e["displace"]["tries"] > 1 for e in episodes)
+            warn += f"  挪动：{len(skipped)} 回合 {DISPLACE_TRIES} 次都无效（未跑），{retried} 回合重抽过方向"
         print(f"#{k:<2d} {len(succ):3d}/{n:<3d} {p:6.1%} ± {res['stderr']:5.1%}  成功平均 {steps:>5} 步  "
               f"{time.time() - t0:4.0f}s  {spec['text']}{warn}", flush=True)
     if scene is not None:

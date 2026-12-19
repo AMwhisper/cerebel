@@ -11,6 +11,8 @@
     ph.object_root_body(name)   自由物体的根刚体名
     ph.fixture_roots()          {设施名: 根刚体名}
     ph.grasped(object_name)     robosuite 的抓取判断：夹爪两侧指垫都接触到这个物体
+    ph.contacts_of(object_name) 与这个自由物体接触的其他刚体（按根刚体名：table、设施的 *_main、robot0_base、别的物体）
+    ph.translate_object(name, dpos)  把自由物体平移 dpos（世界系，米），速度清零并 forward（诊断用：真实挪动物体）
 每次访问都重新取仿真：scene.reset 的 hard_reset 会重建仿真，不能长期持有旧的 sim。
 """
 
@@ -65,3 +67,32 @@ class LiberoPhysics:
         """robosuite 的 _check_grasp：夹爪两侧指垫都接触到这个物体。"""
         e = self._env
         return bool(e._check_grasp(gripper=e.robots[0].gripper, object_geoms=e.objects_dict[object_name]))
+
+    def _free_joint(self, object_name):
+        """自由物体根刚体上的自由关节 → (qpos 起始下标, qvel 起始下标)。"""
+        m = self.model
+        jid = int(m.body_jntadr[m.body_name2id(self.object_root_body(object_name))])
+        assert int(m.jnt_type[jid]) == 0, f"{object_name} 的根刚体不是自由关节"
+        return int(m.jnt_qposadr[jid]), int(m.jnt_dofadr[jid])
+
+    def contacts_of(self, object_name):
+        """当前与自由物体 object_name 接触的其他刚体，按根刚体名返回集合（如 {"table"}）。
+        所有 geom 的 margin 为 0，接触表里的都是真接触。"""
+        m, d = self.model, self.data
+        own = int(m.body_name2id(self.object_root_body(object_name)))
+        out = set()
+        for c in d.contact[:d.ncon]:
+            r1, r2 = int(m.body_rootid[m.geom_bodyid[c.geom1]]), int(m.body_rootid[m.geom_bodyid[c.geom2]])
+            if r1 == own and r2 != own:
+                out.add(m.body_id2name(r2))
+            elif r2 == own and r1 != own:
+                out.add(m.body_id2name(r1))
+        return out
+
+    def translate_object(self, object_name, dpos):
+        """把自由物体平移 dpos（世界系，米），朝向不变，速度清零，forward；不推进物理，也不重新生成观测。"""
+        a, v = self._free_joint(object_name)
+        d = self.mj_data
+        d.qpos[a:a + 3] += dpos
+        d.qvel[v:v + 6] = 0.0
+        self.forward()
