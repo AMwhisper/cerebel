@@ -1,7 +1,12 @@
-"""诊断用的观测变换：只改策略看到的观测，不改真实状态（--zero_knob、--reset_unmoved、--reset_unmoved_objects）。
-规则完全来自训练数据（与 train_libero.py 相同的划分）。由 scripts/run_chain.py 移来；scripts/augment_objects.py 也用同一条规则。
+"""诊断用的观测变换：只改策略看到的观测，不改真实状态。
+
+  run_chain.py：--zero_knob、--reset_unmoved、--reset_unmoved_objects。规则完全来自训练数据（与 train_libero.py 相同的划分）；
+                scripts/augment_objects.py 也用同一条规则。
+  eval_libero.py：--obs_noise（ObsPerturbation：感知扰动，物体 / 标记点位姿的偏移、抖动、朝向跳变）。
+完成判断与评估一律用真实状态；这些变换只用于诊断，不进入系统。
 """
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from cerebel.data.libero_goal import load_segments, split_by_demo
 from cerebel.envs.libero.specs import JOINTS, OBJECTS
@@ -96,3 +101,65 @@ def reset_unmoved(table):
             state["fixture_qpos"][j] = v["value"]
         return state
     return transform
+
+
+# ======================================================================
+# 感知扰动（eval_libero.py --obs_noise）
+# ======================================================================
+NOISE_KINDS = ("offset", "jitter", "bias", "yawflip")
+NOISE_SALT = 20261219                                               # 扰动随机数的种子 = (NOISE_SALT, 回合种子)，与其他随机数无关
+
+
+class ObsPerturbation:
+    """一个回合的感知扰动：__call__(state) → 策略看到的 state（新字典，不改真实状态）。
+
+    每一帧只调用一次（进入观测历史时），所以同一帧在历史里前后两次被看到时扰动相同，像感知模块报告了一次有误差的位姿。
+    rng 是本回合专用的 numpy Generator（种子 (NOISE_SALT, 回合种子)），不碰全局随机数，也不碰扩散采样的 torch 随机数。
+      offset   objects 里的每个物体：一个固定的水平偏移，方向在水平面上均匀、大小 scale（米），整个回合不变
+      jitter   全部物体位置（obj_pos）与全部标记点位置（site_pos）：每帧、每个坐标独立的高斯噪声，σ = scale（米）
+      bias     objects 里的每个物体：一个固定的三维偏移，方向在球面上均匀、大小 scale（米），整个回合不变
+      yawflip  objects 里的每个物体：每帧以 prob 的概率，报告的朝向绕世界竖直轴转一个随机角度（0~360° 均匀）；
+               只影响那一帧，不累积（模拟对称物体朝向估计的跳变）
+    末端、夹爪、设施关节一律不动；jitter 以外的种类不动标记点。
+    """
+
+    def __init__(self, kind, scale, objects, rng, prob=0.1):
+        assert kind in NOISE_KINDS, kind
+        self.kind, self.scale, self.prob, self.rng = kind, float(scale), float(prob), rng
+        self.objects = list(objects)
+        self.idx = [OBJECTS.index(o) for o in self.objects]
+        self.offset = None
+        if kind == "offset":
+            th = rng.uniform(0, 2 * np.pi, len(self.idx))
+            self.offset = self.scale * np.stack([np.cos(th), np.sin(th), np.zeros_like(th)], axis=1)
+        elif kind == "bias":
+            v = rng.normal(size=(len(self.idx), 3))
+            self.offset = self.scale * v / np.linalg.norm(v, axis=1, keepdims=True)
+        self.frames, self.flips = 0, 0
+
+    def __call__(self, state):
+        self.frames += 1
+        s = dict(state)
+        if self.kind in ("offset", "bias"):
+            pos = s["obj_pos"].copy()
+            pos[self.idx] += self.offset
+            s["obj_pos"] = pos
+        elif self.kind == "jitter":
+            s["obj_pos"] = s["obj_pos"] + self.rng.normal(0.0, self.scale, s["obj_pos"].shape)
+            s["site_pos"] = s["site_pos"] + self.rng.normal(0.0, self.scale, s["site_pos"].shape)
+        else:                                                       # yawflip
+            quat = s["obj_quat"].copy()
+            for i in self.idx:
+                if self.rng.random() < self.prob:
+                    yaw = Rotation.from_euler("z", self.rng.uniform(0, 2 * np.pi))
+                    quat[i] = (yaw * Rotation.from_quat(quat[i])).as_quat()   # xyzw，世界系左乘
+                    self.flips += 1
+            s["obj_quat"] = quat
+        return s
+
+    def summary(self):
+        """记进每个回合结果的说明：种类、大小、物体、固定偏移（米）、扰动过的帧数与朝向跳变次数。"""
+        return {"kind": self.kind, "scale": self.scale, "objects": self.objects,
+                "offset": None if self.offset is None else np.round(self.offset, 5).tolist(),
+                "frames": self.frames, "flips": self.flips if self.kind == "yawflip" else None,
+                "prob": self.prob if self.kind == "yawflip" else None}

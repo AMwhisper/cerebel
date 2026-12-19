@@ -18,6 +18,8 @@
 观测与训练数据走同一条路径（ObsHistory → build_obs → token_obs），tests/test_libero_eval_obs.py 验证逐位相同。
 每个回合用自己的种子 seed + 1000 × 指令编号 + 回合号，同时决定设施的随机位置和扩散采样的噪声：
 回合结果不依赖之前跑过什么，只评估部分指令时结果不变。
+诊断（默认关）：--obs_noise offset / jitter / bias / yawflip 只改策略看到的物体 / 标记点位姿（evaluation.diagnostics.ObsPerturbation，
+           扰动的随机数另用 (NOISE_SALT, 回合种子)）；完成判断与混淆矩阵仍用真实状态。每个回合的结果里记下扰动的说明（obs_noise）。
 
 输出：每条指令的成功率 ± 标准误 √(p(1-p)/n)、成功回合的平均步数、混淆矩阵；
 结果存成 JSON（默认在 checkpoint 旁边的 eval_<名字>_n<回合数>_s<种子>/results.json），视频在同一目录的 videos/ 下。
@@ -30,7 +32,8 @@ from cerebel.config import ROOT                                     # 路径
 from cerebel.data.libero_goal import load_segments, split_by_demo
 from cerebel.envs.libero.specs import COMPOSITE_TASK, SPLIT_INSTRUCTIONS
 from cerebel.policies.loading import load_policy                    # 按 checkpoint 重建策略（与训练相同的结构）、载入 EMA 权重
-from cerebel.envs.libero import LiberoGoalScene, instruction_specs  # 场景、指令表
+from cerebel.envs.libero import OBJECTS, LiberoGoalScene, instruction_specs  # 场景、物体顺序、指令表
+from cerebel.evaluation.diagnostics import NOISE_KINDS, NOISE_SALT, ObsPerturbation   # 诊断：感知扰动（默认关）
 from cerebel.obs.libero_goal import ObsHistory                      # 观测历史（与训练数据同一条路径）
 from cerebel.control import LIBERO_OSC_ACTIONS, ControlAdapter      # 策略动作 → 环境控制命令
 from cerebel.protocols import PolicyAction
@@ -83,15 +86,17 @@ def fmt_goal(goal):                                                 # [['in', 'a
 
 @torch.no_grad()
 def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, cfg, max_steps, seed, dev,
-                rec=None, title=""):
+                rec=None, title="", perturb=None):
     """一个回合。seed 同时决定设施的随机位置（fixtures 为 None 时）和扩散采样噪声。
+    perturb（诊断用，默认 None）：state → 策略看到的 state，每帧进入观测历史时调用一次；完成判断与谓词仍用真实状态。
     返回 {success, steps, achieved, unavailable, goal_true_at_start}。"""
+    see = perturb if perturb is not None else (lambda s: s)
     goal = specs[k]["goal"]
     state = scene.reset(start, seed=seed, fixtures=fixtures)        # env.reset → [示教的设施位姿] → 起始状态 → 10 步不动
     adapter = ControlAdapter(LIBERO_OSC_ACTIONS, scene.control_spec)  # 与环境相同时原样透传
     gen = torch.Generator(device=dev).manual_seed(seed)             # 扩散采样的随机数
     before = [scene.try_check(s["goal"]) for s in specs]            # 11 条指令的谓词：True / False / None（不可用）
-    hist = ObsHistory(state, cfg.n_obs_steps)                       # 第一帧填满历史
+    hist = ObsHistory(see(state), cfg.n_obs_steps)                  # 第一帧填满历史
     steps, success = 0, False
 
     def capture(extra=None, highlight=False):                       # 画面叠加：指令、步数、谓词状态、结果
@@ -106,7 +111,7 @@ def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, c
         actions = policy.predict_action(obs, generator=gen)["action"][0].cpu().numpy()      # (Ta, 7)
         for act in actions:                                         # 执行前 Ta 步
             state = scene.step(adapter(PolicyAction(act), state))
-            hist.push(state)
+            hist.push(see(state))
             steps += 1
             success = scene.check(goal)                             # 每一步后检查完成谓词
             capture()
@@ -132,12 +137,20 @@ def main():
     ap.add_argument("--instr", default=None)                        # 只评估这些指令编号，逗号分隔（默认全部）
     ap.add_argument("--out", default=None)                          # 结果目录（默认在 checkpoint 旁边）
     ap.add_argument("--compare_to", default=None)                   # 另一次运行的 results.json，逐回合对照
+    # 诊断（默认关）：感知扰动，只改策略看到的物体 / 标记点位姿（cerebel.evaluation.diagnostics.ObsPerturbation）
+    ap.add_argument("--obs_noise", default=None, choices=NOISE_KINDS)  # offset / jitter / bias / yawflip
+    ap.add_argument("--noise_scale", type=float, default=0.0)       # 米（offset、bias：偏移大小；jitter：σ）
+    ap.add_argument("--noise_objects", default=",".join(OBJECTS))   # offset / bias / yawflip 作用的物体，逗号分隔
+    ap.add_argument("--noise_prob", type=float, default=0.1)        # yawflip：每帧跳变的概率
     args = ap.parse_args()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     policy, a, cfg, ck = load_policy(args.ckpt, dev)
     name = os.path.splitext(os.path.basename(args.ckpt))[0]
-    out = args.out or os.path.join(os.path.dirname(args.ckpt), f"eval_{name}_n{args.episodes}_s{args.seed}")
+    noise_tag = f"_noise-{args.obs_noise}{args.noise_scale:g}" if args.obs_noise else ""
+    out = args.out or os.path.join(os.path.dirname(args.ckpt), f"eval_{name}_n{args.episodes}_s{args.seed}{noise_tag}")
+    noise_objects = [o for o in args.noise_objects.split(",") if o]
+    assert all(o in OBJECTS for o in noise_objects), f"--noise_objects 只能是 {OBJECTS}"
     if os.path.exists(os.path.join(out, "results.json")):           # 不覆盖已有结果
         raise SystemExit(f"{out} 里已有 results.json，请换一个 --out")
     os.makedirs(os.path.join(out, "videos"), exist_ok=True)
@@ -174,9 +187,14 @@ def main():
             start, start_desc, fixtures = starts[ep % len(starts)]
             seed = args.seed + 1000 * k + ep                        # 本回合的种子
             rec = VideoRecorder(scene, cameras=("agentview", "robot0_eye_in_hand")) if ep < args.videos else None
+            perturb = (ObsPerturbation(args.obs_noise, args.noise_scale, noise_objects,
+                                       np.random.default_rng([NOISE_SALT, seed]), prob=args.noise_prob)
+                       if args.obs_noise else None)
             r = run_episode(scene, policy, start, fixtures, k, specs, instr_vecs[k], name_emb, cfg, args.max_steps,
-                            seed, dev, rec=rec, title=f"#{k} {spec['text']}")
+                            seed, dev, rec=rec, title=f"#{k} {spec['text']}", perturb=perturb)
             r.update(episode=ep, start=start_desc, seed=seed, fixtures="demo" if fixtures else "random")
+            if perturb is not None:
+                r["obs_noise"] = perturb.summary()
             if rec is not None:
                 r["video"] = str(rec.save(os.path.join(out, "videos", f"{k:02d}_{slug}_ep{ep:02d}_"
                                                                      f"{'succ' if r['success'] else 'fail'}.mp4")))
