@@ -30,50 +30,84 @@ Cerebel 是一个分层机器人控制系统的**中间层**，名字取自小�
 
 ## 环境
 
-- conda 环境 `cerebel`（Python 3.10，Ubuntu，RTX 4090）。不要用 `lerobot`、`fetch`、`py3.8` 等其他环境。
+- conda 环境 `cerebel`（Python 3.10.22，Ubuntu，RTX 4090，驱动 580）。不要用 `lerobot`、`fetch`、`py3.8` 等其他环境。
 - 代码是可编辑安装的包：`pip install -e .`（`pyproject.toml` 指向 `src/`）。修改代码后无需重新安装。
 - 包内模块用 `python -m cerebel.<模块>` 运行；导入写 `from cerebel.xxx import ...`。
 - 可忽略的输出：`robosuite WARNING: No private macro file found`、`Local assets not found. Downloading...`。
 - 第一次导入 LIBERO 可能在终端询问数据集路径，直接回车即可。
 - 输出重定向到文件时用 `python -u`，否则日志被缓冲。
 - 跑 pytest 要加 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`：PYTHONPATH 里 ROS Humble 的 launch_testing 插件缺 `lark`，会让 pytest 启动失败。
+- **版本已锁定**（2026-12-19）：`environment.yml`（`conda env export --no-builds`，去掉 prefix 行）与 `requirements.lock.txt`
+  （`PYTHONNOUSERSITE=1 pip freeze --all`）是同一组 179 个 pip 包，都去掉了 cerebel 自己、lerobot、opencv-python-headless；
+  pip、wheel 由 conda 装。`pyproject.toml` 的依赖只写宽松的下限（核心 + 可选的 libero / train / upper / pusht / dev），精确版本以锁文件为准。
+- opencv：opencv-python-headless 只有 lerobot 声明依赖（pipdeptree 查过），cerebel 不用 lerobot；robosuite、hf_libero 依赖 opencv-python。
+  两个包往同一个 `cv2/` 目录写文件，所以锁文件只留 opencv-python（5.1.0.95）。现在的 `cerebel` 环境里 lerobot 和 headless 还在，没有动。
+- torch 2.10.0 来自 PyPI：Linux 版自带 CUDA 12.8（依赖 15 个 nvidia-* 包），不需要 download.pytorch.org 的源；
+  要别的 CUDA 版本时换成 `--index-url https://download.pytorch.org/whl/cuXXX`，那是另一份构建，不保证逐位相同。
+- `~/.local` 里有用户级的包（mcap、mcap-ros2-support、zstandard，给 ROS 用的），默认会被这个环境看到；锁文件不含它们，cerebel 也不用。
+- `CEREBEL_ROOT`：设了（非空）就用它作项目根目录 `config.ROOT`，否则是 `src/` 的上一级（默认不变，`tests/test_config.py`）。
+  只影响由 `config.ROOT` 推出的路径；很多脚本的默认参数是相对当前目录的 `data/...`、`runs/...`，脚本仍要在项目根目录运行。
+- 静态检查：`python -m ruff check .`（`pyproject.toml` 里规则只选 F，即 pyflakes：未定义的名字、没用到的导入 / 变量等；
+  排除 third_party、runs、data、tests/reference）。不用 `ruff format`，不改代码风格。
+
+**按锁文件重建环境**（不做 Docker）
+```bash
+conda env create -n cerebel -f environment.yml      # Python 3.10.22 + 全部 pip 包（版本与 requirements.lock.txt 相同）
+conda activate cerebel
+pip install -e . --no-deps                          # 只装 cerebel 自己，不让 pip 改依赖
+# 不用 conda 时：Python 3.10 环境里 pip install -r requirements.lock.txt && pip install -e . --no-deps
+```
+重建后核对（新环境的 python 记为 `$PY`；为了只看锁文件里的包，可以设 `PYTHONNOUSERSITE=1`）：
+```bash
+$PY -m pip freeze --all      # 去掉 cerebel、pip、wheel 后应与 requirements.lock.txt 逐行相同（包名的 - / _ 写法可能不同）
+$PY -m pip check             # 无报错
+$PY -m cerebel.runtime && $PY -m cerebel.upper && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 $PY -m pytest tests/
+PYTHON=$PY scripts/refactor/run_golden.sh runs/refactor_golden/<名字> && PYTHON=$PY scripts/refactor/check_golden.sh runs/refactor_golden/ref runs/refactor_golden/<名字>
+PYTHON=$PY scripts/refactor/train_smoke.sh runs/refactor_golden/train_<名字> && $PY scripts/refactor/train_trace_diff.py runs/refactor_golden/train_ref runs/refactor_golden/train_<名字>
+```
+- 2026-12-19 按上面的步骤新建 `cerebel_rebuild`（`PYTHONNOUSERSITE=1`）：freeze 与锁文件逐行相同，`pip check` 通过；
+  pytest 55 项、自检、脚本导入、ruff 都通过；摘要 10 组与 `ref` 逐步相同、训练冒烟与 `train_ref` 逐位相同
+  （参考是重构前的代码在原环境里录的）。说明库版本相同时，换一个新建的环境结果不变。核对完已删除这个环境。
+- LIBERO 的资源在 `~/.cache/libero/assets`，新环境第一次导入时找到已有的就不再下载。
 
 ## 目录结构
 
 ```
 cerebel/
-├── pyproject.toml
+├── pyproject.toml           # 包、依赖（宽松的下限）、ruff 设置
+├── environment.yml          # 锁定的环境（conda + pip，精确版本，见"环境"）
+├── requirements.lock.txt    # 锁定的 pip 包（与 environment.yml 同一组）
 ├── src/cerebel/
-│   ├── config.py            # 超参数；ROOT = 项目根目录，数据路径基于它（REGIONS_PATH 等），不依赖当前工作目录
+│   ├── config.py            # 超参数；ROOT = 项目根目录（可用 CEREBEL_ROOT 覆盖），数据路径基于它（REGIONS_PATH 等），不依赖当前工作目录
 │   ├── protocols.py         # 接口（只依赖 numpy）：State / StateSpec / ControlSpec、动作命令 PolicyAction / EefDelta / EefTarget、Event / Command、MiddleStatus；Scene / Planner / MiddleLayer 协议（见"分层与接口"）
 │   ├── control.py           # 控制适配层 ControlAdapter：中间层的动作命令 → 环境的控制命令；LIBERO_OSC_ACTIONS（现有 checkpoint 的动作空间）
-│   ├── runtime/             # 运行时；公开名字都从 cerebel.runtime 导入；python -m cerebel.runtime 自检
+│   ├── runtime/             # 运行时：中间层与运行循环（不依赖上层）；公开名字都从 cerebel.runtime 导入；python -m cerebel.runtime 自检
 │   │   ├── middle.py        # 中间层 Cerebel（满足 MiddleLayer：act → 动作命令、observe → 事件、status() 快照、check_first）
 │   │   ├── stall.py         # StallDetector 与停滞检测的默认参数
 │   │   ├── reposition.py    # Repositioner：移到起始区域的固定末端增量动作（EefDelta，米 / 弧度）
-│   │   ├── scripted.py      # 写死的上层 ScriptedPlanner（前置条件、超时后重下）
 │   │   └── loop.py          # run_episode：上层、中间层、控制适配层、环境的同步循环；循环持有环境最新返回的状态
-│   ├── upper/               # 大模型上层：LLMPlanner（满足 Planner）、模型客户端（OpenAI / 脚本 / 回放）、eyes.py（Eyes：上层的画面）；python -m cerebel.upper 自检
+│   ├── upper/               # 上层（满足 Planner）：scripted.py（写死的 ScriptedPlanner：前置条件、超时后重下）、LLMPlanner、模型客户端（OpenAI / 脚本 / 回放）、eyes.py（Eyes：上层的画面）；python -m cerebel.upper 自检
 │   ├── obs/
-│   │   └── libero_goal.py   # 观测定义（运行时与训练数据共用）：四元数→6D、72 维 build_obs、token_specs / split_obs / token_obs、ObsHistory、元素名字
+│   │   └── libero_goal.py   # 观测定义（运行时与训练数据共用）：四元数→6D、72 维 build_obs、token_specs / split_obs / token_obs、ObsHistory、元素名字、mean_quat
 │   ├── interface/           # 导出 ModalitySpec
 │   │   └── modality.py      # ModalitySpec（含 normalize / min_range / norm_dims）+ 各模态 tokenizer（lowdim / image / set）→ token 序列与 padding mask
 │   ├── policies/
 │   │   ├── loading.py       # build_policy（训练与评估共用，结构一致）、load_policy（按 checkpoint 重建并载入 EMA 权重）
+│   │   ├── normalizer.py    # 按键 MinMax 到 [-1, 1]（按特征维，set 元素共享），常数维度居中，可选 min_range，随 state_dict 保存（策略自带的归一化器）
 │   │   └── diffusion/       # 导出 TransformerDiffusionPolicy、EMA
 │   │       ├── policy.py    # TransformerDiffusionPolicy（compute_loss / predict_action）、EMA、AdamW 分组
 │   │       ├── transformer.py   # 去噪器 ε_θ：编码器（观测自注意力）+ 解码器（动作自注意力、对观测交叉注意力）
 │   │       ├── scheduler.py # 余弦 DDPM 调度（训练）+ DDIM 采样（推理）
-│   │       └── unet.py      # 1D 条件 U-Net（从 mini_dp 复制，条件维度是参数）
+│   │       └── unet.py      # 1D 条件 U-Net（从 mini_dp 复制，条件维度是参数；Push-T 遗留，见"Push-T 基线"）
 │   ├── data/
-│   │   ├── libero_goal.py   # 训练数据：任务 3 切分、窗口切分、LiberoGoalTokenDataset（token 接口）、反事实变体的读取；观测函数取自 cerebel.obs，任务常量取自 envs.libero.specs（旧导入路径仍可用，第 2 阶段删）
-│   │   ├── pusht.py         # Push-T zarr 数据集（回合边缘重复首/末帧填充）
-│   │   └── normalizer.py    # 按键 MinMax 到 [-1, 1]（按特征维，set 元素共享），常数维度居中，可选 min_range，随 state_dict 保存（策略自带的归一化器）
+│   │   ├── libero_goal.py   # 训练数据：任务 3 切分、窗口切分、LiberoGoalTokenDataset（token 接口）、反事实变体的读取；观测函数取自 cerebel.obs，任务常量取自 envs.libero.specs
+│   │   └── pusht.py         # Push-T zarr 数据集（回合边缘重复首/末帧填充；Push-T 遗留）
 │   ├── evaluation/          # 评估：可以依赖训练数据和环境的对象表；中间层和上层不依赖它
 │   │   ├── chains.py        # CHAINS（任务 3、C1~C4）、RESTORE、episode_key、stage_stats、intervened
 │   │   ├── diagnostics.py   # 诊断用的观测变换及其数据规则（--zero_knob、--reset_unmoved、--reset_unmoved_objects）
 │   │   ├── metrics.py       # 按状态的成功（HIGH_Z、STATE_CHECKS）、上层宣布完成的分类（finish_class）、推翻中间层信号的统计（overrides）
-│   │   └── contacts.py      # 接触记录的整理（第一次接触、部件）、早接触门槛 EARLY
+│   │   ├── contacts.py      # 接触记录的整理（第一次接触、部件）、早接触门槛 EARLY
+│   │   └── failures.py      # C3 第二步的逐回合统计与失败分类（c3_world、traj_classify 共用）
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
 │       │   ├── scene.py     # LiberoGoalScene（reset / step / state / render / check、state_spec / control_spec、horizon）、read_state、逐步摘要 CEREBEL_TRACE
@@ -81,7 +115,6 @@ cerebel/
 │       │   ├── fixtures.py  # 设施摆放：从示教的 model_file 读出、放回
 │       │   ├── physics.py   # LIBERO / MuJoCo 专用离线工具的入口（scene.physics）：提取、增强、接触统计用
 │       │   └── probes.py    # 评估方的只读记录：机械臂–设施接触、把手、目标抽屉、路线几何、抓取判断
-│       ├── libero_goal.py   # 兼容层：旧导入路径 cerebel.envs.libero_goal（第 2 阶段删）
 │       └── render.py        # VideoRecorder：经 Scene.render 录视频，多相机拼接，叠加文字（指令、步数、谓词等）
 ├── scripts/
 │   ├── extract_states.py    # 回放原始示教（先按 model_file 恢复设施摆放），提取物体/设施/本体状态
@@ -99,15 +132,15 @@ cerebel/
 │   ├── run_chain.py         # 任务链评估：写死的上层给出两条指令（任务 3、C1~C4），中间层依次执行；stalled 处理、前置条件监控、起始区域移位、done 消抖、诊断用观测变换（关节 / 物体）、逐回合对照；评估方逐步记录末端轨迹、机械臂–设施接触、设施关节与物体位姿
 │   ├── route_metrics.py     # 路线统计（只读）：示教与链式评估第一次碰柜子的步数、贴近柜面时的高度与偏航；多个模型的 C3 汇总表；接触与几何的计算在 envs/libero/probes.py
 │   ├── sensitivity_objects.py  # 敏感性分析（只做前向）："打开中层抽屉"的示教观测里只改一个无关物体，预测动作变多少
-│   ├── c3_world.py          # C3 第二步逐回合分析（只读，需要 run_chain 的 world 记录）：按酒瓶实际高度分组、失败分类
+│   ├── c3_world.py          # C3 第二步逐回合分析（只读，需要 run_chain 的 world 记录）：按酒瓶实际高度分组、失败分类（实现在 evaluation.failures）
 │   ├── traj_classify.py     # C3 第二步轨迹归类（只读，GPU 子序列 DTW）：回放里有没有一段像某条训练指令的示教；验证 V1~V4、敏感性
 │   ├── compute_start_regions.py  # 每条指令的起始区域（训练片段第一帧的末端位置与朝向）→ start_regions.json
 │   ├── augment_fixtures.py  # A′ 反事实增强：只改示教里没动过的设施关节，逐帧设状态重读，检查接触与目标谓词
 │   ├── augment_objects.py   # 物体状态增强：只改片段里没被移动过的一个物体（投放 / 其他技能终态 + 物理放稳），逐帧检查接触、支撑与目标谓词
 │   ├── augment_object_states.py  # 物体增强的第一版（开环重放原动作，输出 LIBERO 格式），只作参考；流水线用 augment_objects.py（开环重放会累积误差）
 │   ├── filter_object_variants.py  # 从物体变体文件里删掉一类变体（留一法），其余原样复制并逐个核对
-│   ├── train_pusht.py       # Push-T 训练（warm-up + 余弦学习率、EMA、梯度裁剪、可选环境评估）
-│   ├── eval_ckpt.py         # 用更多回合单独评估 Push-T checkpoint（从同目录导入 train_pusht）
+│   ├── train_pusht.py       # Push-T 训练（warm-up + 余弦学习率、EMA、梯度裁剪、可选环境评估；Push-T 遗留）
+│   ├── eval_ckpt.py         # 用更多回合单独评估 Push-T checkpoint（从同目录导入 train_pusht，脚本之间仅剩的一处导入；Push-T 遗留）
 │   └── refactor/            # 结构重构的核对工具（见"重构核对工具"）：run_golden.sh、check_golden.sh、trace_diff.py、train_smoke.sh、train_trace_diff.py
 ├── tests/                   # 单元测试：python tests/<文件>.py 或 pytest tests/
 │   ├── test_smoke.py                # Transformer 扩散策略（合成数据）+ Push-T 加载器
@@ -119,6 +152,7 @@ cerebel/
 │   ├── test_layering.py             # 分层：核心模块不载入 LIBERO / 训练数据 / ROS（每个模块在新进程里单独导入）
 │   ├── test_protocols.py            # LiberoGoalScene 满足 Scene 协议：规格、state() 只读、render 与旧写法逐像素相同、horizon
 │   ├── test_control.py              # 控制适配层：透传逐位不变、末端增量换算、尺度 / 夹爪换算、超出范围只统计、频率不同报错
+│   ├── test_config.py               # config.ROOT：默认是项目根目录，CEREBEL_ROOT 可以覆盖
 │   └── reference/ddpm_minidp.py     # mini_dp 的 DDPM 调度器，仅作对照，不改
 ├── test/                    # 探索与验证脚本（不是单元测试）
 ├── runs/                    # checkpoint 与日志，不进 git
@@ -136,7 +170,7 @@ cerebel/
 └── third_party/             # 官方仓库，仅作参考，不进 git：LIBERO、diffusion_policy（Push-T 环境评估时加入 PYTHONPATH）
 ```
 
-## 分层与接口（2026-12 结构重构第 1 阶段）
+## 分层与接口（2026-12 结构重构第 1、2 阶段）
 
 目标：分层清楚、方便打包、方便适配不同的仿真环境；以后接 ROS2 只作为可替换的传输层之一，不进入核心。
 
@@ -164,7 +198,7 @@ cerebel/
   `render(camera, size)`、`close()`。步数上限由环境实现管理（LIBERO：`horizon`，含落稳的 10 步），超过后 `step` 抛异常
   （robosuite 的 `ValueError`），不静默继续。实现：`cerebel.envs.libero.LiberoGoalScene`；LIBERO 专用的部分
   （设施摆放、`set_state`、`physics`）不属于协议。
-- `Planner`（上层）：`start(task)`、`on_event(ev)`、`on_tick(step)` → `Command`，以及 `trace`。实现：`ScriptedPlanner`、`LLMPlanner`。
+- `Planner`（上层）：`start(task)`、`on_event(ev)`、`on_tick(step)` → `Command`，以及 `trace`。实现：`ScriptedPlanner`、`LLMPlanner`（都在 `cerebel.upper`）。
 - `MiddleLayer`（中间层）：`reset`、`set_instruction`、`act() → 动作命令`、`observe(state) → Event 或 None`、`status() → MiddleStatus`、
   `step`。实现：`Cerebel`。
 
@@ -182,20 +216,24 @@ cerebel/
 
 **依赖规则**（`tests/test_layering.py` 强制：每个模块在新进程里单独导入，检查载入了哪些模块）
 - `protocols`、`control`：只依赖 numpy / typing，连 torch、scipy 都不载入。
-- `runtime`、`upper`（含 `eyes`）、`obs`：可以用 torch，不载入 LIBERO / robosuite / MuJoCo / h5py / rclpy、训练数据 `cerebel.data`、
-  环境 `cerebel.envs`。`policies.loading` 同样，但可以载入策略自带的 `cerebel.data.normalizer`。
+- `runtime`、`upper`（含 `eyes`）、`obs`、`policies`（`loading`、`normalizer`）：可以用 torch，不载入 LIBERO / robosuite / MuJoCo / h5py / rclpy、
+  训练数据 `cerebel.data`、环境 `cerebel.envs`。策略不依赖任何数据模块：归一化器是策略自己的（`policies/normalizer.py`）。
+- `runtime` 只有中间层和运行循环，不载入上层 `cerebel.upper`；写死的上层 `upper.scripted` 只依赖 protocols，连 torch 都不载入。
+  （`python -m cerebel.runtime` 的自检用 ScriptedPlanner 驱动循环，自检脚本可以同时用两层。）
 - `cerebel.envs.libero`：导入包不载入 LIBERO（场景按需加载，PEP 562），整个包不依赖 `cerebel.data`。
 - `cerebel.data.libero_goal`：从 `envs.libero.specs` 取任务常量，但不载入 LIBERO。
-- `evaluation` 的 chains / metrics / contacts：不载入 LIBERO，可以离线分析已有结果。
+- `evaluation` 的 chains / metrics / contacts / failures：不载入 LIBERO，可以离线分析已有结果。
 - 运行入口（run_chain、run_upper、chat_upper、eval_libero）之间不互相 import，共享的代码在包里；脚本里不直接碰 LIBERO 内部
   （`scene.env.env`、控制器、`sim.render` 等），LIBERO / MuJoCo 专用的离线工具经 `scene.physics`。
+  分析脚本之间也不互相 import（共享的放进 `evaluation`、`obs`）；唯一的例外是 Push-T 遗留的 `eval_ckpt.py` → `train_pusht.py`。
 
-**兼容层（第 2 阶段删）**：`cerebel.envs.libero_goal`（旧导入路径）；`cerebel.data.libero_goal` 里重新导出的观测函数和任务常量。
+第 2 阶段（2026-12-19）删除了兼容层（`cerebel.envs.libero_goal`，以及 `cerebel.data.libero_goal` 重新导出的观测函数和任务常量），
+旧的导入路径不再可用。
 
 ## 重构核对工具（`scripts/refactor/`）
 
-改代码时证明"默认设置下逐回合不变"的工具。结构重构第 1 阶段（C0~C5b）的每个提交都用它们核对，最后的完整验收
-8 组各 50 回合逐回合相同、训练冒烟逐位相同。
+改代码时证明"默认设置下逐回合不变"的工具。结构重构第 1 阶段（C0~C5b）、第 2 阶段（D1~D5）的每个提交都用它们核对，
+两个阶段最后的完整验收都是 8 组各 50 回合逐回合相同、训练冒烟逐位相同。
 
 ```bash
 CEREBEL_TRACE=/tmp/a.trace python -u scripts/run_chain.py ...                        # 逐步摘要（默认关）
@@ -526,7 +564,7 @@ python -u scripts/traj_classify.py [--selftest | --validate_only]        # C3 �
   上层只看到事件和自己的感知，不接触动作和中间层的数值状态；将来换成大模型时保持这三个方法。
 - 中间层的 done / stalled / timeout 是对单条技能的自评，整个任务是否完成由上层最终判断（设计决定见"上层（大模型）"一节开头）。
 - `on_tick` 是上层的慢环：`run_episode` 每 `TICK_EVERY = 20` 步（1 秒，按回合总步数）调用一次。
-- `ScriptedPlanner`：每个任务一张计划 `[(指令, 前置条件或 None)]`。
+- `ScriptedPlanner`（`cerebel.upper.scripted`）：每个任务一张计划 `[(指令, 前置条件或 None)]`。
   - done → 计划的下一步；插入的指令完成后 resume 原指令。
   - stalled → `on_stall="report"`（默认）只记录、不采取行动；`"retry"` 重新下达一次，再次 stalled 判失败。
   - timeout → 判失败（默认，`on_timeout="finish"`）；`on_timeout="reissue"`（`run_chain.py --on_timeout reissue`）：以 new 模式
@@ -1385,6 +1423,10 @@ v1 对 v2（种子 100：起点仍是官方 50 个初始状态，设施摆放和
 
 ## Push-T 基线（Transformer 扩散策略）
 
+**Push-T 的部分只为复现早期结果保留，不在主线上**：`data/pusht.py`、`policies/diffusion/unet.py`、`scripts/train_pusht.py`、
+`scripts/eval_ckpt.py`、`runs/pusht/`（以及 `tests/test_smoke.py` 里的 Push-T 加载器）。不移动、不再扩展；环境评估要把
+`third_party/diffusion_policy` 加入 PYTHONPATH。
+
 `policies/diffusion` 的 Transformer 扩散策略在 Push-T 上的验证结果（合并进 `src/` 之前在 sandbox 中训练）。
 用 `scripts/eval_ckpt.py` 评估 EMA 权重，每个 checkpoint **200 回合**（环境种子 100000~100199，采样种子默认 0）；
 env = 每回合最大覆盖率的均值，成功率 ± 标准误 √(p(1-p)/n)。checkpoint 与日志在 `runs/pusht/`（不进 git）。
@@ -1478,13 +1520,12 @@ env = 每回合最大覆盖率的均值，成功率 ± 标准误 √(p(1-p)/n)�
 - [ ] C（相关性屏蔽）放在 A′ 之后；接口按"相关性的粒度"一节设计（部件级）
 - [x] 结构重构第 1 阶段（C0~C6，2026-12-18~19）：协议、环境包、控制适配层、评估包，运行入口只依赖接口；
   每个提交逐步摘要相同，完整验收逐回合相同（见"分层与接口""重构核对工具"）
-- [ ] 第 2 阶段：锁定环境文件（conda 的 environment.yml + 固定版本的依赖列表，不做 Docker），CLAUDE.md 写明按它重建环境的步骤
-- [ ] 第 2 阶段：删除 `envs/libero_goal.py` 兼容层和 `data/libero_goal.py` 里的重新导出
-- [ ] 第 2 阶段：`normalizer` 挪到 `policies/`
-- [ ] 第 2 阶段：`c3_world` 的失败分类挪进 `evaluation`（`traj_classify` 不再 import `c3_world`）
-- [ ] 第 2 阶段：`scripts/analyze_states.py` 加 `__main__` 保护（现在导入即运行）
-- [ ] 第 2 阶段：开发依赖加 pyflakes 或 ruff
-- [ ] 第 2 阶段：opencv 只留 opencv-python（先用 pipdeptree 等查清有没有包依赖 opencv-python-headless，结论写进环境说明）
+- [x] 结构重构第 2 阶段（D1~D7，2026-12-19）：删兼容层；normalizer 挪到 `policies/`、ScriptedPlanner 挪到 `upper/`；
+  C3 失败分类挪进 `evaluation/failures.py`、`mean_quat` 挪进 `obs`；`analyze_states.py` 加 `__main__` 保护；ruff（只选 F）；
+  锁定环境（environment.yml + requirements.lock.txt，只留 opencv-python）与 `CEREBEL_ROOT`；Push-T 标为遗留。
+  每个提交摘要 10 组逐步相同、训练冒烟逐位相同；按锁文件新建的环境同样逐步、逐位相同；
+  完整验收（`runs/refactor_golden/accept_p2/`）8 组各 50 回合与已有结果逐回合相同（run_chain 6 组各 50/50、eval 150/150、脚本上层 C1 50/50）
+- [ ] `scripts/` 分子目录（路径改动牵连所有命令和核对脚本，以后再说）
 - [ ] 第 3 阶段：ROS2 传输层（核心不依赖 rclpy；初步思路：分进程，核心在 conda 环境、ROS2 桥在系统 Python，本机 IPC 连接）
 
 ## 待做的实验（按设计原则排序）
