@@ -14,7 +14,8 @@
     ph.contacts_of(object_name) 与这个自由物体接触的其他刚体（按根刚体名：table、设施的 *_main、robot0_base、别的物体）
     ph.translate_object(name, dpos)  把自由物体平移 dpos（世界系，米），速度清零并 forward（诊断用：真实挪动物体）
     ph.arm_controller()         机械臂的控制器对象（robosuite 的 OSC；核对动作标签用，读它的 goal_pos / goal_ori）
-    ph.eef_rot_offset()         C = R_hand^T · R_site：State 里 eef_quat（手部刚体）到控制器跟踪的 grip site 的固定旋转
+    ph.eef_rot_offset()         C = R_hand^T · R_site：State 里 eef_quat（手部刚体）到控制器跟踪的 grip site（TCP）的固定旋转，
+                                直接从模型读（StateSpec.tcp_offset 由它得到；verify_eef_targets.py 用它做独立核对）
     ph.set_control_delta(flag)  OSC_POSE 用增量（True）还是绝对（False）命令；下一次 reset 重建机械臂与控制器时生效
     ph.controller_eef_pose()    控制器下一次 set_goal 会读到的 grip site 位姿（先 forward；robosuite 每个子步开始时也这样做）
 每次访问都重新取仿真：scene.reset 的 hard_reset 会重建仿真，不能长期持有旧的 sim。

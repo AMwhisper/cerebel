@@ -20,7 +20,7 @@ from libero.libero.envs import OffScreenRenderEnv
 from cerebel.envs.libero.fixtures import apply_fixture_placement, demo_fixture_placement, fixture_root_bodies
 from cerebel.envs.libero.physics import LiberoPhysics
 from cerebel.envs.libero.specs import JOINTS, OBJECTS, SITES, bddl_path, instruction_specs
-from cerebel.actions import exp_so3, log_so3, to_world
+from cerebel.actions import exp_so3, log_so3, mat_to_quat, quat_to_mat, to_world
 from cerebel.protocols import BASE, ControlSpec, StateSpec
 
 NOOP = np.array([0, 0, 0, 0, 0, 0, -1], dtype=np.float64)   # 不动、夹爪张开：重置后让物体落稳用
@@ -68,7 +68,7 @@ class LiberoGoalScene:
     control：控制模式。"delta"（默认）= robosuite OSC_POSE 的增量模式，命令是归一化的末端增量，行为与以前完全相同；
       "absolute" = OSC_POSE 的绝对模式（control_delta=False），命令是基座系的末端目标位姿 [位置 3, 朝向轴角 3, 夹爪 1]，
       末端的约定与 State 相同（eef_pos 的 grip site、eef_quat 的手部刚体）。环境自己换成 robosuite 要的世界系 grip site 目标：
-      基座系 → 世界系用 state_spec 的基座位姿；手部刚体 → grip site 乘固定旋转 C（physics.eef_rot_offset()）。
+      基座系 → 世界系用 state_spec 的基座位姿；手部刚体 → grip site（TCP）右乘 state_spec.tcp_offset。
       reset 后落稳的步：增量模式发 NOOP；绝对模式发等价的目标（见 _hold），两种模式的落稳只差 robosuite 的 float32 换算。
     """
     CAMERAS = ("agentview", "robot0_eye_in_hand")
@@ -98,7 +98,7 @@ class LiberoGoalScene:
         self.capabilities = {}                                  # 能力报告（工作空间、夹爪类型等），以后填
         self.state_spec = self._make_state_spec()
         self.control_spec = self._make_control_spec()
-        self._C = self.physics.eef_rot_offset() if control == "absolute" else None   # 手部刚体 → grip site 的固定旋转
+        self._C = quat_to_mat(self.state_spec.tcp_offset) if control == "absolute" else None   # TCP 偏移：手部刚体 → grip site
 
     def _apply_horizon(self):
         if self._horizon is not None:
@@ -106,7 +106,8 @@ class LiberoGoalScene:
             self.env.env.horizon = self._horizon                # reset 不会改回 horizon，但每次都设一遍
 
     def _make_state_spec(self):
-        """物体、标记点、设施关节的名字与顺序；关节类型从 MuJoCo 模型读；机器人基座的位姿（世界系，只记录）。"""
+        """物体、标记点、设施关节的名字与顺序；关节类型从 MuJoCo 模型读；机器人基座的位姿（世界系）；
+        TCP 偏移（eef_quat 的手部刚体 → 控制器跟踪的 grip site，从模型读，保留 12 位小数，去掉 1e-16 的浮点噪声）。"""
         ph = self.physics
         m, d = ph.model, ph.data
         kinds = {2: "slide", 3: "hinge"}                        # mjJNT_SLIDE、mjJNT_HINGE
@@ -114,7 +115,8 @@ class LiberoGoalScene:
         w, x, y, z = (float(v) for v in d.body_xquat[base])     # MuJoCo 是 wxyz
         return StateSpec(objects=tuple(OBJECTS), sites=tuple(SITES), joints=tuple(JOINTS),
                          joint_kinds=tuple(kinds[int(m.jnt_type[m.joint_name2id(j)])] for j in JOINTS),
-                         base_pos=tuple(float(v) for v in d.body_xpos[base]), base_quat=(x, y, z, w))
+                         base_pos=tuple(float(v) for v in d.body_xpos[base]), base_quat=(x, y, z, w),
+                         tcp_offset=tuple(round(float(v), 12) for v in mat_to_quat(ph.eef_rot_offset())))
 
     def _make_control_spec(self):
         """控制规格，从 robosuite 的 OSC 控制器读：动作 1.0 对应 output_max（位置米、朝向弧度）；绝对模式是基座系的目标位姿。"""

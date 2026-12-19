@@ -11,9 +11,9 @@
   p、R 是这一步执行前的实际末端位姿，不是上一步的目标。
 
 **末端的约定与 State 相同**：位置 = 夹爪的 grip site（eef_pos），朝向 = 手部刚体的朝向（eef_quat，xyzw）。
-  robosuite 的控制器跟踪的是 grip site 的朝向，它与手部刚体只差一个固定的旋转 C（R_site = R_hand · C，由 MuJoCo 模型决定；
-  LIBERO 的 Panda 是绕 z 转 −90°）。世界系左乘的增量与右乘的常数可以交换，所以 R* 直接用 eef_quat 的约定表示；
-  需要给控制器绝对目标时，由环境自己乘上 C（envs/libero/scene.py 的绝对模式）。
+  robosuite 的控制器跟踪的是 grip site（TCP）的朝向，它与手部刚体只差一个固定的旋转 C = R(StateSpec.tcp_offset)
+  （R_tcp = R_hand · C；LIBERO 的 Panda 是绕 z 转 −90°，对应真实机械臂的 TCP 偏移）。世界系左乘的增量与右乘的常数可以交换，
+  所以 R* 直接用 eef_quat 的约定表示；需要给控制器绝对目标时，由环境自己乘上 C（envs/libero/scene.py 的绝对模式）。
 
 **基座系**：T_base^{-1} · T（一般的齐次变换，不假定基座只有平移）；基座位姿取自 StateSpec（base_pos、base_quat xyzw）。
 **10 维标签**：[基座系位置 3, 基座系朝向 R* 的 6D（前两列）6, 夹爪 1（原样，-1 张开 / +1 闭合）]。

@@ -53,6 +53,10 @@ def test_members_and_specs():
     assert len(sp.base_pos) == 3 and abs(np.linalg.norm(sp.base_quat) - 1) < 1e-9
     from cerebel.envs.libero.specs import ROBOT_BASE_POS, ROBOT_BASE_QUAT   # 训练数据算基座系标签用的常数
     assert np.allclose(sp.base_pos, ROBOT_BASE_POS, atol=1e-12) and np.allclose(sp.base_quat, ROBOT_BASE_QUAT, atol=1e-12)
+    from cerebel.envs.libero.specs import TCP_OFFSET_QUAT                  # TCP 偏移：与从模型直接读的固定旋转一致
+    from cerebel.actions import quat_to_mat
+    assert np.allclose(sp.tcp_offset, TCP_OFFSET_QUAT, atol=1e-12)
+    assert np.allclose(quat_to_mat(sp.tcp_offset), s.physics.eef_rot_offset(), atol=1e-12)
     cs = s.control_spec
     assert isinstance(cs, ControlSpec)
     assert (cs.kind, cs.dim, cs.pos_scale, cs.rot_scale, cs.hz, cs.limit) == ("eef_delta", 7, 0.05, 0.5, 20.0, 1.0), cs

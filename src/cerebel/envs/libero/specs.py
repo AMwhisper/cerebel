@@ -31,6 +31,10 @@ JOINTS = [
 # 训练数据算基座系的动作标签时用它（训练数据不载入 LIBERO，拿不到 state_spec）。
 ROBOT_BASE_POS = (-0.66, 0.0, 0.912)
 ROBOT_BASE_QUAT = (0.0, 0.0, 0.0, 1.0)
+# TCP 偏移（StateSpec.tcp_offset，xyzw）：State 的 eef_quat 是手部刚体 robot0_right_hand 的朝向，OSC 控制器跟踪的是夹爪中心
+# gripper0_grip_site（TCP）；两者在同一个刚体链上，只差绕 z 轴 −90° 的固定旋转（2026-12-19 从 MuJoCo 模型读出，逐帧相差 1.6e-15；
+# tests/test_protocols.py 检查与 state_spec 一致）。对应真实机械臂控制器里配置的 TCP 偏移。
+TCP_OFFSET_QUAT = (0.0, 0.0, -0.7071067811865476, 0.7071067811865476)
 
 # 复合任务 3 的 BDDL 目标里只有 ['in', 碗, 上层抽屉区域]，没有 open 谓词。
 # "打开上层抽屉"这条拆出来的指令，仿照任务 0 的写法 ['open', 'wooden_cabinet_1_middle_region']，

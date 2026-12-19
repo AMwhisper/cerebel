@@ -47,8 +47,12 @@ class StateSpec:
     joint_kinds: tuple        # 每个关节 "slide" / "hinge"
     frame: str = WORLD        # 状态里位置、朝向所在的坐标系
     quat_order: str = "xyzw"
-    base_pos: tuple | None = None    # 机器人基座在 frame 里的位置（米）；现在只记录，不做换算
+    base_pos: tuple | None = None    # 机器人基座在 frame 里的位置（米）；末端目标位姿（EefTarget，基座系）换算时用
     base_quat: tuple | None = None   # 机器人基座在 frame 里的朝向（xyzw）
+    # TCP 偏移（xyzw）：控制器跟踪的工具中心点（TCP）的朝向相对于 eef_quat 所描述的那个刚体（法兰 / 手部）的固定旋转，
+    # R_tcp = R_eef · R(tcp_offset)。eef_pos 已经是 TCP 的位置，所以只有旋转。对应真实机械臂控制器里配置的 TCP 偏移（工具坐标系）。
+    # LIBERO 的 Panda：eef_quat 是 robot0_right_hand 的朝向，控制器跟踪 gripper0_grip_site，绕 z 转 −90°（specs.TCP_OFFSET_QUAT）。
+    tcp_offset: tuple | None = None
 
 
 @dataclass(frozen=True)
