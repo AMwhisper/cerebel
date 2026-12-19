@@ -87,7 +87,8 @@ cerebel/
 ├── src/cerebel/
 │   ├── config.py            # 超参数；ROOT = 项目根目录（可用 CEREBEL_ROOT 覆盖），数据路径基于它（REGIONS_PATH 等），不依赖当前工作目录
 │   ├── protocols.py         # 接口（只依赖 numpy）：State / StateSpec / ControlSpec、动作命令 PolicyAction / EefDelta / EefTarget、Event / Command、MiddleStatus；Scene / Planner / MiddleLayer 协议（见"分层与接口"）
-│   ├── control.py           # 控制适配层 ControlAdapter：中间层的动作命令 → 环境的控制命令；LIBERO_OSC_ACTIONS（现有 checkpoint 的动作空间）
+│   ├── control.py           # 控制适配层 ControlAdapter：中间层的动作命令 → 环境的控制命令；LIBERO_OSC_ACTIONS（增量动作）、EEF_TARGET_ACTIONS（基座系目标）
+│   ├── actions.py           # 动作表示的换算（只依赖 numpy）：增量 → 控制器目标（OSC_POSE 的公式）、世界系 ↔ 基座系、四元数 / 轴角 / 6D、10 维目标标签
 │   ├── runtime/             # 运行时：中间层与运行循环（不依赖上层）；公开名字都从 cerebel.runtime 导入；python -m cerebel.runtime 自检
 │   │   ├── middle.py        # 中间层 Cerebel（满足 MiddleLayer：act → 动作命令、observe → 事件、status() 快照、check_first）
 │   │   ├── stall.py         # StallDetector 与停滞检测的默认参数
@@ -126,6 +127,7 @@ cerebel/
 ├── scripts/
 │   ├── extract_states.py    # 回放原始示教（先按 model_file 恢复设施摆放），提取物体/设施/本体状态
 │   ├── verify_extraction.py # 用独立来源验证提取结果：与旧数据对照、标记点与 XML 直接计算的位置对照、末端与原记录对照
+│   ├── verify_eef_targets.py    # 核对末端目标标签：逐步与 robosuite 控制器自己的 set_goal 比较（全部示教）
 │   ├── compute_split_points.py  # 用上层抽屉 open 谓词算任务 3 切分点，写入 split_frame 属性
 │   ├── check_libero_scene.py    # 检查 LiberoGoalScene：状态一致性、目标谓词、切分点对照
 │   ├── encode_instructions.py   # 预计算 CLIP 指令编码 + 同义改写 + 元素名字编码 → instruction_embeddings.pt
@@ -158,7 +160,8 @@ cerebel/
 │   ├── test_augment_objects.py      # 物体增强：不换时逐位相同、S2 换算与 XML 核对、完整重读、五种拒绝、变体读取与合并
 │   ├── test_layering.py             # 分层：核心模块不载入 LIBERO / 训练数据 / ROS（每个模块在新进程里单独导入）
 │   ├── test_protocols.py            # LiberoGoalScene 满足 Scene 协议：规格、state() 只读、render 与旧写法逐像素相同、horizon
-│   ├── test_control.py              # 控制适配层：透传逐位不变、末端增量换算、尺度 / 夹爪换算、超出范围只统计、频率不同报错
+│   ├── test_control.py              # 控制适配层：透传逐位不变、末端增量换算、尺度 / 夹爪换算、超出范围只统计、频率不同报错、目标位姿换算
+│   ├── test_actions.py              # 动作表示：与 robosuite 约定的公式、旋转全零沿用上一步、基座系的一般齐次变换、10 维标签
 │   ├── test_config.py               # config.ROOT：默认是项目根目录，CEREBEL_ROOT 可以覆盖
 │   └── reference/ddpm_minidp.py     # mini_dp 的 DDPM 调度器，仅作对照，不改
 ├── test/                    # 探索与验证脚本（不是单元测试）
@@ -193,13 +196,16 @@ cerebel/
   `gripper_qpos`，单位米 / 弧度；可以有额外的键（以后的力、触觉），中间层用哪些由策略的 `ModalitySpec` 决定。
 - `StateSpec`：物体、标记点、关节的名字与顺序、关节类型、坐标系（现在一律世界系）、机器人基座位姿
   （只记录，为以后的基座坐标系、跨机械臂留位置）。
-- `ControlSpec`：控制规格——`kind`（现在是 `eef_delta`：归一化的末端增量）、`dim`、`pos_scale` / `rot_scale`（命令 1.0 对应的米 / 弧度）、
-  `rot_frame`、`gripper`（张开, 闭合）、`hz`、`limit`（每维的取值范围，超出由环境截断）。环境的控制空间和策略的动作空间都用它描述。
+- `ControlSpec`：控制规格——`kind`（`eef_delta`：归一化的末端增量；`eef_target`：末端目标位姿）、`dim`、`pos_scale` / `rot_scale`
+  （命令 1.0 对应的米 / 弧度）、`rot_frame`（eef_delta：增量所在的坐标系；eef_target：目标位姿所在的坐标系）、`gripper`（张开, 闭合）、
+  `hz`、`limit`（每维的取值范围，超出由环境截断）、`rot_repr`（`axis_angle` / `rot6d`）。环境的控制空间和策略的动作空间都用它描述。
+- `StateSpec.tcp_offset`（xyzw）：控制器跟踪的 TCP 朝向相对于 `eef_quat` 那个刚体的固定旋转（`eef_pos` 已经是 TCP 的位置），
+  对应真实机械臂控制器里配置的 TCP 偏移；LIBERO 的 Panda 是绕 z 轴 −90°（`specs.TCP_OFFSET_QUAT`，见"EefTarget 第 1 步"）。
 - 动作命令：`PolicyAction`（策略动作空间里的向量）、`EefDelta`（米 / 轴角弧度 / 夹爪 [-1 张开, +1 闭合]，带 `frame`）、
-  `EefTarget`（末端目标位姿，以后用）。
+  `EefTarget`（末端目标位姿：位置米、朝向 xyzw、夹爪，基座系，末端的约定与 State 相同）。
 - **`EefTarget` 采用机器人基座系（`frame = "base"`）**：2026-12-19 定。理由：对接真实机械臂与 ROS2 时的通行约定
-  （机械臂控制器、MoveIt 等都以基座系给目标）。现在代码里 `EefTarget.frame` 的默认值仍是 `world`（占位，还没实现），实现时改成 `base`；
-  控制适配层用 `StateSpec.base_pos / base_quat` 换到环境的坐标系。
+  （机械臂控制器、MoveIt 等都以基座系给目标）。`EefTarget.frame` 默认 `base`，其他坐标系由适配层报错。环境接受基座系目标
+  （`LiberoGoalScene(control="absolute")`），基座 → 世界、手部刚体 → TCP 的换算都在环境里（见"EefTarget 第 1 步"）。
   - 核对（2026-12-19，三个独立来源一致）：LIBERO-Goal 的基座 `robot0_base` 是世界的直接子刚体，位置 (−0.66, 0, 0.912) 米、
     朝向为单位四元数（与世界系平行）；4 个任务 × 3 个种子 reset 后的 `data.xpos / xquat`、只用 `model.body_pos / body_quat` 算出的位姿、
     50 条示教 `model_file` XML 里记录的位姿，与 `StateSpec` 完全相同。每回合固定（reset 只随机放设施，不动基座）。
@@ -229,12 +235,17 @@ cerebel/
 - `MiddleLayer`（中间层）：`reset`、`set_instruction`、`act() → 动作命令`、`observe(state) → Event 或 None`、`status() → MiddleStatus`、
   `step`。实现：`Cerebel`。
 
-**控制适配层**（`cerebel/control.py`，`ControlAdapter(策略的规格, 环境的规格)`）
-- `PolicyAction`：两个规格完全相同时原样返回同一个数组（不做任何运算，逐位不变）；只有尺度不同的末端增量空间之间按尺度换算。
-- `EefDelta`：换算成 `[dpos / pos_scale, drot / rot_scale, 夹爪]`。
-- 夹爪约定不同：线性映射（张开对张开、闭合对闭合）；控制频率不同、坐标系不同、其他控制方式、`EefTarget`：报错（还没实现）。
+**控制适配层**（`cerebel/control.py`，`ControlAdapter(策略的规格, 环境的规格, 环境的状态规格)`）
+- `PolicyAction`：两个规格完全相同时原样返回同一个数组（不做任何运算，逐位不变）；只有尺度不同的末端增量空间之间按尺度换算；
+  增量动作 → 目标位姿环境：用当前状态换算成基座系目标（`cerebel.actions.delta_target`，旋转全零沿用上一次的目标）；
+  10 维 6D 目标动作（`EEF_TARGET_ACTIONS`）→ 解码成目标位姿。
+- `EefDelta`：增量环境换算成 `[dpos / pos_scale, drot / rot_scale, 夹爪]`；目标位姿环境用当前状态换算成目标。
+- `EefTarget`：必须在基座系；目标位姿环境直接给；增量环境还没有实现，报错。
+- 夹爪约定不同：线性映射（张开对张开、闭合对闭合）；控制频率不同、其他坐标系、其他控制方式：报错（还没实现）。
+- 适配层有状态（上一次给出的目标朝向），每回合 `reset()` 或新建。
 - 超出 [-limit, limit] 的命令：适配层不截断，只统计（命令数、超出的命令数、最大绝对值），运行入口写进每个回合记录的 `control` 字段。
-- `LIBERO_OSC_ACTIONS`：现有 checkpoint 的动作空间（旧 checkpoint 没有记录动作空间，先用常量；以后训练时存进 checkpoint）。
+- `LIBERO_OSC_ACTIONS`：增量动作的空间（旧 checkpoint 没有记录动作空间，按它处理）；`EEF_TARGET_ACTIONS`：基座系 10 维目标动作。
+  新训练的 checkpoint 记录 `action_space`，`policies.loading.policy_action_spec` 据此给适配层。
 
 **状态只有一个来源：环境。**运行循环持有环境最新返回的状态，交给中间层（`observe`）和适配层；运行入口的记录也用这一份
 （或 `Scene.state()`）。中间层不对外提供状态，记录要用的中间层信息取 `status()` 快照。
@@ -1309,7 +1320,7 @@ A′ 种子 0 用已有结果，种子 1（`names_aug_s1`）与 A′ + 物体两
 - 无效挪动全部是挪动后碰到别的东西（#1 的碗常碰盘子或炉灶）；(b) 的实际位移全部是 5.0 厘米，高度变化 0。
 - **两种解释的共同推论**：中间层对被操作物体位置的泛化范围大约只有 ±2.5 厘米（示教覆盖的范围）。方案 B 和换布局之前，
   需要先扩大被操作物体初始位置的覆盖范围。A′ / 物体增强只能改示教里没动过的东西（非目标的设施关节和物体），覆盖被操作物体需要
-  生成新的示教——以物体为参照变换末端轨迹再重放（MimicGen 类方法），依赖末端目标位姿命令 `EefTarget`（协议里已有，还没实现）。
+  生成新的示教——以物体为参照变换末端轨迹再重放（MimicGen 类方法），依赖末端目标位姿命令 `EefTarget`（第 1 步已实现，见"EefTarget 第 1 步"）。
   实验 3b 之后的顺序：`EefTarget` → 示教生成 → 方案 B → ROS2。
 - 与诊断 2 合起来："对 ≤ 2 厘米观测噪声不敏感"不能当作鲁棒的证据：在示教范围很窄的固定布局下，不读观测也会得到同样的结果。
 
@@ -1348,6 +1359,85 @@ A′ 种子 0 用已有结果，种子 1（`names_aug_s1`）与 A′ + 物体两
   预测"#7 的失败回合距离更大（p < 0.05）"**不成立**；"#1、#2 无显著差别"成立。100 个回合只用了 50 个初始状态（每个两次），
   回合之间不独立，所以另按初始状态汇总（两次都成功 / 有失败）作对照，结论相同。评估的初始位置都在示教范围内（离均值 ≤ 2.8 厘米），
   范围内离中心远一点并不更难——#7 的失败另有原因。
+
+### EefTarget 第 1 步：只换动作表示（2026-12-19；数据不变）
+
+依据：一次只改一个变量（只换动作标签与环境的控制模式；观测、数据、超参数、训练设置都不变）；独立来源核对。
+代码：`cerebel/actions.py`（只依赖 numpy）、`LiberoGoalScene(control=...)`、`ControlAdapter`、`train_libero.py --action_space`、
+`eval_libero.py --control`；提交 7989e5a（1a）、e08537d（1b）、8b2cf3b（1c）、b6fba3f（tcp_offset）。
+
+**1a 标签还原**（`scripts/verify_eef_targets.py`）
+- 公式（robosuite 1.4 OSC_POSE 增量模式，`osc.py` 的 `set_goal`）：先截断到 [-1, 1]；p* = p + 0.05·a_pos；R* = Exp(0.5·a_rot)·R
+  （世界系左乘）；a_rot 三维恰好全为 0 时 robosuite 不更新目标朝向，R* 沿用上一步的 R*。p、R 是这一步执行前的实际末端位姿。
+  世界系 → 基座系用一般的齐次变换 T_base^{-1}·T，基座位姿取自 StateSpec（训练数据用 `specs.ROBOT_BASE_*`，测试保证与 StateSpec 相同）。
+  10 维标签 = [基座系位置 3, 基座系 R* 的 6D 6, 夹爪 1]。
+- 独立来源核对（全部 500 条示教、63728 步）：把仿真设成 states[t]、强制控制器更新，在增量模式下调用控制器自己的
+  `set_goal(actions[t])`，读它内部的 goal_pos / goal_ori，与离线还原比较：**位置误差 0 米，朝向误差最大 4.2e-8 弧度**
+  （robosuite `quat2mat` 的 float32），判据 < 1e-6 通过。旋转全零的步 2852 个，其中 302 个在示教开头（96 条示教）：
+  录制时控制器的"上一步目标"不可知，约定为第 0 帧的实际位姿（核对时在第 0 步 `reset_goal()`），按这个约定也是 0 误差。
+- 与原来设想不同的三处：
+  1. **位置与朝向不是同一个参考点**：State 的 `eef_pos` 是夹爪中心 `gripper0_grip_site`（控制器跟踪的 TCP），`eef_quat` 却是手部刚体
+     `robot0_right_hand` 的朝向（robosuite 的 `robot0_eef_quat`）。两者在同一个刚体链上，只差绕 z 轴 −90° 的固定旋转（逐帧差 1.6e-15）。
+     写成规格里的常量 `StateSpec.tcp_offset`（LIBERO 的值 `specs.TCP_OFFSET_QUAT`），对应真实机械臂控制器里配置的 TCP 偏移（工具坐标系）。
+     世界系左乘的增量与右乘的常数可以交换，所以标签直接用 eef_quat 的约定，环境（绝对模式）自己乘上 tcp_offset。
+  2. **原始文件里录制时的观测不能当标签的位姿**：`obs/ee_pos`、`robot_states`（错开一步）与回放读出的状态差 0.76 毫米 / 3.2e-3 弧度
+     （录制与回放的差别，见"关于 LIBERO 数据的已验证事实"）；控制器读到的位姿与提取文件的 `eef_pos` 逐位相同、与 `eef_quat`·tcp_offset
+     差 5e-16。标签用提取文件（回放读出）的位姿。
+  3. **量朝向误差不能用 arccos((tr−1)/2)**：robosuite 的矩阵有 ~3.6e-9 的不正交，arccos 在小角度处把它放大成 ~6e-5 弧度；
+     改用 atan2(|反对称部分|, (tr−1)/2)（`actions.rot_angle`）。
+- A′ / 物体增强的变体只换 site_pos、fixture_qpos 或 obj_pos、obj_quat，末端位姿和动作永远取原片段，标签原样复用。
+
+**1b 环境绝对模式 + 适配层**
+- `LiberoGoalScene(control="absolute")`：OSC_POSE 的 `control_delta=False`（改 `env.robot_configs`，hard reset 时按它重建机械臂和控制器）；
+  `control_spec` = eef_target、基座系、轴角；命令是基座系的目标位姿 [位置, 轴角, 夹爪]（State 的末端约定），**环境接受基座系目标，
+  基座 → 世界、手部刚体 → TCP 的换算都在环境里**（与真实机械臂的驱动一致；2026-12-19 定）。默认 `control="delta"`，行为完全不变
+  （golden 10 组逐步相同、训练冒烟逐位相同）。
+- `ControlAdapter(policy_spec, env_spec, state_spec)`：增量动作 / EefDelta → 用当前状态换算成基座系目标（同 1a，旋转全零沿用适配层
+  上一次的目标）；EefTarget 必须在基座系；10 维 6D 目标动作解码。适配层有状态，`reset()` 或每回合新建。
+- 两个 robosuite 的细节：
+  1. **观测比控制器读的位姿早约 4 毫秒**：观测按 20 Hz 采样，采样点在控制步结束前约 2 个仿真子步（子步 2 毫秒）；控制器在下一步开始时
+     先 `forward` 再读位姿（`physics.controller_eef_pose()`）。所以 State 的末端位姿与控制器用的差到 0.6 毫米 / 5e-3 弧度，
+     适配层从 State 算出的目标与增量模式控制器的目标不可能逐位相同（不是浮点顺序的问题）。训练数据由 set_state 读回，没有这个差。
+  2. **reset 后落稳的第一步会拉偏**：`set_state` 之后控制器缓存的末端位姿不更新（只有 `run_controller` 之后才重新读），增量模式落稳的
+     第一步目标是控制器重建时的位置（不是 set_state 之后的实际位置，差约 1.9 厘米），之后每步才是当前位置。这是现有评估一直以来的行为；
+     绝对模式照样复现（`_hold`），两种模式落稳后末端差 0.06 毫米。
+- 闭环核对（不训练）：`names_aug_objaug/ep0100.pt` 在绝对模式下 11 × 50（种子 0）**474/550**，增量模式 475/550，差 −1，Fisher p = 1，**通过**
+  （判据：差 ≤ 4 且 p ≥ 0.05）。逐回合结局相同 509/550（92.5%），步数完全相同 167/550（30.4%）。每步"适配层目标 vs 增量模式控制器目标"
+  最大差 1.4 毫米 / 6.3e-3 弧度（每回合最大值的中位 0.9 毫米 / 1.7e-3）。这是"由观测算出的目标"与"控制器自身的目标"之差，
+  来自上面约 4 毫秒的采样时差，**不是 OSC 的跟踪误差**。
+  结果在 `runs/libero/names_aug_objaug/eval_ep0100_n50_s0_abs/`，日志同名 `.log`。
+
+**1c 用新标签训练**（`train_libero.py --action_space eef_target`；checkpoint 记录 `action_space`（kind、dim、frame、rot_repr），
+`policies.loading.policy_action_spec` 据此给适配层；旧 checkpoint 按 LIBERO_OSC_ACTIONS）
+- 过拟合（32 个窗口、3000 步、`--object_names`）：loss 0.815 → 0.034（增量标签 0.857 → 0.041），EMA 采样误差 0.053 归一化单位（增量 0.054），通过。
+- **同样的归一化误差，物理误差差很多**：目标位姿的位置误差中位 35 毫米 / 95 分位 61 毫米、朝向 2.9° / 8.2°；增量标签约 5 毫米。
+  目标位姿归一化后 1 个单位是整个工作空间的一半，增量是一步 5 厘米。闭环结果没有因此变差（见下），但精度要求更高的任务可能受影响。
+  备选：以后改成预测"相对当前位姿的目标"（目标 − 当前，仍在基座系）——这属于另一个变量，现在不做。
+- 训练：`runs/libero/names_aug_objaug_eeft`（种子 0）、`names_aug_objaug_eeft_s1`（种子 1），与 names_aug_objaug 相同的设置，只改动作空间；
+  约 12 秒 / epoch；最终验证 loss 0.0098（标签不同，不能与增量模型比）。
+- 评估：绝对模式，11 × 50，`--seed 0`；增量模型也在绝对模式环境下评估（同一环境、回合种子相同）。
+
+  | 训练种子 | 增量（绝对模式环境） | 目标位姿 | 差 | Fisher p | 结局相同 |
+  |---|---|---|---|---|---|
+  | 0 | 474/550 = 86.2% | 499/550 = 90.7% | +4.5 点 | 0.023 | 463/550 |
+  | 1 | 472/550 = 85.8% | 482/550 = 87.6% | +1.8 点 | 0.42 | 436/550 |
+  | 合并（按种子分层） | | | **+3.2 点，95% 区间 [+0.4, +5.9]** | CMH p = 0.024 | |
+
+  - 判据（种子 1 开跑前写定）：非劣 = 合并差值 95% 区间下限 > −4 点 → **成立**；"目标位姿更好" = 两个种子的差都为正且 CMH p < 0.05 → **成立**。
+    预测"非劣成立、种子 1 的差值明显小于 +24"都对。
+  - **判据的修改如实记下**：种子 0 评估前写的判据是"低不超过 4 点且 p ≥ 0.05"，这是双边的——显著变好也算不满足。
+    第 1 步的目的是"目标位姿不比增量差"，应当是非劣性检验，双边是设计错误；种子 0 的结果（+24，p = 0.029）触发了停下，改为上面的判据后补了种子 1。
+  - 逐条（目标 − 增量，种子 0 / 种子 1）：两个种子方向一致变好的有 #10（+7 / +3）、#9（+3 / +7）、#3（+6 / +1）、#7（+3 / +2）、#1（+1 / +1）；
+    不一致的 #4（+3 / −5）、#0、#6（各 −1 / +1）；#2、#5、#8 有一边为 0。单条都只有 50 回合，不显著。失败全部是超时。
+  - **结论：目标位姿不比增量差**（非劣性成立：合并差值 +3.2 点，95% 区间 [+0.4, +5.9]）。有变好的初步证据（两个种子方向一致，
+    CMH p = 0.024），但种子 1 单独不显著，区间下限接近 0，不作为确定结论。
+  - 单条指令的差异只做描述：同一个增量模型、相同的回合种子，只换环境模式（增量 475/550 → 绝对 474/550），#7 就是 31 对 37——
+    单条指令 ±6 回合可以完全来自轨迹分叉。前一次报告的"#7 +9"里有一部分就是这种波动。
+  - **默认中间层不变**（仍是 `names_aug_objaug/ep0100.pt`）；`names_aug_objaug_eeft` 记为候选，待任务链评估与
+    "动作表示 × 示教覆盖"实验之后再决定。
+  - 结果在 `runs/libero/<模型>/eval_ep0100_n50_s0_abs/`（模型：names_aug_objaug、names_aug_objaug_s1、names_aug_objaug_eeft、names_aug_objaug_eeft_s1）；
+    日志 `runs/libero/names_aug_objaug/eval_ep0100_n50_s0_abs.log`、`runs/libero/eval_names_aug_objaug_s1_ep0100_abs.log`、
+    `runs/libero/eval_names_aug_objaug_eeft_ep0100.log`、`runs/libero/eval_names_aug_objaug_eeft_s1_ep0100.log`。
 
 ## 上层（大模型）（`cerebel.upper`、`scripts/run_upper.py`）
 
@@ -1659,7 +1749,10 @@ env = 每回合最大覆盖率的均值，成功率 ± 标准误 √(p(1-p)/n)�
 - [x] 感知噪声敏感度（诊断 2）：≤ 2 厘米的抖动 / 偏差、朝向跳变都没有可测出的影响（检出力约 4 点）
 - [x] 实验 3：被操作物体的观测或真实位置偏离示教范围约 5 厘米时，策略不跟随观测；真实挪动后大幅下降（见"实验 3"）
 - [x] 实验 3b：示教范围内（2~3 厘米）只改观测，三条指令都不跟随观测，支持"记位置"（见"实验 3b"）
-- [ ] `EefTarget`（基座系，2026-12-19 定）→ 示教生成 → 方案 B → ROS2
+- [x] `EefTarget` 第 1 步（只换动作表示，2026-12-19）：标签与 robosuite 逐步核对、环境绝对模式 + 适配层、目标位姿训练；
+  非劣性成立（合并 +3.2 点，95% 区间 [+0.4, +5.9]）；默认中间层不变，`names_aug_objaug_eeft` 为候选（见"EefTarget 第 1 步"）
+- [ ] 任务链评估与"动作表示 × 示教覆盖"实验之后，再决定默认中间层是否换成目标位姿
+- [ ] 示教生成 → 方案 B → ROS2
 - [ ] 扩大被操作物体初始位置的覆盖范围（方案 B、换布局之前）：生成新示教，候选 MimicGen 类方法（依赖 `EefTarget`）
 - [ ] C（相关性屏蔽）放在 A′ 之后；接口按"相关性的粒度"一节设计（部件级）
 - [x] 结构重构第 1 阶段（C0~C6，2026-12-18~19）：协议、环境包、控制适配层、评估包，运行入口只依赖接口；
@@ -1682,3 +1775,7 @@ env = 每回合最大覆盖率的均值，成功率 ± 标准误 √(p(1-p)/n)�
 - 角色标签（操作对象 / 目标位置 / 其他，由上层指定）——见"指令编码"一节的结论
 - 措辞不同的指令（同义改写）——检验语言泛化
 - 训练中未出现的技能-对象组合（如"把奶酪放到炉灶上"）——检验技能复用
+- 示教生成（扩大被操作物体初始位置的覆盖范围；以物体为参照变换末端轨迹再重放，依赖 `EefTarget`）——只记录计划，还没实现：
+  - 每条生成的示教保存元数据：`source_demo_ids`（支持多个来源，片段级保存来源映射）、`source_frame_id`、`segment_id`、
+    `reference_object_id`、`reference_pose`、`applied_transform`、`is_interpolated`、`generation_seed`。只保存，不输入模型。
+  - 先划分训练 / 验证，再分别生成；任何包含验证来源的合成示教都不得进入训练集。
