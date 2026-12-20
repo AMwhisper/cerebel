@@ -178,11 +178,13 @@ DISPLACE_SETTLE = 10                                                # 真实挪�
 DISPLACE_Z_TOL = 0.01                                               # 落稳前后物体高度变化超过它（米）算没放稳
 
 
-def choose_displacement(scene, start, seed, fixtures, obj, scale, goal, rng, tries=DISPLACE_TRIES):
+def choose_displacement(scene, start, seed, fixtures, obj, scale, goal, rng, tries=DISPLACE_TRIES, settle=DISPLACE_SETTLE,
+                        reset_settle=None):
     """为一个回合选一个有效的水平偏移，并把物体真实挪过去。
 
-    每次尝试：scene.reset(start, seed, fixtures)（与不挪时完全相同的起点）→ 方向在水平面上均匀、大小 scale 的偏移 →
-    把 obj 真实平移过去（速度清零）→ 检查 → DISPLACE_SETTLE 步"不动"落稳 → 再检查。有效 = 两次检查都满足：
+    每次尝试：scene.reset(start, seed, fixtures, settle=reset_settle)（与不挪时完全相同的起点；None = 场景的 settle_steps）
+    → 方向在水平面上均匀、大小 scale 的偏移 → 把 obj 真实平移过去（速度清零）→ 检查 → settle 步"保持"落稳
+    （scene.hold：按控制模式执行，两种模式步数相同）→ 再检查。有效 = 两次检查都满足：
       只与桌面接触（不碰别的物体、设施、机械臂，也没有悬空）；落稳前后高度变化 < DISPLACE_Z_TOL；指令谓词 goal 为假。
     无效就换一个方向重来（重新 reset），最多 tries 次。rng 只用来抽方向：同一回合的观测挪动（obs）与真实挪动（real）
     用同一个 rng 种子，选出的方向相同。
@@ -190,13 +192,12 @@ def choose_displacement(scene, start, seed, fixtures, obj, scale, goal, rng, tri
     说明 {"ok", "offset"（选中的偏移，米）, "tries"（用了几次）, "attempts"（每次的偏移与无效原因）,
           "actual"（落稳后物体相对挪动前的实际位移，米）}。
     """
-    from cerebel.envs.libero.scene import NOOP
     i = OBJECTS.index(obj)
     attempts = []
     for _ in range(tries):
         th = rng.uniform(0, 2 * np.pi)
         off = scale * np.array([np.cos(th), np.sin(th), 0.0])
-        state = scene.reset(start, seed=seed, fixtures=fixtures)
+        state = scene.reset(start, seed=seed, fixtures=fixtures, settle=reset_settle)
         p0 = np.array(state["obj_pos"][i])
         ph = scene.physics
         ph.translate_object(obj, off)
@@ -205,8 +206,7 @@ def choose_displacement(scene, start, seed, fixtures, obj, scale, goal, rng, tri
         if c != {"table"}:
             why = "moved:" + (",".join(sorted(c)) or "no_contact")
         else:
-            for _ in range(DISPLACE_SETTLE):
-                state = scene.step(NOOP)
+            state = scene.hold(settle)
             c = ph.contacts_of(obj)
             dz = float(state["obj_pos"][i][2] - p0[2])
             if c != {"table"}:

@@ -20,6 +20,7 @@ from libero.libero.envs import OffScreenRenderEnv
 from cerebel.envs.libero.fixtures import apply_fixture_placement, demo_fixture_placement, fixture_root_bodies
 from cerebel.envs.libero.physics import LiberoPhysics
 from cerebel.envs.libero.specs import JOINTS, OBJECTS, SITES, bddl_path, instruction_specs
+from cerebel.envs.libero.substeps import SUBSTEP_ENV, SubstepRecorder
 from cerebel.actions import exp_so3, log_so3, mat_to_quat, quat_to_mat, to_world
 from cerebel.protocols import BASE, ControlSpec, StateSpec
 
@@ -70,10 +71,13 @@ class LiberoGoalScene:
       末端的约定与 State 相同（eef_pos 的 grip site、eef_quat 的手部刚体）。环境自己换成 robosuite 要的世界系 grip site 目标：
       基座系 → 世界系用 state_spec 的基座位姿；手部刚体 → grip site（TCP）右乘 state_spec.tcp_offset。
       reset 后落稳的步：增量模式发 NOOP；绝对模式发等价的目标（见 _hold），两种模式的落稳只差 robosuite 的 float32 换算。
+    settle_steps：reset 后"保持"落稳的步数（默认 10，两种模式相同；reset(settle=...) 可以单次改）。挪动物体之后的落稳用 hold(n)。
+    substeps：子步接触记录器（默认关；或设环境变量 CEREBEL_SUBSTEPS）。开了之后 scene.substeps 是 SubstepRecorder，
+      每次 reset 清空并挂到新的仿真上（见 substeps.py）；只读 sim.data，不改变轨迹。
     """
     CAMERAS = ("agentview", "robot0_eye_in_hand")
 
-    def __init__(self, task_id, image_size=128, settle_steps=10, horizon=None, control="delta"):
+    def __init__(self, task_id, image_size=128, settle_steps=10, horizon=None, control="delta", substeps=False):
         assert control in ("delta", "absolute"), control
         self.control = control
         suite = benchmark.get_benchmark_dict()["libero_goal"]()
@@ -99,6 +103,11 @@ class LiberoGoalScene:
         self.state_spec = self._make_state_spec()
         self.control_spec = self._make_control_spec()
         self._C = quat_to_mat(self.state_spec.tcp_offset) if control == "absolute" else None   # TCP 偏移：手部刚体 → grip site
+        self.substeps = None                                    # 子步接触记录器（默认关）
+        if substeps or os.environ.get(SUBSTEP_ENV):
+            ph = self.physics
+            self.substeps = SubstepRecorder({o: ph.object_root_body(o) for o in OBJECTS}, ph.fixture_roots(),
+                                            ph.arm_controller().eef_name)
 
     def _apply_horizon(self):
         if self._horizon is not None:
@@ -142,8 +151,9 @@ class LiberoGoalScene:
         self._obs = self.env.set_init_state(flat_state)
         return read_state(self.env, self._obs)
 
-    def reset(self, init=None, seed=None, fixtures=None):
+    def reset(self, init=None, seed=None, fixtures=None, settle=None):
         """开始一个回合：env.seed → env.reset() → [恢复设施位姿] → 设置状态 → 若干步"不动"让物体落稳，返回此时的状态。
+        settle：落稳的步数（"保持"，见 hold），None = 构造时的 settle_steps（默认 10）。
 
         init：79 维扁平仿真状态（如官方初始状态 init_states[i]、示教的某一帧）；None = init_states[0]。
 
@@ -162,16 +172,48 @@ class LiberoGoalScene:
             self.env.seed(seed)                                 # LIBERO 的 seed 就是 np.random.seed
         self.env.reset()
         self._apply_horizon()
+        if self.substeps is not None:                           # hard reset 重建了仿真：重新挂上记录器
+            self.substeps.attach(self.env.env.sim)
         if fixtures:
             self.set_fixture_placement(fixtures)
         self.set_state(init)
         hold_R = np.array(self.physics.arm_controller().goal_ori) if self.control == "absolute" else None
-        for _ in range(self.settle_steps):
-            self._obs, _, _, _ = self.env.step(NOOP if hold_R is None else self._hold(hold_R))
+        for _ in range(self.settle_steps if settle is None else settle):
+            self._env_step(NOOP if hold_R is None else self._hold(hold_R), "reset")
         state = read_state(self.env, self._obs)
         if self._trace:
             self._trace.write(f"reset seed={seed} fixtures={int(bool(fixtures))} {state_digest(state)}\n")
         return state
+
+    def hold(self, n):
+        """n 步"保持"（不动、夹爪张开），返回之后的状态。挪动物体之后的落稳用它（evaluation.diagnostics.choose_displacement）。
+        按控制模式执行：
+          增量模式：发 NOOP——与以前的 scene.step(NOOP) 是同样的 env.step 调用与逐步摘要，逐位相同；
+          绝对模式：发 _hold 的保持目标（朝向 = 此刻控制器的目标朝向，增量模式的 NOOP 也不更新它）。_hold 给的已经是
+            robosuite 的世界系 grip site 命令，直接交给 env.step，不再经 step 做一次基座 → 世界的变换；逐步摘要也记为 step 行。
+            （以前用 scene.step(NOOP)：绝对模式下 NOOP 会被当成"基座原点、零朝向、夹爪张开"的目标位姿。）"""
+        if self.control == "delta":
+            state = self.state()
+            for _ in range(n):                                  # 与 step(NOOP) 相同的调用与逐步摘要，记录器里记为 hold
+                a = np.asarray(NOOP, dtype=np.float64)
+                self._env_step(a, "hold")
+                state = read_state(self.env, self._obs)
+                if self._trace:
+                    self._trace.write(f"step {digest(a)} {state_digest(state)}\n")
+            return state
+        hold_R = np.array(self.physics.arm_controller().goal_ori)
+        for _ in range(n):
+            cmd = self._hold(hold_R)
+            self._env_step(cmd, "hold")
+            if self._trace:
+                self._trace.write(f"step {digest(cmd)} {state_digest(read_state(self.env, self._obs))}\n")
+        return read_state(self.env, self._obs)
+
+    def _env_step(self, cmd, kind):
+        """robosuite 的 env.step（所有推进物理的地方都经过这里）；开了子步记录器时先标记这一步的种类。"""
+        if self.substeps is not None:
+            self.substeps.begin_step(kind)
+        self._obs, _, _, _ = self.env.step(cmd)
 
     # ---------------- 绝对模式 ----------------
     def _hold(self, goal_R_site):
@@ -225,7 +267,7 @@ class LiberoGoalScene:
         "executing action in terminated episode"），不静默继续——与 cerebel.protocols.Scene 的约定一致。
         """
         a = np.asarray(action, dtype=np.float64)
-        self._obs, _, _, _ = self.env.step(a if self.control == "delta" else self._to_robosuite(a))
+        self._env_step(a if self.control == "delta" else self._to_robosuite(a), "step")
         state = read_state(self.env, self._obs)
         if self._trace:
             self._trace.write(f"step {digest(a)} {state_digest(state)}\n")
