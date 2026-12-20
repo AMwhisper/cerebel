@@ -477,9 +477,26 @@ nohup python -u scripts/train_libero.py --out runs/libero/names_aug_objaug --obj
 
 `runs/libero/{base,names}_v1_fixed_placement/` 是用 v1 数据（设施摆放错误）训练、完成 58 个 epoch 后停止的两组，不是基线；它们的原始日志被误覆盖，`runs/libero/*_v1_fixed_placement.log` 是从 checkpoint 里的验证 loss 重建的摘要。
 
-**长期保留的对照模型：`runs/libero/names/ep0100.pt`（names，种子 0）。不得删除或覆盖。**理由：目前唯一明显跟随被操作物体观测位置的模型
-（实验 3c：G_cmd 0.378，其余 7 个模型 ≤ 0.046；同一配置换训练种子的 `names_s1` 只有 0.031，重新训练不保证得到同样的模型）；
-诊断 1 里它也借无关物体（碗、酒瓶）的位置当参照。`runs/` 不进 git。
+**长期保留的对照模型：`runs/libero/names/`（names，种子 0）与 `runs/libero/names_s1/`（names，种子 1）。不得删除或覆盖。**
+- names 种子 0（`ep0100.pt`）：目前唯一明显跟随被操作物体观测位置的模型（实验 3c：G_cmd 0.378，其余 7 个模型 ≤ 0.046）；
+  诊断 1 里它也借无关物体（碗、酒瓶）的位置当参照。重新训练不保证得到同样的模型。
+- names_s1 一并保留：与 names 种子 0 构成"同配置、不同种子"的对照（实验 3c 的 G_cmd 0.03 对 0.38）。
+- `runs/` 不进 git。**备份**（2026-12-19）：`~/cerebel_backups/control_models_20261219/`，两个目录完整复制（`cp -a`；names 861 个文件、
+  names_s1 193 个），另加训练日志 `names.log`、`names_s1.log`；备份已设为只读。注意备份与 `runs/` 在同一块磁盘上，防误删、误覆盖，不防磁盘损坏。
+- SHA-256 清单：备份目录里的 `SHA256SUMS`，全部 1056 个文件，路径相对 `runs/libero/`（`cd runs/libero && sha256sum -c <清单>` 核对）；
+  清单本身的 SHA-256 为 `fbb9326005576eaf09dadbcb99a5e9bafe5d59adb109633a39a906518f5d6cba`。复制前后源目录的清单不变，
+  复制后在备份处重算，1056 个逐个一致。清单是 2026-12-19 的快照：以后的评估结果还会写进这两个目录，checkpoint 不会再变。
+- 训练时的 git 提交号：checkpoint（`args` 等字段）和训练日志里都没有记录。
+- 主要文件的 SHA-256（`latest.pt` 与 `ep0100.pt` 字节不同，都保留）：
+
+  | 文件 | SHA-256 |
+  |---|---|
+  | `names/ep0100.pt` | `9d8c9a5e8042a50aa0e9d9f5d740a8d9f06a2d0c18e4e56330e49de3556969bc` |
+  | `names/latest.pt` | `84dd8717eaf71c5d17eb08d165ac941fe6e13ff5e5d7a2937683098325780e7b` |
+  | `names.log`（训练日志） | `7a297466fd079f6626d6051fa681bd63b80c72f8f250c53159a60dec40536a72` |
+  | `names_s1/ep0100.pt` | `12039bb5cbccfcb167bd687181fb4ff5c13e58631c486711bd46170e29a9a4da` |
+  | `names_s1/latest.pt` | `3d3bdeb3a12baa8b9973eb91a3350375e1c50e93df50f9865037394c94109b6c` |
+  | `names_s1.log`（训练日志） | `a1cc598f116a67b3b7fef99b70e96bfd1a571df43cc0339987edcb0bb5d0feb8` |
 
 - 默认超参数与 Push-T 相同（batch 64、lr 1e-4、warm-up 1000 + 余弦、d=256、编码器 2 / 解码器 6、dropout 0.1、
   T=16 / To=2 / Ta=8、DDIM 10），`--epochs 100`、`--seed 0`；8.90M 参数（`--object_names` 9.17M）；
