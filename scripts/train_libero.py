@@ -18,6 +18,8 @@
 --max_steps N（默认 0 = 不限）：训练到第 N 步就停（这个 epoch 照常算验证 loss、存 checkpoint）；学习率曲线仍按 --epochs 算。
 --loss_trace 文件（默认不写）：核对用，JSON 行——第一行是归一化器的全部缓冲区（数值原样），之后每步一行 loss，
 最后一行是验证 loss 和最终权重（policy、EMA）的摘要。两个开关都不改变训练本身。
+来源信息（cerebel.provenance）：训练开始时把 git 提交号、有没有未提交改动（有就记 diff 的 SHA-256，原文另存为运行目录里的
+git_diff.patch）、environment.yml 的 SHA-256、完整命令行写进日志，并存进每个 checkpoint 的 "provenance"；不改变训练的数值。
 """
 import argparse, hashlib, json, math, os, time                      # 标准库
 import numpy as np                                                  # 数值计算
@@ -27,6 +29,7 @@ from cerebel.data.libero_goal import LiberoGoalTokenDataset, load_segments  # �
 from cerebel.obs.libero_goal import OBJECT_NAMES, SITE_NAMES      # 元素名字
 from cerebel.policies.diffusion import EMA                          # 权重的滑动平均
 from cerebel.policies.loading import build_policy, policy_action_spec   # 按超参数构建策略（评估时用同一个函数）、动作空间
+from cerebel.provenance import collect as collect_provenance, log_lines as provenance_lines   # 来源信息
 
 
 def cosine_lr(step, total, warmup):                                 # 线性 warm-up，然后余弦衰减
@@ -93,6 +96,9 @@ def main():                                                         # 入口
     if os.path.exists(os.path.join(args.out, "latest.pt")):         # 不覆盖已有实验的结果
         raise SystemExit(f"{args.out} 里已有 checkpoint，请换一个 --out")
     os.makedirs(args.out, exist_ok=True)                            # 输出目录
+    provenance = collect_provenance(args.out)                       # 来源信息（有未提交改动时 diff 原文存进输出目录）
+    for line in provenance_lines(provenance):
+        print(line, flush=True)
     torch.manual_seed(args.seed); np.random.seed(args.seed)         # 固定随机种子
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")  # 设备
 
@@ -119,7 +125,8 @@ def main():                                                         # 入口
             "instruction_embeddings": train_ds.instr_emb,           # [n_instr, 512]，与指令表顺序一致
             "embedding_model": train_ds.embedding_model,            # 用哪个 CLIP 模型编码的
             "action_space": {"kind": act_spec.kind, "dim": act_spec.dim, "frame": act_spec.rot_frame,   # 动作空间与坐标系
-                             "rot_repr": act_spec.rot_repr}}
+                             "rot_repr": act_spec.rot_repr},
+            "provenance": provenance}                              # 来源信息（旧 checkpoint 没有）
     if args.object_names:                                           # 名字向量也存下来，评估时原样拼进元素
         meta["element_names"] = {"objects": list(OBJECT_NAMES), "sites": list(SITE_NAMES)}
         meta["name_embeddings"] = train_ds.name_emb                 # {"objects": [4, 512], "sites": [7, 512]}
