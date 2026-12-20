@@ -89,7 +89,7 @@ cerebel/
 │   ├── protocols.py         # 接口（只依赖 numpy）：State / StateSpec / ControlSpec、动作命令 PolicyAction / EefDelta / EefTarget、Event / Command、MiddleStatus；Scene / Planner / MiddleLayer 协议（见"分层与接口"）
 │   ├── control.py           # 控制适配层 ControlAdapter：中间层的动作命令 → 环境的控制命令；LIBERO_OSC_ACTIONS（增量动作）、EEF_TARGET_ACTIONS（基座系目标）
 │   ├── actions.py           # 动作表示的换算（只依赖 numpy）：增量 → 控制器目标（OSC_POSE 的公式）、世界系 ↔ 基座系、四元数 / 轴角 / 6D、10 维目标标签
-│   ├── provenance.py        # 训练产物的来源信息（只用标准库）：git 提交号、未提交改动的 diff 与哈希、environment.yml 的哈希、命令行
+│   ├── provenance.py        # 训练产物的来源信息（只用标准库）：git 提交号、未提交改动的 diff 与哈希、environment.yml 的哈希、命令行；数据文件的哈希、划分清单的哈希
 │   ├── runtime/             # 运行时：中间层与运行循环（不依赖上层）；公开名字都从 cerebel.runtime 导入；python -m cerebel.runtime 自检
 │   │   ├── middle.py        # 中间层 Cerebel（满足 MiddleLayer：act → 动作命令、observe → 事件、status() 快照、check_first）
 │   │   ├── stall.py         # StallDetector 与停滞检测的默认参数
@@ -116,7 +116,8 @@ cerebel/
 │   │   ├── diagnostics.py   # 诊断用的观测变换及其数据规则（--zero_knob、--reset_unmoved、--reset_unmoved_objects）
 │   │   ├── metrics.py       # 按状态的成功（HIGH_Z、STATE_CHECKS）、上层宣布完成的分类（finish_class）、推翻中间层信号的统计（overrides）
 │   │   ├── contacts.py      # 接触记录的整理（第一次接触、部件）、早接触门槛 EARLY
-│   │   └── failures.py      # C3 第二步的逐回合统计与失败分类（c3_world、traj_classify 共用）
+│   │   ├── failures.py      # C3 第二步的逐回合统计与失败分类（c3_world、traj_classify 共用）
+│   │   └── follow.py        # 位置扰动下的指标（只用 numpy）：保持率、位置响应 G / S / E_follow / e_⊥、McNemar 与聚类符号翻转、配对聚类自助法；实验 3c 的报告
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
 │       │   ├── scene.py     # LiberoGoalScene（reset / step / state / render / check、state_spec / control_spec、horizon）、read_state、逐步摘要 CEREBEL_TRACE
@@ -163,7 +164,8 @@ cerebel/
 │   ├── test_protocols.py            # LiberoGoalScene 满足 Scene 协议：规格、state() 只读、render 与旧写法逐像素相同、horizon
 │   ├── test_control.py              # 控制适配层：透传逐位不变、末端增量换算、尺度 / 夹爪换算、超出范围只统计、频率不同报错、目标位姿换算
 │   ├── test_actions.py              # 动作表示：与 robosuite 约定的公式、旋转全零沿用上一步、基座系的一般齐次变换、10 维标签
-│   ├── test_provenance.py           # 来源信息：干净 / 未暂存 / 已暂存 / 未跟踪 / 不是仓库，diff 原文能反向应用；load_policy 兼容新旧 checkpoint
+│   ├── test_provenance.py           # 来源信息：干净 / 未暂存 / 已暂存 / 未跟踪 / 不是仓库，diff 原文能反向应用；load_policy 兼容新旧 checkpoint；数据文件哈希、划分清单
+│   ├── test_follow.py               # 位置扰动下的指标：G / S / E 的计算、无关物体、保持率、McNemar 与符号翻转、配对聚类自助法、确定性检查
 │   ├── test_config.py               # config.ROOT：默认是项目根目录，CEREBEL_ROOT 可以覆盖
 │   └── reference/ddpm_minidp.py     # mini_dp 的 DDPM 调度器，仅作对照，不改
 ├── test/                    # 探索与验证脚本（不是单元测试）
@@ -520,6 +522,25 @@ nohup python -u scripts/train_libero.py --out runs/libero/names_aug_objaug --obj
   - 拿不到的项为 None（不是 git 仓库、还没有提交、没有 environment.yml）。
   - 恢复训练时的代码：`git checkout <git_commit>`，再 `git apply <运行目录>/git_diff.patch`；`git_untracked` 里的文件内容没有记录。
   - 旧 checkpoint 没有 `provenance`，`load_policy` 不读它，照常加载（`tests/test_provenance.py`）。Push-T 的 `train_pusht.py` 是遗留，没有加。
+  - **数据版本** `provenance["data"]`（2026-12-19 起；读完数据之后补上，日志里是"数据：……"几行；不改变训练的数值：
+    golden 10 组逐步相同、训练冒烟两组逐位相同）：
+    - `files`：训练实际读取的每个数据文件（`LiberoGoalTokenDataset.data_files()`：提取文件、每份 `--aug` 变体文件、指令 / 名字向量文件），
+      记角色、绝对路径、字节数、完整内容的 SHA-256。现有 4 个文件共 163 MB，全部哈希约 0.1 秒，所以训练开始时直接算
+      （超过 30 秒才改成"生成数据时写清单、训练时核验"）。
+    - `split_manifest_sha256`、`split_manifest_file`：训练 / 验证划分清单原文（UTF-8 字节）的 SHA-256，原文另存为运行目录里的
+      `split_manifest.tsv`（`cerebel.data.libero_goal.split_manifest`）。每个片段一行：split、task_id、任务名、demo_id、起点帧、
+      指令编号、指令文本；(task_id, demo_id) 是原始示教的唯一标识，任务 3 的一条示教占两行。行按 (split, task_id, 示教编号, 起点帧) 排序，
+      与片段顺序无关；同一条示教同时出现在训练和验证里、或片段重复时报错。
+    - `generation_config`、`source_demo_ids`：预留给示教生成（生成数据进入训练时再填），现在为 None。`hash_seconds`：哈希用的时间。
+    - 现有数据的版本（2026-12-19，Python 的 hashlib 与 `sha256sum` 两边算的相同）：
+
+      | 文件（`data/cerebel/`） | SHA-256 |
+      |---|---|
+      | `libero_goal_states.hdf5` | `3980378d414bac15db6960ad8788082a4b7e3e0028c886c569c432cf3204f690` |
+      | `libero_goal_states_aug.hdf5` | `bbe1b6b796022d0bf427605a8cfa19f2310f0a30db9da0ce4c3fc87bac110951` |
+      | `libero_goal_states_objaug.hdf5` | `ac71cb28465f7137a705932a2002d5965b913715124b801e3c6a8c4b86e91bc2` |
+      | `instruction_embeddings.pt` | `2cb77612956d573d188c8e58f8785ede5c743ddf6660575f0d6d0007abbd4903` |
+      | 划分清单（默认划分：528 个训练片段、22 个验证片段） | `bba639e3db39fd0b09acd6aa9df8b4656d2a6d63898d26b9f9d9f44c11239416` |
 - 验证 loss 按指令分别统计，固定随机种子（每个 epoch 同样的扩散噪声和步数，曲线之间可比）；
   每个 epoch 打印总体均值、11 条指令的平均值和最差 3 条（`#编号`，编号表在日志开头）。
 - **这一版没有环境评估**，验证 loss 只用来确认训练正常。
@@ -615,6 +636,20 @@ python -u scripts/eval_libero.py --ckpt ... --instr 3,4                         
 - 无关物体每次只扰动一个，并排除任务所依赖的物体（目标谓词里出现的物体，如"把奶酪放进碗里"中的碗）。
 - S_irr 与 e_⊥（δp 垂直于偏移方向的分量）是无方向指标，配套报告 0.5 毫米微小扰动下的闭环响应（同一批回合、同一物体，偏移换成 0.5 毫米），
   以及零扰动的确定性检查（见"验证原则"的统计规则）。
+
+**实现**（`cerebel.evaluation.follow`，只读 results.json、只用 numpy；`tests/test_follow.py`）
+- `python -m cerebel.evaluation.follow pair <基线 results.json> <扰动 results.json> [--ref <0.5 毫米参照>] [--repeat <再跑一次的基线>]`：
+  一个模型、一条指令的全部指标（保持率与 McNemar、聚类符号翻转；G、S 的均值与配对聚类自助法区间；‖δp_cmd‖、e_⊥ 的毫米数；
+  参照与确定性检查并列报告）。扰动的物体等于事件记录里的被操作物体时记为 G_rel，否则记为 G_irr / S_irr；
+  无关物体在目标谓词里时报错。
+- `python -m cerebel.evaluation.follow exp3c`：实验 3c 的报告。原先的临时分析脚本整理进包里：对已有的 results.json，
+  逐配对的 3,000 行、33,000 个值，均值 / 中位，2000 次重抽的簇，10 个模型的自助分布都与原脚本逐位相同；
+  报告的前五节与原脚本的输出逐字相同。之后加了保持率、‖δp_cmd‖ 与零扰动检查（names_aug_objaug 的 3c 基线对实验 3 基线，结局与步数 300/300 相同），
+  以及附加对照（eeft）的区间（与"实验 3c"一节记录的相同）。
+- 跑法（`eval_libero.py`，都加 `--record_events <被操作物体>`）：被操作物体 `--displace obs_demo | obs | real --displace_object <被操作物体>`；
+  无关物体 `--displace obs --displace_object <无关物体>`；0.5 毫米参照 `--displace obs --displace_scale 0.0005`；
+  零扰动检查 = 同样的命令不加扰动再跑一次。这几种跑法用 2 回合的短运行走通过（只核对管线，不是实验结果）。
+- 偏移的记录精度：`--displace obs / real` 是完整精度；`obs_demo` 按 0.01 毫米舍入（2~3 厘米时相对误差 < 0.04%）。
 
 ## 运行时与任务链（`cerebel.runtime`、`scripts/run_chain.py`）
 
@@ -1506,7 +1541,8 @@ A′ 种子 0 用已有结果，种子 1（`names_aug_s1`）与 A′ + 物体两
 **设置**：8 个模型（names、names_aug、names_objaug、names_aug_objaug 及各自的 _s1，ep0100.pt）全部重跑（names_aug_objaug 种子 0 也重跑，
 不用 3b 的旧记录）。指令 #1（碗）、#7（奶酪）、#2（酒瓶）；偏移与 3b 相同（观测里的水平位置换成训练示教里该物体的另一个初始位置，
 离真实位置 2~3 厘米，按回合种子选）；增量模式环境；每条指令 100 个配对回合（基线 + 扰动，回合种子相同）。共 4800 回合，加附加对照 1200 回合。
-结果在各模型目录的 `exp3c_i{1,7,2}_{base,obsdemo}/`，日志同名 `.log`；汇总脚本的输出在本节。
+结果在各模型目录的 `exp3c_i{1,7,2}_{base,obsdemo}/`，日志同名 `.log`；汇总用 `python -m cerebel.evaluation.follow exp3c`
+（原先的临时分析脚本整理进包里，见"位置扰动下的指标"），输出在本节。
 
 **记录**（`EventRecorder`，`--record_events <物体>`，默认关；提交 0ec0876）：事件 = 第一次下"闭合夹爪"命令的那一步（夹爪维 > 0）；
 事件那一步的动作、执行前的末端位置（观测 `eef_obs`、控制器 set_goal 读到的 `eef_ctrl`）、set_goal 之后控制器内部的目标 `goal_pos`、
@@ -2020,6 +2056,10 @@ env = 每回合最大覆盖率的均值，成功率 ± 标准误 √(p(1-p)/n)�
   预设判据"物体增强削弱跟随"成立，但效应大小明显依赖训练种子；names 种子 0 登记为长期保留的对照模型（见"实验 3c"）
 - [x] G 的有效性检验（names 种子 0 对 1）：真实挪动 5 厘米，#1 保持率 0.87 对 0.40（判据成立），#7、#2 不成立；
   names_s1 重做诊断 1 下降 8.5 点（判据：不借）（见"G 的有效性检验"）
+- [x] 示教生成之前的补强（2026-12-19）：通用统计规则（"验证原则"）；G 有效性的事后配对分析、3c 的增强采样比例（事后）；
+  指标的定位与定义（"位置扰动下的指标"）；示教生成的验收目标与主实验、采样器、归一化器的计划（"示教生成阶段的计划"）；
+  训练记录数据版本（数据文件的哈希、划分清单）；实验 3c 的分析整理进 `evaluation/follow.py`（与原先的脚本完整精度相同）并加新指标
+- [ ] 示教生成阶段的待办（见"示教生成阶段的计划"）：采样器、q_k、运动阶段分布、归一化器覆盖检查、生成轨迹重放验证
 - [ ] 任务链评估与"动作表示 × 示教覆盖"实验之后，再决定默认中间层是否换成目标位姿
 - [ ] 示教生成 → 方案 B → ROS2
 - [ ] 扩大被操作物体初始位置的覆盖范围（方案 B、换布局之前）：生成新示教，候选 MimicGen 类方法（依赖 `EefTarget`）；
