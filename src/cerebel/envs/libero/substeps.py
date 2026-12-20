@@ -43,6 +43,14 @@ KINDS = ("reset", "step", "hold")                                   # 记录发�
 SUBSTEP_ENV = "CEREBEL_SUBSTEPS"                                    # 设成非空：所有场景都开记录器（核对用）
 
 
+def solver_iters(d):
+    """约束求解器的迭代次数（每个约束岛一个）。兼容：MuJoCo 3.x 是 solver_niter（按岛）与 nisland，2.3.x 是 solver_iter（一个数）。"""
+    if hasattr(d, "solver_niter"):
+        ni = int(d.nisland) if hasattr(d, "nisland") else 1
+        return [int(x) for x in np.asarray(d.solver_niter)[:max(ni, 1)]]
+    return [int(d.solver_iter)]
+
+
 class SubstepRecorder:
     """见模块说明。objects / fixtures：{名字: 根刚体名}；tcp_site：控制器跟踪的 grip site。"""
 
@@ -145,8 +153,7 @@ class SubstepRecorder:
     def _snap(self, label):
         """隐藏状态的快照（见模块说明的 probe）。"""
         d = self.sim.data._data
-        ni = int(d.nisland) if hasattr(d, "nisland") else 1
-        niter = [int(x) for x in np.asarray(d.solver_niter)[:max(ni, 1)]]
+        niter = solver_iters(d)
         last = d.solver[max(niter[0] - 1, 0)] if niter and niter[0] > 0 else None
         snap = {"label": label, "time": float(d.time), "qacc_warmstart": np.array(d.qacc_warmstart).tolist(),
                 "warmstart_norm": float(np.linalg.norm(d.qacc_warmstart)), "solver_niter": niter,
@@ -224,8 +231,7 @@ class SubstepRecorder:
             self._d_fv.append(np.array(mm.qvel[self._fj_dof]))
             self._d_ov.append(np.stack([np.array(mm.qvel[a:a + 6]) for a in self._obj_dof]))
             self._d_ctrl.append(np.array(mm.ctrl))
-            ni = int(mm.nisland) if hasattr(mm, "nisland") else 1
-            self._d_niter.append(int(np.asarray(mm.solver_niter)[:max(ni, 1)].sum()))
+            self._d_niter.append(int(sum(solver_iters(mm))))
 
     def snapshot(self):
         """当前 sim.data 里的接触（不记录、不推进）→ (contact_class [M, 2], 穿透深度 [M])。用于逐帧设状态的源示教。"""

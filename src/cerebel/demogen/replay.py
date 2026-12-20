@@ -31,13 +31,30 @@ GRIPPER = ("palm", "finger_l", "finger_r")
 FINGERS = ("finger_l", "finger_r")
 
 
-class Replayer:
-    """一个任务场景上的重放器（control：absolute / delta）。"""
+GRIPPER_OPEN = (1.0, -1.0)   # 夹爪 current_action 的张开饱和值（P2.6 里所有来源首次闭合前的取值）
 
-    def __init__(self, task_id, control="absolute"):
+
+class Replayer:
+    """一个任务场景上的重放器（control：absolute / delta）。
+    sim_opts（默认 None = 当前 MuJoCo 的默认设置）：仿真设置的候选，每次 reset 之后重新设上（hard reset 会重建模型）。
+      {"nativeccd": False}：关闭 MuJoCo 的原生凸体碰撞检测（mjDSBL_NATIVECCD；3.x 才有这个标志）。"""
+
+    def __init__(self, task_id, control="absolute", sim_opts=None):
         from cerebel.envs.libero import LiberoGoalScene
         self.control = control
+        self.sim_opts = dict(sim_opts or {})
         self.scene = LiberoGoalScene(task_id, control=control, substeps=True)
+
+    def apply_sim_opts(self):
+        """把 sim_opts 设到当前模型上（reset 之后调用），然后 forward（不改变状态）。"""
+        if not self.sim_opts:
+            return
+        import mujoco
+        m = self.scene.physics.mj_model
+        if "nativeccd" in self.sim_opts:
+            bit = int(mujoco.mjtDisableBit.mjDSBL_NATIVECCD)
+            m.opt.disableflags = (m.opt.disableflags | bit) if not self.sim_opts["nativeccd"] else (m.opt.disableflags & ~bit)
+        self.scene.physics.forward()
 
     def flat(self):
         return np.array(self.scene.physics.sim.get_state().flatten())
@@ -59,13 +76,20 @@ class Replayer:
         ctrl.reset_goal()
         self.scene.substeps.mark("after_sync")
 
-    def setup(self, flat0, fixtures, obj, offset_xy, goal, seed=0, settle=SETTLE, sync=False):
+    def set_gripper(self, value):
+        """设置夹爪的内部累积量 current_action（robosuite PandaGripper：每个子步按命令的符号 ±0.01 积分，限幅 ±1）。"""
+        self.scene.env.env.robots[0].gripper.current_action = np.array(value, dtype=np.float64)
+        self.scene.substeps.mark("after_gripper_init")
+
+    def setup(self, flat0, fixtures, obj, offset_xy, goal, seed=0, settle=SETTLE, sync=False, gripper_open=False):
         """第 1、2 步 → {"valid", "why", "d_A"（落稳后的实测水平偏移）, "dz", "p0"（挪动前的物体位置）, "flat0"（s_0）,
         "contacts0"（挪动前与物体接触的刚体）}。偏移为 0（P2 的零偏移重放）时不平移，也不做挪动有效性检查（只落稳）：
         有的源示教第 0 帧物体本来就碰着别的东西（如 #1 demo_6 的碗碰着盘子），这不是挪动造成的。
-        sync = True：平移之后、保持之前做完全同步（见 sync）。返回值另有 "poses"：同步前、同步后、保持结束后的实际与目标位姿。"""
+        sync = True：平移之后、保持之前做完全同步（见 sync）。返回值另有 "poses"：同步前、同步后、保持结束后的实际与目标位姿。
+        gripper_open = True（P2.6 第二轮的 G）：同步之后把夹爪的 current_action 设成张开饱和值 GRIPPER_OPEN（环境重建后它是 0）。"""
         sc, ph = self.scene, self.scene.physics
         st = sc.reset(flat0, seed=seed, fixtures=fixtures, settle=0)
+        self.apply_sim_opts()
         i = OBJECTS.index(obj)
         p0 = np.array(st["obj_pos"][i], dtype=np.float64)
         contacts0 = sorted(ph.contacts_of(obj))
@@ -75,6 +99,8 @@ class Replayer:
             poses["before_sync"] = self.poses()
             if sync:
                 self.sync()
+            if gripper_open:
+                self.set_gripper(GRIPPER_OPEN)
             poses["after_sync"] = self.poses()
             st = sc.hold(settle)
             poses["after_hold"] = self.poses()
@@ -89,6 +115,8 @@ class Replayer:
         poses["before_sync"] = self.poses()
         if sync:
             self.sync()
+        if gripper_open:
+            self.set_gripper(GRIPPER_OPEN)
         poses["after_sync"] = self.poses()
         st = sc.hold(settle)
         poses["after_hold"] = self.poses()

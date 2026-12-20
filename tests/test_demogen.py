@@ -230,5 +230,31 @@ def test_violation_durations():
     assert out["n"] == 3 and out["first"]["rel_step"] == 0 and sorted(out["durations_ms"]) == [2, 4]
 
 
+def test_onestep_gripper_and_valid_steps():
+    from cerebel.demogen.onestep import gripper_accumulate, valid_steps
+    T = 30
+    a = np.zeros((T, 7))
+    a[:, 6] = -1.0
+    a[12:20, 6] = 1.0                                               # 第 12~19 步闭合
+    a[5, 3] = 0.1                                                   # 第 5 步第一次有非零旋转
+    a[15, 4] = -0.2
+    # 与 robosuite PandaGripper.format_action 同一个运算，逐子步
+    c = np.zeros(2)
+    for k in range(14):
+        for _ in range(25):
+            c = np.clip(c + np.array([-1.0, 1.0]) * 0.01 * np.sign(a[k, 6]), -1.0, 1.0)
+    assert np.array_equal(gripper_accumulate(a, 14, init=(0.0, 0.0)), c)
+    # 前 8 步都是张开：t ≥ 8 时与初值无关
+    for t in (8, 13, 25):
+        assert np.array_equal(gripper_accumulate(a, t, init=(0.0, 0.0)), gripper_accumulate(a, t, init=(1.0, -1.0)))
+        assert np.array_equal(gripper_accumulate(a, t, init=(-1.0, 1.0)), gripper_accumulate(a, t))
+    assert np.array_equal(gripper_accumulate(a, 12), [1.0, -1.0])
+    # 有效步：t ≥ 8、t ≤ T − 2；旋转为 0 而之前没有非零旋转的步排除（这里第 5 步已有旋转，所以 8 起都有效）
+    assert valid_steps(a) == list(range(8, T - 1))
+    b = a.copy()
+    b[5, 3] = 0.0
+    assert valid_steps(b) == [t for t in range(8, T - 1) if t >= 15]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))

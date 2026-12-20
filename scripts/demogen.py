@@ -15,6 +15,7 @@
 import argparse
 import json
 import sys
+from pathlib import Path
 
 import numpy as np
 
@@ -235,12 +236,12 @@ def source_extracted(task, demo):
         return {k: d[k][()].astype(np.float64) for k in ("eef_pos", "eef_quat", "obj_pos", "obj_quat")}
 
 
-def setup_source(rp, s, goal, offset_xy, seed=0, sync=False, settle=10, flat0=None):
+def setup_source(rp, s, goal, offset_xy, seed=0, sync=False, settle=10, flat0=None, gripper_open=False):
     """一个来源、一个请求的偏移：设第 0 帧 + 示教的设施摆放 → 平移被操作物体 →（完全同步）→ 保持 settle 步 → 有效性（Replayer.setup）。
     flat0：代替源示教第 0 帧的扁平状态（H2 的微扰）。"""
     states, mf = source_raw(s["task"], s["demo"])
     return rp.setup(states[0] if flat0 is None else flat0, rp.scene.demo_fixture_placement(mf), s["obj"], offset_xy, goal,
-                    seed=seed, sync=sync, settle=settle)
+                    seed=seed, sync=sync, settle=settle, gripper_open=gripper_open)
 
 
 def run_source(rp, s, goal, d_A):
@@ -403,14 +404,15 @@ def cmd_p2(args):
 # P2.5：零偏移重放的忠实度对照（四组：增量 / 绝对 × 是否完全同步）
 # ======================================================================
 GROUPS = {"A": ("delta", False, 10), "B": ("absolute", False, 10), "C": ("delta", True, 10), "D": ("absolute", True, 10),
-          "E": ("delta", True, 0), "F": ("absolute", True, 0)}       # (控制方式, 完全同步, 额外保持的步数)
+          "E": ("delta", True, 0), "F": ("absolute", True, 0),        # (控制方式, 完全同步, 额外保持的步数[, 夹爪累积量设成张开饱和值])
+          "EG": ("delta", True, 0, True), "FG": ("absolute", True, 0, True)}
 
 
 def p25_group(args):
     return run_group(args.group, OUT / "p25", args.force)
 
 
-def run_group(g, d, force=False, trace=False):
+def run_group(g, d, force=False, trace=False, sim_opts=None):
     from cerebel.actions import quat_to_mat
     from cerebel.demogen import fidelity as Fd
     from cerebel.demogen.design import window2_max_len
@@ -420,7 +422,8 @@ def run_group(g, d, force=False, trace=False):
     from cerebel.envs.libero import instruction_specs, task_id_by_name
     from cerebel.envs.libero.specs import OBJECTS, TCP_OFFSET_QUAT
 
-    control, sync, hold = GROUPS[g]
+    control, sync, hold, *more = GROUPS[g]
+    gopen = bool(more and more[0])
     d.mkdir(parents=True, exist_ok=True)
     path = d / f"group_{g}.json"
     if path.exists() and not force:
@@ -436,12 +439,12 @@ def run_group(g, d, force=False, trace=False):
         if s["task"] != cur:
             if rp:
                 rp.close()
-            rp, cur = Replayer(task_id_by_name(s["task"]), control=control), s["task"]
+            rp, cur = Replayer(task_id_by_name(s["task"]), control=control, sim_opts=sim_opts), s["task"]
             rp.scene.substeps.forces = True
         goal = goal_of[s["text"]]
         if trace:
             rp.watch(s["obj"])
-        st = setup_source(rp, s, goal, (0.0, 0.0), seed=0, sync=sync, settle=hold)
+        st = setup_source(rp, s, goal, (0.0, 0.0), seed=0, sync=sync, settle=hold, gripper_open=gopen)
         T = s["T"]
         cmds = source_actions(s["task"], s["demo"])[:T] if control == "delta" else commands_from_labels(s["labels"], np.zeros((T, 2)))[0]
         run = rp.run(cmds, t_close=s["t_c"])
@@ -512,7 +515,8 @@ def run_group(g, d, force=False, trace=False):
               f"D_p(15) {1000 * D[15][0]:.2f}（原始 {1000 * Do[15][0]:.2f}）毫米，D_R(15) {np.degrees(D[15][1]):.2f}（{np.degrees(Do[15][1]):.2f}）度",
               flush=True)
     rp.close()
-    path.write_text(json.dumps({"group": g, "control": control, "sync": sync, "hold": hold, "sources": per}, ensure_ascii=False, default=float))
+    path.write_text(json.dumps({"group": g, "control": control, "sync": sync, "hold": hold, "gripper_open": gopen,
+                                "sim_opts": sim_opts or {}, "sources": per}, ensure_ascii=False, default=float))
     print(f"写入 {path}")
 
 
@@ -1433,6 +1437,410 @@ def cmd_p26(args):
     return run_group(args.group, OUT / "p26", args.force, trace=True)
 
 
+# ======================================================================
+# P2.6 第二轮：单步检验
+# ======================================================================
+def onestep_body_sets(m, obj, target_names):
+    """刚体分类（单步检验的分组用）：指垫（Box）、手指主体（Mesh）、手掌、机器人其他、物体、设施、被操作物体、放置目标。"""
+    import mujoco
+    nm = lambda i: mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, i) or ""
+    root = lambda i: nm(int(m.body_rootid[i]))
+    ids = range(m.nbody)
+    objs = {"akita_black_bowl_1", "cream_cheese_1", "wine_bottle_1", "plate_1"}
+    fix = {"wooden_cabinet_1", "flat_stove_1", "wine_rack_1"}
+    out = {"pad": {i for i in ids if nm(i) in ("gripper0_finger_joint1_tip", "gripper0_finger_joint2_tip")},
+           "mesh": {i for i in ids if nm(i) in ("gripper0_leftfinger", "gripper0_rightfinger")},
+           "palm": {i for i in ids if nm(i) in ("gripper0_right_gripper", "gripper0_eef")},
+           "robot": {i for i in ids if root(i) == "robot0_base"},
+           "object": {i for i in ids if root(i).replace("_main", "") in objs},
+           "fixture": {i for i in ids if root(i).replace("_main", "") in fix},
+           "manip": {i for i in ids if root(i) == obj + "_main"},
+           "target": {i for i in ids if root(i).replace("_main", "") in target_names}}
+    return out
+
+
+def p26b_onestep(args):
+    import mujoco
+    from cerebel.demogen.fidelity import target_classes
+    from cerebel.demogen.onestep import restore_and_step, state_errors, valid_steps
+    from cerebel.demogen.replay import Replayer
+    from cerebel.envs.libero import instruction_specs, task_id_by_name
+
+    sim = {"nativeccd_off": {"nativeccd": False}, "current": None}[args.sim]
+    sub = ("v0" if args.sim == "current" else args.sim) if mujoco.__version__ == "3.8.1" else f"mj{mujoco.__version__.replace('.', '')}"
+    kind = args.onestep
+    tag = "orig" if kind == "orig" else "self"
+    d = OUT / "p26b" / sub
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / f"onestep_{tag}_part{args.part}of{args.nparts}.json"
+    if path.exists() and not args.force:
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    tdir = None if kind == "orig" else Path(kind.split(":", 1)[1])
+    srcs, _ = load_candidates()
+    goal_of = {x["text"]: x["goal"] for x in instruction_specs()}
+    rows, rp, cur = [], None, None
+    for idx, s in enumerate(srcs):
+        if idx % args.nparts != args.part:
+            continue
+        if s["task"] != cur:
+            if rp:
+                rp.close()
+            rp, cur = Replayer(task_id_by_name(s["task"]), control="delta", sim_opts=sim), s["task"]
+            rp.scene.substeps.forces = True
+        raw, mf = source_raw(s["task"], s["demo"])
+        acts = source_actions(s["task"], s["demo"])
+        T = len(acts)
+        if tdir is None:
+            states = raw
+        else:
+            z = np.load(tdir / f"{s['task']}__{s['demo']}.npz")
+            states, acts = z["flats"], z["cmds"]
+            assert np.array_equal(acts, source_actions(s["task"], s["demo"])[:len(acts)]), "自身对照的命令应当就是原始动作"
+        rp.scene.reset(states[0], seed=0, fixtures=rp.scene.demo_fixture_placement(mf), settle=0)
+        rp.apply_sim_opts()
+        ph = rp.scene.physics
+        m = ph.mj_model
+        qadr, dofadr = ph._free_joint(s["obj"])
+        bs = onestep_body_sets(m, s["obj"], {c for c in target_classes(goal_of[s["text"]], s["obj"],
+                                                                         ["akita_black_bowl_1", "cream_cheese_1", "wine_bottle_1", "plate_1",
+                                                                          "wooden_cabinet_1", "flat_stove_1", "wine_rack_1"])})
+        steps = valid_steps(acts[:T])
+        step0 = rp.scene.substeps.step_index + 1
+        errs = []
+        for t in steps:
+            pred = restore_and_step(rp, states, acts, t)
+            errs.append(state_errors(pred, states[t + 1], m.nq, qadr, dofadr))
+        rec = rp.scene.substeps.arrays()
+        meta, cb, csub, cf = rec["meta"], rec["contact_body"], rec["contact_sub"], rec["contact_force"]
+        robot = bs["robot"]
+        isin = lambda b, S: np.isin(b, list(S)) if S else np.zeros(len(b), bool)
+        a, b = cb[:, 0], cb[:, 1]
+        rob_a, rob_b = isin(a, robot), isin(b, robot)
+        nonrob = rob_a ^ rob_b                                         # 机器人与非机器人的接触
+        def pair(S1, S2):
+            return (isin(a, S1) & isin(b, S2)) | (isin(b, S1) & isin(a, S2))
+        P = {"pad_obj": pair(bs["pad"], bs["object"]), "mesh_obj": pair(bs["mesh"], bs["object"]),
+             "palm_objfix": pair(bs["palm"], bs["object"] | bs["fixture"]),
+             "grip_manip": pair(bs["pad"] | bs["mesh"] | bs["palm"], bs["manip"]), "manip_target": pair(bs["manip"], bs["target"])}
+        step_of_sub = meta[:, 0] - step0
+        sub_idx = meta[:, 1]
+        for i, t in enumerate(steps):
+            m_sub = step_of_sub[csub] == i
+            row = {"src": idx, "task": s["task"], "demo": s["demo"], "text": s["text"], "t": t, "t_c": s["t_c"], "t_lift": s["t_lift"],
+                   "t_r": s["t_r"], **errs[i],
+                   "robot_any": bool((m_sub & nonrob).any()), "sub0_robot": bool((m_sub & nonrob & (sub_idx[csub] == 0)).any())}
+            for k, v in P.items():
+                row[k] = bool((m_sub & v).any())
+            for k in ("pad_obj", "mesh_obj"):
+                sel = m_sub & P[k]
+                row[k + "_substeps"] = int(len(np.unique(csub[sel])))
+                row[k + "_force"] = float(np.nansum(np.where(sel, cf, 0.0)))
+            rows.append(row)
+        print(f"[单步 {tag} {sub} {args.part}/{args.nparts}] {SHORT[s['text']]} {s['demo']}：{len(steps)} 步，"
+              f"物体位置误差中位 {np.median([e['obj_pos_mm'] for e in errs]):.4f} 毫米，关节 {np.median([e['arm_q'] for e in errs]):.2e} rad", flush=True)
+    rp.close()
+    path.write_text(json.dumps({"kind": kind, "sim": args.sim, "mujoco": mujoco.__version__, "rows": rows}, ensure_ascii=False, default=float))
+    print(f"写入 {path}")
+
+
+ONESTEP_GROUPS = ("all", "free", "pad", "mesh", "palm", "carry", "release", "union", "establish", "existing")
+ONESTEP_NAMES = {"all": "全部有效步", "free": "(1) 机械臂自由空间", "pad": "(2) 指垫 Box 与物体接触", "mesh": "(3) 手指主体 Mesh 与物体接触",
+                 "palm": "(4) 手掌与物体或设施接触", "carry": "(5) 搬运持握", "release": "(6) 释放与放置", "union": "接触并集（2~6）",
+                 "establish": "接触建立步", "existing": "已有接触步"}
+EXPECT_STEPS = {"#1": 4451, "#7": 4069, "#2": 4411}
+
+
+def load_onestep(d, tag):
+    rows = []
+    for f in sorted(d.glob(f"onestep_{tag}_part*of*.json")):
+        rows += json.load(open(f))["rows"]
+    return {(r["task"], r["demo"], r["t"]): r for r in rows}
+
+
+def onestep_labels(ref):
+    """参考分组：由 3.8.1 默认设置在原始状态上的单步检验产生 → {键: 标签集合}。"""
+    out = {}
+    for k, r in ref.items():
+        t, tl, tr = r["t"], r["t_lift"], r["t_r"]
+        lab = {"all"}
+        if not r["robot_any"]:
+            lab.add("free")
+        if r["pad_obj"]:
+            lab.add("pad")
+        if r["mesh_obj"]:
+            lab.add("mesh")
+        if r["palm_objfix"]:
+            lab.add("palm")
+        if tl is not None and tr is not None and tl <= t < tr and r["grip_manip"]:
+            lab.add("carry")
+        if (tr is not None and tr <= t <= tr + 5) or r["manip_target"]:
+            lab.add("release")
+        if lab & {"pad", "mesh", "palm", "carry", "release"}:
+            lab.add("union")
+        if r["robot_any"] and not r["sub0_robot"]:
+            lab.add("establish")
+        if r["sub0_robot"]:
+            lab.add("existing")
+        out[k] = lab
+    return out
+
+
+def p26b_step0():
+    """第 0 步的只读复核（数字现算）。"""
+    import glob
+    import h5py
+    import mujoco
+    from cerebel.demogen import fidelity as Fd
+    L = ["## 第 0 步：只读复核\n"]
+    tasks = {"#1": "put_the_bowl_on_the_stove", "#7": "put_the_cream_cheese_in_the_bowl", "#2": "put_the_wine_bottle_on_top_of_the_cabinet"}
+    n = same = 0
+    err = 0.0
+    dt = set()
+    for task in tasks.values():
+        with h5py.File(RAW_DIR / f"{task}_demo.hdf5", "r") as f:
+            for dm in f["data"]:
+                dd = f["data"][dm]
+                q = np.concatenate([dd["obs"]["joint_states"][()], dd["obs"]["gripper_states"][()]], 1)[:-1]
+                qs = dd["states"][1:, 1:10]
+                n += len(q)
+                same += int(np.all(q == qs, axis=1).sum())
+                err = max(err, float(np.abs(q - qs).max()))
+                dt.add((str(dd["states"].dtype), str(dd["actions"].dtype)))
+    L.append("- create_dataset.py：states、actions 从原始采集文件原样复制；先按记录的 model_file 重建环境、设原始第 0 帧，再逐个 env.step 原始动作得到 obs；"
+             "\"状态一致\"的断言被注释掉，误差 > 0.01 只打印警告；dones / rewards 由脚本构造；跳过前 cap_index = 5 步，没有筛掉重放失败的示教。")
+    L.append(f"- q_obs(t) = q_states(t+1)（机械臂 7 + 夹爪 2）：#1 / #7 / #2 全部 150 条示教 {same}/{n} 帧逐元素相同，最大误差 {err}。")
+    fl = sorted(glob.glob(str(OUT / "p26/traces/E/*.npz")))
+    dt_e = {(str(np.load(f)["flats"].dtype), str(np.load(f)["cmds"].dtype)) for f in fl}
+    L.append(f"- dtype：原始 states / actions {sorted(dt)}；E 组 flats / cmds {sorted(dt_e)}（{len(fl)} 条）。")
+    v = np.concatenate([np.load(f)["sub_niter"] for g in "ABCDEF" for f in glob.glob(str(OUT / f"p26/traces/{g}/*.npz"))])
+    L.append(f"- 求解器：A~F 六组 {len(v)} 个正式重放子步，迭代次数中位 {np.median(v):.0f}、最大 {v.max()}、达到 100 的 {int((v >= 100).sum())}。")
+    sn = [y for g in "EF" for x in json.load(open(OUT / f"p26/group_{g}.json"))["sources"] for y in x["snapshots"]]
+    term = sum(1 for y in sn if y["solver_niter"][0] < 100 and (y["improvement"] is None or y["improvement"] < 1e-8 or (y["gradient"] or 1) < 1e-8))
+    L.append(f"- 快照：{len(sn)} 个都没有达到迭代上限，{term} 个的最后一次迭代满足 improvement 或 gradient < tolerance（1e-8）。")
+    F = lambda x: Fd.faithful(x["success"], x["D"]["15"][0], x["D"]["15"][1], x["D_orig"]["15"][0], x["D_orig"]["15"][1])
+    Gs = {g: {(x["task"], x["demo"]): F(x) for x in json.load(open(OUT / f"p26/group_{g}.json"))["sources"] if x["text"] == "put the bowl on the stove"} for g in "BDF"}
+    L.append(f"- #1 在 B / D / F 三组的忠实度结局一致：{sum(Gs['B'][k] == Gs['D'][k] == Gs['F'][k] for k in Gs['B'])}/{len(Gs['B'])}。")
+    L.append(f"- MuJoCo {mujoco.__version__}：mjDSBL_NATIVECCD 存在（{int(mujoco.mjtDisableBit.mjDSBL_NATIVECCD)}），模型默认的 disableflags = 0，即默认开启。"
+             "几何类型：碗 40 个 Box、奶酪 1 个 Box、酒瓶 21 个 Box，指垫 Box，手指主体与手掌 Mesh。")
+    L.append("- 碰撞分派（实测）：#1 demo_0 第 30~69 帧逐帧设状态，开、关 nativeccd 时夹爪的接触：Box×Box 39 个（接触对 × 帧）完全相同，Box×Mesh 8 个都不同，"
+             "与\"关闭 nativeccd 不影响指垫与物体之间的 Box×Box 接触\"一致。\"3.2.3 引入、3.3.0 起默认开启\"是版本历史，这里没有独立核对。")
+    L.append("- 旧版环境（MuJoCo 2.3.7，cerebel_mj237）：按 environment.yml 新建，只换 mujoco；pip freeze 与锁文件比较，179 个包里只有 mujoco 3.8.1 → 2.3.7 不同"
+             "（freeze_diff_packages.txt）。pip check 报 hf-libero 0.1.5 声明 mujoco ≥ 3.0.0；场景与记录器在 2.3.7 下能跑（记录器做了 solver_iter 的兼容）。\n")
+    return L
+
+
+def p26b_report(args):
+    import h5py
+    from cerebel.demogen import fidelity as Fd
+    from cerebel.demogen.onestep import ERR_KEYS
+    from cerebel.evaluation.follow import mcnemar_exact
+
+    d = out_dir("p26b", args.force)
+    L = ["# 示教生成 v2 · P2.6 第二轮：动力学诊断\n"]
+    data = {}
+    L += p26b_step0()
+    F = lambda x: bool(Fd.faithful(x["success"], x["D"]["15"][0], x["D"]["15"][1], x["D_orig"]["15"][0], x["D_orig"]["15"][1]))
+    TH = {"#1": 39, "#7": 35, "#2": 36}
+    short = lambda x: SHORT[x["text"]]
+
+    # ---------------- 第 1 步 ----------------
+    L.append("## 第 1 步：夹爪累积量的单因素对照（3.8.1；G = 同步之后把夹爪的 current_action 设成张开饱和值 (1, −1)）\n")
+    L.append("G 的初值是假设：截掉的 5 步之后手指仍在张开，候选来源保留的前 8 步全是张开命令（136/136，核对过）。\n")
+    grp = {"E": OUT / "p26/group_E.json", "F": OUT / "p26/group_F.json", "EG": d / "v0/group_EG.json", "FG": d / "v0/group_FG.json"}
+    Gd = {g: json.load(open(p_))["sources"] for g, p_ in grp.items()}
+    K = {g: {(x["task"], x["demo"]): x for x in Gd[g]} for g in Gd}
+    keys = [(x["task"], x["demo"]) for x in Gd["F"]]
+    L.append("| 组 | 成功 #1 / #7 / #2 | F #1 / #7 / #2 | F 合计 | 达标 |")
+    L.append("|---|---|---|---|---|")
+    summ = {}
+    for g in ("E", "EG", "F", "FG"):
+        cnt = {sh: sum(F(x) for x in Gd[g] if short(x) == sh) for sh in ("#1", "#7", "#2")}
+        summ[g] = cnt
+        L.append(f"| {g} | " + " / ".join(str(sum(x["success"] for x in Gd[g] if short(x) == sh)) for sh in ("#1", "#7", "#2"))
+                 + " | " + " / ".join(f"{cnt[sh]}{'✓' if cnt[sh] >= TH[sh] else ''}" for sh in cnt) + f" | {sum(cnt.values())} | "
+                 + ("是" if all(cnt[sh] >= TH[sh] for sh in cnt) else "否") + " |")
+    data["step1"] = summ
+    for a, b in (("F", "FG"), ("E", "EG")):
+        imp, deg = [], []
+        for k in keys:
+            fa, fb = F(K[a][k]), F(K[b][k])
+            if fa != fb:
+                xa, xb = K[a][k], K[b][k]
+                kind = "终态" if xa["success"] != xb["success"] else "稳定性"
+                (imp if fb else deg).append(f"{short(xa)} {k[1]}（{kind}；D_p {1000 * xa['D']['15'][0]:.1f}→{1000 * xb['D']['15'][0]:.1f} 毫米）")
+        L.append(f"\n**{a} → {b}**：改善 {len(imp)}、退化 {len(deg)}，McNemar p = {mcnemar_exact(len(deg), len(imp)):.3g}；"
+                 f"终态翻转 {sum('终态' in x for x in imp + deg)}、稳定性翻转 {sum('稳定性' in x for x in imp + deg)}")
+        if imp:
+            L.append("- 改善：" + "；".join(imp))
+        if deg:
+            L.append("- 退化：" + "；".join(deg))
+    L.append("\n**前 10 步夹爪开度与原始示教的误差**（开度 = 两指关节位置之差；毫米，所有来源 × 前 10 步）\n")
+    L.append("| 组 | 中位 | P95 | 最大 |")
+    L.append("|---|---|---|---|")
+    tr_dirs = {"E": OUT / "p26/traces/E", "F": OUT / "p26/traces/F", "EG": d / "v0/traces/EG", "FG": d / "v0/traces/FG"}
+    for g in ("E", "EG", "F", "FG"):
+        errs = []
+        for k in keys:
+            z = np.load(tr_dirs[g] / f"{k[0]}__{k[1]}.npz")
+            with h5py.File(ROOT / "data/cerebel/libero_goal_states.hdf5", "r") as f:
+                gq = f[k[0]][k[1]]["gripper_qpos"][:10]
+            errs.append(1000 * np.abs((z["finger_qpos"][:10, 0] - z["finger_qpos"][:10, 1]) - (gq[:, 0] - gq[:, 1])))
+        e = np.concatenate(errs)
+        L.append(f"| {g} | {np.median(e):.3f} | {np.percentile(e, 95):.3f} | {e.max():.3f} |")
+
+    # ---------------- 第 2、3 步：单步检验 ----------------
+    L.append("\n## 第 2 步：3.8.1 的单步检验与误差底\n")
+    ref = load_onestep(d / "v0", "orig")
+    labels = onestep_labels(ref)
+    cnt = {sh: sum(1 for r in ref.values() if SHORT[r["text"]] == sh) for sh in ("#1", "#7", "#2")}
+    L.append(f"- 有效步：#1 {cnt['#1']}、#7 {cnt['#7']}、#2 {cnt['#2']}，合计 {sum(cnt.values())}（预期 4,451 / 4,069 / 4,411 = 12,931："
+             f"{'相同' if cnt == EXPECT_STEPS else '**不同**'}）。")
+    stop = [] if cnt == EXPECT_STEPS else ["有效步数与预期不同"]
+    runs = {"E_v0（原始示教，3.8.1）": (d / "v0", "orig"), "B_v0（E 组轨迹自身，3.8.1）": (d / "v0", "self")}
+    for name, sub in (("nativeccd_off", "v₁ 关闭 nativeccd"), ("mj237", "v₂ MuJoCo 2.3.7")):
+        if list((d / name).glob("onestep_orig_part*")):
+            runs[f"E_v（原始示教，{sub}）"] = (d / name, "orig")
+        if list((d / name).glob("onestep_self_part*")):
+            runs[f"B_v（自身轨迹，{sub}）"] = (d / name, "self")
+    R = {n: load_onestep(*v) for n, v in runs.items()}
+    med = {}
+
+    def stats(rows, key):
+        v = np.array([r[key] for r in rows])
+        return (float(np.median(v)), float(np.percentile(v, 95)), float(v.max())) if len(v) else (np.nan, np.nan, np.nan)
+    for n, rr in R.items():
+        med[n] = {}
+        for g in ONESTEP_GROUPS:
+            rows = [rr[k] for k in rr if k in labels and g in labels[k]]
+            med[n][g] = {key: stats(rows, key) for key in ERR_KEYS}
+            med[n][g]["n"] = len(rows)
+        for sh in ("#1", "#7", "#2"):
+            rows = [rr[k] for k in rr if k in labels and "union" in labels[k] and SHORT[rr[k]["text"]] == sh]
+            med[n][f"union {sh}"] = {key: stats(rows, key) for key in ERR_KEYS}
+    data["onestep"] = med
+    unit = {"arm_q": "rad", "arm_qd": "rad/s", "grip_mm": "毫米", "obj_pos_mm": "毫米", "obj_rot_deg": "度", "obj_lin_mmps": "毫米/秒", "obj_ang": "rad/s"}
+    for g in ONESTEP_GROUPS:
+        L.append(f"\n**{ONESTEP_NAMES[g]}**（中位 / P95 / 最大）\n")
+        L.append("| 数据 | 步数 | " + " | ".join(f"{k}（{unit[k]}）" for k in ERR_KEYS) + " |")
+        L.append("|---|---|" + "---|" * len(ERR_KEYS))
+        for n in R:
+            m_ = med[n][g]
+            L.append(f"| {n} | {m_['n']} | " + " | ".join(f"{m_[k][0]:.3g} / {m_[k][1]:.3g} / {m_[k][2]:.3g}" for k in ERR_KEYS) + " |")
+    # 逐来源分布
+    L.append("\n**逐来源的分布**（每条来源在接触并集帧上的中位数，再取来源间的四分位；E_v0 / B_v0）\n")
+    L.append("| 指标 | E_v0：P25 / P50 / P75 | B_v0：P25 / P50 / P75 |")
+    L.append("|---|---|---|")
+    for key in ("obj_pos_mm", "arm_q"):
+        cells = []
+        for n in ("E_v0（原始示教，3.8.1）", "B_v0（E 组轨迹自身，3.8.1）"):
+            per = {}
+            for k, r in R[n].items():
+                if k in labels and "union" in labels[k]:
+                    per.setdefault(k[:2], []).append(r[key])
+            v = np.array([np.median(x) for x in per.values()])
+            cells.append(" / ".join(f"{q:.3g}" for q in np.percentile(v, [25, 50, 75])))
+        L.append(f"| {key} | {cells[0]} | {cells[1]} |")
+    # 几何体
+    L.append("\n**指垫 Box 与手指主体 Mesh**（参考分组，3.8.1 原始示教）\n")
+    pad = [r for r in ref.values() if r["pad_obj"]]
+    mesh = [r for r in ref.values() if r["mesh_obj"]]
+    un = [ref[k] for k in ref if "union" in labels[k]]
+    fc_pad, fc_mesh = {}, {}
+    for r in sorted(ref.values(), key=lambda r: r["t"]):
+        if r["pad_obj"]:
+            fc_pad.setdefault((r["task"], r["demo"]), r["t"] - r["t_c"])
+        if r["mesh_obj"]:
+            fc_mesh.setdefault((r["task"], r["demo"]), r["t"] - r["t_c"])
+    L.append(f"- 接触并集帧 {len(un)} 个里，有指垫–物体接触的 {sum(r['pad_obj'] for r in un)}（{sum(r['pad_obj'] for r in un) / max(len(un), 1):.1%}），"
+             f"有手指主体–物体接触的 {sum(r['mesh_obj'] for r in un)}（{sum(r['mesh_obj'] for r in un) / max(len(un), 1):.1%}）。")
+    L.append(f"- 每帧的接触子步数（中位）：指垫 {np.median([r['pad_obj_substeps'] for r in pad]) if pad else 0:.0f}、手指主体 "
+             f"{np.median([r['mesh_obj_substeps'] for r in mesh]) if mesh else 0:.0f}；每子步平均法向力（中位，牛）：指垫 "
+             f"{np.median([r['pad_obj_force'] / max(r['pad_obj_substeps'], 1) for r in pad]) if pad else 0:.2f}、手指主体 "
+             f"{np.median([r['mesh_obj_force'] / max(r['mesh_obj_substeps'], 1) for r in mesh]) if mesh else 0:.2f}。")
+    L.append(f"- 首次接触（有效步里，相对 t_c，中位）：指垫 {np.median(list(fc_pad.values())) if fc_pad else float('nan'):.1f} 步（{len(fc_pad)} 条来源），"
+             f"手指主体 {np.median(list(fc_mesh.values())) if fc_mesh else float('nan'):.1f} 步（{len(fc_mesh)} 条来源）。")
+    # 分辨力判据
+    e0, b0 = med["E_v0（原始示教，3.8.1）"]["union"], med["B_v0（E 组轨迹自身，3.8.1）"]["union"]
+    res_ok = all(b0[k][0] <= 0.1 * e0[k][0] for k in ("obj_pos_mm", "arm_q"))
+    L.append(f"\n- **分辨力判据**（接触并集帧，中位数）：物体位置 B_v0 {b0['obj_pos_mm'][0]:.3g} 对 E_v0 {e0['obj_pos_mm'][0]:.3g} 毫米；"
+             f"关节位置 B_v0 {b0['arm_q'][0]:.3g} 对 E_v0 {e0['arm_q'][0]:.3g} rad → {'满足' if res_ok else '**不满足**'} B_v0 ≤ 0.1·E_v0。")
+    if not res_ok:
+        stop.append("分辨力判据不满足")
+    data["resolution_ok"] = res_ok
+
+    L.append("\n## 第 3 步：候选设置的单步检验\n")
+    gate = {}
+    for name, sub in (("v₁ 关闭 nativeccd", "关闭 nativeccd"), ("v₂ MuJoCo 2.3.7", "MuJoCo 2.3.7")):
+        en, bn = f"E_v（原始示教，{name}）", f"B_v（自身轨迹，{name}）"
+        if en not in med or bn not in med:
+            L.append(f"- {name}：结果不全，没有判定。")
+            continue
+        ev, bv = med[en], med[bn]
+        c1 = all(bv["union"][k][0] <= 0.1 * e0[k][0] for k in ("obj_pos_mm", "arm_q"))
+        c2 = ev["union"]["obj_pos_mm"][0] <= 0.5 * e0["obj_pos_mm"][0]
+        c3 = ev["union"]["arm_q"][0] <= 0.5 * e0["arm_q"][0]
+        per = {sh: (ev[f"union {sh}"]["obj_pos_mm"][0] <= 0.5 * med["E_v0（原始示教，3.8.1）"][f"union {sh}"]["obj_pos_mm"][0] and
+                    ev[f"union {sh}"]["arm_q"][0] <= 0.5 * med["E_v0（原始示教，3.8.1）"][f"union {sh}"]["arm_q"][0]) for sh in ("#1", "#7", "#2")}
+        c4 = sum(per.values()) >= 2
+        gate[name] = c1 and c2 and c3 and c4
+        L.append(f"- {name}：(1) B_v ≤ 0.1·E_v0：{c1}（物体 {bv['union']['obj_pos_mm'][0]:.3g} 毫米、关节 {bv['union']['arm_q'][0]:.3g} rad）；"
+                 f"(2) 物体位置 E_v {ev['union']['obj_pos_mm'][0]:.3g} ≤ 0.5 × {e0['obj_pos_mm'][0]:.3g}：{c2}；"
+                 f"(3) 关节位置 E_v {ev['union']['arm_q'][0]:.3g} ≤ 0.5 × {e0['arm_q'][0]:.3g}：{c3}；"
+                 f"(4) 逐条同时满足 (2)(3)：{per} → {c4}。**{'进入第 4 步' if gate[name] else '不进入第 4 步'}**")
+        L.append(f"  - 描述：自由空间 物体 {ev['free']['obj_pos_mm'][0]:.3g} 对 {med['E_v0（原始示教，3.8.1）']['free']['obj_pos_mm'][0]:.3g} 毫米、"
+                 f"关节 {ev['free']['arm_q'][0]:.3g} 对 {med['E_v0（原始示教，3.8.1）']['free']['arm_q'][0]:.3g} rad；"
+                 f"接触建立步 物体 {ev['establish']['obj_pos_mm'][0]:.3g} 对 {med['E_v0（原始示教，3.8.1）']['establish']['obj_pos_mm'][0]:.3g}；"
+                 f"已有接触步 物体 {ev['existing']['obj_pos_mm'][0]:.3g} 对 {med['E_v0（原始示教，3.8.1）']['existing']['obj_pos_mm'][0]:.3g} 毫米。")
+    data["gate"] = gate
+    L.append("\n**逐条（接触并集帧，物体位置 / 关节位置的中位数）**\n")
+    L.append("| 指令 | E_v0 | v₁ 关闭 nativeccd | v₂ MuJoCo 2.3.7 |")
+    L.append("|---|---|---|---|")
+    e0k = med["E_v0（原始示教，3.8.1）"]
+    for sh in ("#1", "#7", "#2"):
+        cell = lambda n: f"{med[n][f'union {sh}']['obj_pos_mm'][0]:.3g} 毫米 / {med[n][f'union {sh}']['arm_q'][0]:.3g} rad" if n in med else "—"
+        L.append(f"| {sh} | {cell('E_v0（原始示教，3.8.1）')} | {cell('E_v（原始示教，v₁ 关闭 nativeccd）')} | {cell('E_v（原始示教，v₂ MuJoCo 2.3.7）')} |")
+    L.append("\n**按几何体与阶段（物体位置中位数相对 E_v0 的变化）**：" + "；".join(
+        f"{ONESTEP_NAMES[g]} v₁ {100 * (med['E_v（原始示教，v₁ 关闭 nativeccd）'][g]['obj_pos_mm'][0] / e0k[g]['obj_pos_mm'][0] - 1):+.1f}%、"
+        f"v₂ {100 * (med['E_v（原始示教，v₂ MuJoCo 2.3.7）'][g]['obj_pos_mm'][0] / e0k[g]['obj_pos_mm'][0] - 1):+.1f}%"
+        for g in ("free", "pad", "mesh", "palm", "establish", "existing")
+        if "E_v（原始示教，v₁ 关闭 nativeccd）" in med and "E_v（原始示教，v₂ MuJoCo 2.3.7）" in med) + "。")
+    L.append("\n**候选设置下 E 组配置的全程重放**（为误差底 B_v 跑的，只作描述，不是第 4 步）\n")
+    L.append("| 设置 | 成功 #1 / #7 / #2 | F #1 / #7 / #2 | F 合计 | 达标 |")
+    L.append("|---|---|---|---|---|")
+    for name, pth in (("3.8.1（P2.6 的 E）", OUT / "p26/group_E.json"), ("关闭 nativeccd", d / "nativeccd_off/group_E.json"),
+                      ("MuJoCo 2.3.7", d / "mj237/group_E.json")):
+        if not pth.exists():
+            continue
+        GG = json.load(open(pth))["sources"]
+        cnt = {sh: sum(F(x) for x in GG if short(x) == sh) for sh in ("#1", "#7", "#2")}
+        L.append(f"| {name} | " + " / ".join(str(sum(x["success"] for x in GG if short(x) == sh)) for sh in cnt) + " | "
+                 + " / ".join(f"{cnt[sh]}{'✓' if cnt[sh] >= TH[sh] else ''}" for sh in cnt) + f" | {sum(cnt.values())} | "
+                 + ("是" if all(cnt[sh] >= TH[sh] for sh in cnt) else "否") + " |")
+    if gate and not any(gate.values()):
+        L.append("\n**都不达标 → 跳过第 4 步。结论限定为：本轮测试的候选没有达到预设的改善幅度，H1 尚未得到充分支持。**")
+    elif any(gate.values()):
+        L.append(f"\n达标的候选（当前测试中与原始数据动力学最一致的候选设置）：{[k for k, v in gate.items() if v]} → 第 4 步。")
+    L.append("\n## 判定\n")
+    L.append("- " + ("；".join(stop) + " → 停下" if stop else "有效步数与预期相同，分辨力判据满足。"))
+    data["stop"] = stop
+    write(d, L, data)
+
+
+def cmd_p26b(args):
+    """P2.6 第二轮：--group EG / FG（3.8.1，第 1 步）；--group E/D/F --sim nativeccd_off|current（第 3、4 步的候选设置）；
+    --onestep <名字>（第 2、3 步的单步检验）；--report。"""
+    if args.report:
+        return p26b_report(args)
+    if args.onestep:
+        return p26b_onestep(args)
+    sim = {"nativeccd_off": {"nativeccd": False}, "current": None}[args.sim]
+    sub = "v0" if args.sim == "current" else args.sim
+    import mujoco
+    if mujoco.__version__ != "3.8.1":
+        sub = f"mj{mujoco.__version__.replace('.', '')}"
+    return run_group(args.group, OUT / "p26b" / sub, args.force, trace=True, sim_opts=sim)
+
+
 def cmd_p25(args):
     if args.report:
         return p25_report(args)
@@ -1442,7 +1850,7 @@ def cmd_p25(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p4"))
+    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p4"))
     ap.add_argument("--force", action="store_true")                 # 覆盖已有报告（只在核对代码时用）
     ap.add_argument("--group", default=None)                        # p25：A / B / C / D
     ap.add_argument("--report", action="store_true")                # p25 / p26：合并、出报告
@@ -1450,8 +1858,10 @@ def main():
     ap.add_argument("--h2", action="store_true")                    # p26：微扰敏感性
     ap.add_argument("--part", type=int, default=0)                  # p26 --h2：第几份（0 起）
     ap.add_argument("--nparts", type=int, default=1)                # p26 --h2：分成几份并行
+    ap.add_argument("--sim", default="current", choices=("current", "nativeccd_off"))   # p26b：仿真设置的候选
+    ap.add_argument("--onestep", default=None)                      # p26b：单步检验（orig / self:<轨迹目录>）
     args = ap.parse_args()
-    {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25, "p26": cmd_p26}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
+    {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25, "p26": cmd_p26, "p26b": cmd_p26b}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
 
 
 if __name__ == "__main__":
