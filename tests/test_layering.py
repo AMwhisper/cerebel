@@ -52,6 +52,7 @@ RULES = {
     "cerebel.demogen.design": ENV_AND_DATA + ("torch", "scipy"),
     "cerebel.demogen.stats": ENV_AND_DATA + ("torch", "scipy"),
     "cerebel.demogen.labels": ENV_AND_DATA + ("torch", "scipy"),
+    "cerebel.demogen.fidelity": SIM + ("h5py", "rclpy", "cerebel.data", "torch", "scipy"),
     "cerebel.demogen.replay": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),   # 重放器只在构造时载入 LIBERO
 }
 

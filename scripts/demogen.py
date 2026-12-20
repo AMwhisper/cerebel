@@ -4,6 +4,8 @@
     python -u scripts/demogen.py p1     # 独立复算（只读）：β、逐轴回归、生成后的理论预测、ICC、设施增强范围
     python -u scripts/demogen.py p3     # 来源与过渡窗口（只读；目标谓词要用 LIBERO 逐帧设状态）
     python -u scripts/demogen.py p2     # 零偏移闭环重放（P3 的候选来源）：成功率、穿透、抓取稳定性阈值、接触规则自洽
+    python -u scripts/demogen.py p25 --group A|B|C|D   # P2.5：零偏移重放的忠实度对照，四组各一个进程（可以并行）
+    python -u scripts/demogen.py p25 --report          # 合并四组：B 组与 P2 的重复性核对、忠实度、配对检验、分支
     python -u scripts/demogen.py p4     # 小规模试生成（180 次，只作诊断）→ data/cerebel/demogen/pilot_p4.hdf5
 """
 import argparse
@@ -213,10 +215,26 @@ def source_raw(task, demo):
         return d["states"][()], d.attrs["model_file"]
 
 
-def setup_source(rp, s, goal, offset_xy, seed=0):
-    """一个来源、一个请求的偏移：设第 0 帧 + 示教的设施摆放 → 平移被操作物体 → 保持落稳 → 有效性（Replayer.setup）。"""
+def source_actions(task, demo):
+    """原始示教的 7 维增量动作。"""
+    import h5py
+    with h5py.File(RAW_DIR / f"{task}_demo.hdf5", "r") as f:
+        return f["data"][demo]["actions"][()].astype(np.float64)
+
+
+def source_extracted(task, demo):
+    """提取文件里的原始量（逐帧设状态读出，与训练数据同一套读法）。"""
+    import h5py
+    from cerebel.config import Config
+    with h5py.File(Config().states_path, "r") as f:
+        d = f[task][demo]
+        return {k: d[k][()].astype(np.float64) for k in ("eef_pos", "eef_quat", "obj_pos", "obj_quat")}
+
+
+def setup_source(rp, s, goal, offset_xy, seed=0, sync=False):
+    """一个来源、一个请求的偏移：设第 0 帧 + 示教的设施摆放 → 平移被操作物体 →（完全同步）→ 保持落稳 → 有效性（Replayer.setup）。"""
     states, mf = source_raw(s["task"], s["demo"])
-    return rp.setup(states[0], rp.scene.demo_fixture_placement(mf), s["obj"], offset_xy, goal, seed=seed)
+    return rp.setup(states[0], rp.scene.demo_fixture_placement(mf), s["obj"], offset_xy, goal, seed=seed, sync=sync)
 
 
 def run_source(rp, s, goal, d_A):
@@ -375,12 +393,373 @@ def cmd_p2(args):
     write(d, L, {"sources": rows, "stop": stop})
 
 
+# ======================================================================
+# P2.5：零偏移重放的忠实度对照（四组：增量 / 绝对 × 是否完全同步）
+# ======================================================================
+GROUPS = {"A": ("delta", False), "B": ("absolute", False), "C": ("delta", True), "D": ("absolute", True)}
+
+
+def p25_group(args):
+    from cerebel.actions import quat_to_mat
+    from cerebel.demogen import fidelity as Fd
+    from cerebel.demogen.design import window2_max_len
+    from cerebel.demogen.labels import commands_from_labels
+    from cerebel.demogen.replay import (Replayer, finger_penetration, grasp_frames, stability_curve, step_rows,
+                                        support_classes)
+    from cerebel.envs.libero import instruction_specs, task_id_by_name
+    from cerebel.envs.libero.specs import OBJECTS, TCP_OFFSET_QUAT
+
+    g = args.group
+    control, sync = GROUPS[g]
+    d = OUT / "p25"
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / f"group_{g}.json"
+    if path.exists() and not args.force:
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    srcs, _ = load_candidates()
+    goal_of = {x["text"]: x["goal"] for x in instruction_specs()}
+    C = quat_to_mat(TCP_OFFSET_QUAT)
+    per, rp, cur = [], None, None
+    for n, s in enumerate(srcs):
+        if s["task"] != cur:
+            if rp:
+                rp.close()
+            rp, cur = Replayer(task_id_by_name(s["task"]), control=control), s["task"]
+            rp.scene.substeps.forces = True
+        goal = goal_of[s["text"]]
+        st = setup_source(rp, s, goal, (0.0, 0.0), seed=0, sync=sync)
+        T = s["T"]
+        cmds = source_actions(s["task"], s["demo"])[:T] if control == "delta" else commands_from_labels(s["labels"], np.zeros((T, 2)))[0]
+        run = rp.run(cmds)
+        success = bool(rp.check(goal))
+        rec = run["rec"]
+        rows, step = step_rows(rec, run["step0"], T)
+        tcp0 = rec["tcp_pos"][rows]
+        ext = source_extracted(s["task"], s["demo"])
+        i_obj = OBJECTS.index(s["obj"])
+        err = np.linalg.norm(tcp0 - s["eef"], axis=1)
+        p_eo, R_eo = grasp_frames(rec, rows, s["obj"])
+        po, Ro = Fd.orig_grasp_frames(ext["eef_pos"][:T], ext["eef_quat"][:T], ext["obj_pos"][:T, i_obj], ext["obj_quat"][:T, i_obj], C)
+        D = {L: Fd.drift(p_eo, R_eo, s["t_lift"], L) for L in (15, 21)}
+        Do = {L: Fd.drift(po, Ro, s["t_lift"], L) for L in (15, 21)}
+        support = support_classes(rec, rows[0], s["obj"])
+        targets = Fd.target_classes(goal, s["obj"], rec["classes"])
+        cmap = Fd.category_map(rec["classes"], s["obj"], OBJECTS, [c for c in rec["classes"] if c in ("wooden_cabinet_1", "flat_stove_1", "wine_rack_1")], targets)
+        w2max = window2_max_len(s, s["t_lift"], s["t_r"])
+        win = {}
+        for L in (15, 21):
+            win[f"W1_{L}"] = (0, min(L, s["t_near"] - 1))
+            win[f"W2_{L}"] = (s["t_lift"], min(L, w2max))
+        masks = Fd.phase_masks(rec, step, s["t_lift"], win)
+        pen = Fd.penetration_table(rec, cmap, masks)
+        viol = {L: Fd.violations_detail(rec, step, [(1, *win[f"W1_{L}"]), (2, *win[f"W2_{L}"])], s["obj"], support, s["t_lift"])
+                for L in (15, 21)}
+        E2, Einf = Fd.target_error(run["goal_pos"], tcp0)
+        p2pen = finger_penetration(rec)
+        L1p2, L2p2 = min(21, s["t_near"] - 1), min(21, w2max)
+        dp_c, dr_c = stability_curve(p_eo, R_eo, s["t_lift"], L_MAX)
+        row = {"task": s["task"], "demo": s["demo"], "text": s["text"], "T": T, "t_c": s["t_c"], "t_lift": s["t_lift"],
+               "t_r": s["t_r"], "success": success, "dev0": float(err[0]), "dev_tc": float(err[s["t_c"]]),
+               "dev_median": float(np.median(err)), "dev_max": float(err.max()),
+               "D": {L: list(v) for L, v in D.items()}, "D_orig": {L: list(v) for L, v in Do.items()},
+               "pen": pen, "pen_detail": Fd.max_penetration_detail(rec, step, run["goal_pos"], cmap),
+               "violations": {L: v for L, v in viol.items()}, "windows": {k: list(v) for k, v in win.items()},
+               "targets": sorted(targets), "support": sorted(support),
+               "E2_median": float(np.median(E2)), "Einf_max": float(Einf.max()), "n_Einf_gt_50mm": int((Einf > 0.05).sum()),
+               "poses": st["poses"],
+               # 与 P2 对照（B 组的重复性核对）：同样的量、同样的算法
+               "p2": {"pen": p2pen[0], "pen_step": int(step[p2pen[1]]) if p2pen[1] is not None else None,
+                      "n_violations": len(rp_violations(rec, step, s, support, L1p2, L2p2)),
+                      "eef_err_median": float(np.median(err)), "eef_err_max": float(err.max()),
+                      "dp": dp_c.tolist(), "dr": dr_c.tolist()}}
+        if control == "delta":
+            contact = Fd.robot_contact_steps(rec, step, T)
+            ts, an, ap = Fd.free_space_steps(tcp0, cmds, s["t_c"], contact)
+            row["alpha"] = {"t": ts, "norm": an.tolist(), "par": ap.tolist()}
+        if g == "A":                                                # 原始示教的 α（逐帧设状态读接触）
+            states, _ = source_raw(s["task"], s["demo"])
+            cont = np.zeros(T, bool)
+            rob = [rp.scene.substeps.classes.index(c) for c in ("arm", "palm", "finger_l", "finger_r")]
+            snap = []
+            for t in range(T):
+                rp.scene.set_state(states[t])
+                cc, _ = rp.scene.substeps.snapshot()
+                r = np.isin(cc, rob)
+                snap.append(bool((r[:, 0] ^ r[:, 1]).any()))
+            for t in range(T - 1):
+                cont[t] = snap[t] or snap[t + 1]
+            ts, an, ap = Fd.free_space_steps(ext["eef_pos"][:T], source_actions(s["task"], s["demo"])[:T], s["t_c"], cont)
+            row["alpha_orig"] = {"t": ts, "norm": an.tolist(), "par": ap.tolist()}
+        per.append(row)
+        print(f"[{g} {n + 1}/{len(srcs)}] {SHORT[s['text']]} {s['demo']}：成功 {success}，第 0 步偏差 {1000 * err[0]:.2f} 毫米，"
+              f"D_p(15) {1000 * D[15][0]:.2f}（原始 {1000 * Do[15][0]:.2f}）毫米，D_R(15) {np.degrees(D[15][1]):.2f}（{np.degrees(Do[15][1]):.2f}）度",
+              flush=True)
+    rp.close()
+    path.write_text(json.dumps({"group": g, "control": control, "sync": sync, "sources": per}, ensure_ascii=False, default=float))
+    print(f"写入 {path}")
+
+
+def rp_violations(rec, step, s, support, L1, L2):
+    """与 P2 相同的接触规则自洽检查（窗口 1 = [0, L1)，窗口 2 = [t_lift, t_lift + L2)）。"""
+    from cerebel.demogen.replay import contact_violations
+    return contact_violations(rec, step, [(1, 0, L1), (2, s["t_lift"], L2)], s["obj"], support)
+
+
+def p25_report(args):
+    from cerebel.demogen import fidelity as Fd
+    from cerebel.demogen.sources import INSTRUCTIONS
+    from cerebel.evaluation.follow import mcnemar_exact
+
+    d = out_dir("p25", args.force)
+    G = {g: json.load(open(d / f"group_{g}.json"))["sources"] for g in "ABCD"}
+    keys = [(x["task"], x["demo"]) for x in G["B"]]
+    assert all([(x["task"], x["demo"]) for x in G[g]] == keys for g in "ACD"), "四组的来源顺序不同"
+    K = {g: {(x["task"], x["demo"]): x for x in G[g]} for g in "ABCD"}
+    TH = {"put the bowl on the stove": 39, "put the cream cheese in the bowl": 35, "put the wine bottle on top of the cabinet": 36}
+    stop, L = [], ["# 示教生成 v2 · P2.5 零偏移重放的忠实度对照\n"]
+    L.append("四组（136 条候选来源，全部零偏移，都开子步记录器）：A 原始增量动作、不同步；B EefTarget 绝对目标、不同步（= P2）；"
+             "C 原始增量动作、完全同步；D EefTarget 绝对目标、完全同步。保持落稳都是 10 步。\n")
+
+    # ---------------- B 组的重复性核对 ----------------
+    p2 = {(x["task"], x["demo"]): x for x in json.load(open(OUT / "p2/results.json"))["sources"]}
+    mis = []
+    for k in keys:
+        x, y = K["B"][k]["p2"], p2[k]
+        diff = [f for f, a, b in (("success", K["B"][k]["success"], y["success"]), ("T", K["B"][k]["T"], y["T"]),
+                                  ("pen", x["pen"], y["pen"]), ("pen_step", x["pen_step"], y["pen_step"]),
+                                  ("n_violations", x["n_violations"], y["n_violations"]),
+                                  ("eef_err_median", x["eef_err_median"], y["eef_err_median"]),
+                                  ("eef_err_max", x["eef_err_max"], y["eef_err_max"]), ("dp", x["dp"], y["dp"]), ("dr", x["dr"], y["dr"]))
+                if a != b]
+        if diff:
+            mis.append(f"{k[1]}（{','.join(diff)}）")
+    L.append("## 0. B 组与 P2 的重复性核对\n")
+    L.append("- 逐来源比较终态谓词、步数、手指最大穿透与所在步、P2 窗口的违规数、末端差的中位与最大、L = 1~25 的 D_p、D_R：" +
+             ("136/136 逐位相同。" if not mis else f"**不同 {len(mis)} 个：{'，'.join(mis[:10])}**"))
+    if mis:
+        stop.append("B 组与 P2 不同")
+
+    # ---------------- 忠实度 ----------------
+    def F(x, dp=Fd.DELTA_P):
+        return Fd.faithful(x["success"], x["D"]["15"][0], x["D"]["15"][1], x["D_orig"]["15"][0], x["D_orig"]["15"][1], dp)
+
+    by = lambda g, t: [x for x in G[g] if x["text"] == t]
+    L.append("\n## 1. 终态谓词与忠实度 F（D 在 [t_lift, t_lift + 15) 上，δ_R = 5°；括号里是 δ_p = 2 / 10 毫米）\n")
+    L.append("| 组 | " + " | ".join(f"{SHORT[t]} 成功" for t in INSTRUCTIONS) + " | " + " | ".join(f"{SHORT[t]} F" for t in INSTRUCTIONS)
+             + " | 合计 F（δ_p = 2 / 10） |")
+    L.append("|---|" + "---|" * 7)
+    summ = {}
+    for g in "ABCD":
+        cnt = {t: int(sum(F(x) for x in by(g, t))) for t in INSTRUCTIONS}
+        tot = {dp: int(sum(F(x, dp) for x in G[g])) for dp in (0.002, 0.005, 0.010)}
+        summ[g] = {"success": {SHORT[t]: sum(x["success"] for x in by(g, t)) for t in INSTRUCTIONS},
+                   "F": {SHORT[t]: cnt[t] for t in INSTRUCTIONS}, "F_total": tot[0.005], "F_total_dp2": tot[0.002],
+                   "F_total_dp10": tot[0.010], "pass": all(cnt[t] >= TH[t] for t in INSTRUCTIONS)}
+        L.append(f"| {g} | " + " | ".join(f"{summ[g]['success'][SHORT[t]]}/{len(by(g, t))}" for t in INSTRUCTIONS) + " | "
+                 + " | ".join(f"{cnt[t]}/{len(by(g, t))}{' ✓' if cnt[t] >= TH[t] else ''}" for t in INSTRUCTIONS)
+                 + f" | {tot[0.005]}/136（{tot[0.002]} / {tot[0.010]}） |")
+    L.append("\n合格线（F ≥ 80%）：#1 ≥ 39/48、#7 ≥ 35/43、#2 ≥ 36/45（✓ = 达到）。")
+    exp_b = ([36, 36, 36], 108, 104, 112)
+    got_b = ([summ["B"]["F"][SHORT[t]] for t in INSTRUCTIONS], summ["B"]["F_total"], summ["B"]["F_total_dp2"], summ["B"]["F_total_dp10"])
+    L.append(f"- B 组对照预期（Astra 已复算）：预期 {exp_b[0]} = {exp_b[1]}，δ_p 2 / 10 毫米 {exp_b[2]} / {exp_b[3]}；"
+             f"实际 {got_b[0]} = {got_b[1]}，{got_b[2]} / {got_b[3]}：{'相同' if got_b == exp_b else '**不同**'}。")
+    if got_b != exp_b:
+        stop.append("B 组的忠实度与预期不同")
+
+    # ---------------- 配对检验 ----------------
+    def pair(a, b, xs=None):
+        ks = xs or keys
+        fa = [F(K[a][k]) for k in ks]
+        fb = [F(K[b][k]) for k in ks]
+        n10 = int(sum(x and not y for x, y in zip(fa, fb)))
+        n01 = int(sum(y and not x for x, y in zip(fa, fb)))
+        n11 = int(sum(x and y for x, y in zip(fa, fb)))
+        return {"both": n11, "only_" + a: n10, "only_" + b: n01, "neither": len(ks) - n11 - n10 - n01, "p": mcnemar_exact(n10, n01)}
+    L.append("\n## 2. 配对检验（F，按来源配对，McNemar 精确检验，双侧）\n")
+    L.append("| 比较 | 范围 | 两边都忠实 | 只有前者 | 只有后者 | 都不忠实 | p |")
+    L.append("|---|---|---|---|---|---|---|")
+    tests = {}
+    for a, b, role in (("C", "D", "主检验"), ("A", "C", "诊断：同步的作用（增量）"), ("B", "D", "诊断：同步的作用（绝对）")):
+        for scope, ks in [("合并 136", None)] + [(SHORT[t], [k for k in keys if K["B"][k]["text"] == t]) for t in INSTRUCTIONS]:
+            r = pair(a, b, ks)
+            tests[f"{a}{b} {scope}"] = r
+            L.append(f"| {a} 对 {b}（{role}） | {scope} | {r['both']} | {r['only_' + a]} | {r['only_' + b]} | {r['neither']} | {r['p']:.3g} |")
+    main = tests["CD 合并 136"]
+    fc, fd = summ["C"]["F_total"], summ["D"]["F_total"]
+    favored = "C" if fc > fd else ("D" if fd > fc else None)
+    sig = main["p"] < 0.05
+    degr = []
+    if favored:
+        other = "D" if favored == "C" else "C"
+        degr = [SHORT[t] for t in INSTRUCTIONS if summ[other]["F"][SHORT[t]] - summ[favored]["F"][SHORT[t]] >= 5]
+    if degr:
+        branch = 1
+    elif sig and favored == "C":
+        branch = 2
+    elif sig and favored == "D" and summ["D"]["pass"]:
+        branch = 3
+    elif not sig and summ["C"]["pass"] and summ["D"]["pass"]:
+        branch = 4
+    elif not sig and summ["C"]["pass"] != summ["D"]["pass"]:
+        branch = 5
+    elif not summ["C"]["pass"] and not summ["D"]["pass"]:
+        branch = 6
+    else:
+        branch = None
+    names = {1: "单条指令严重退化 → 停下诊断", 2: "增量模式显著占优 → 讨论增量式生成与偏移反馈",
+             3: "绝对模式显著占优，且三条指令都达到 80% → 保留绝对模式", 4: "差异不显著，两组都达到 80% → 优先保留绝对模式",
+             5: "差异不显著，只有一组达标 → 停下审阅；不把'不显著'解释为'等效'", 6: "两组都不达标 → 继续诊断重放失真", None: "没有匹配的分支"}
+    L.append(f"\n- 主检验 C 对 D：C 忠实 {fc}/136，D 忠实 {fd}/136，p = {main['p']:.3g}（{'显著' if sig else '不显著'}）；"
+             f"占优的一方 {favored or '无（相同）'}；严重退化（占优一方在某条指令上少 ≥ 5 条）：{'、'.join(degr) or '无'}；"
+             f"C 达标 {summ['C']['pass']}，D 达标 {summ['D']['pass']}。")
+    L.append(f"- **触发第六节的分支 {branch}：{names[branch]}**")
+
+    # ---------------- 第 0 步与 t_c 的偏差 ----------------
+    L.append("\n## 3. 实际末端与源示教的偏差（毫米）\n")
+    L.append("| 组 | 第 0 步 中位 / 最大 | 第 0 步 > 5 毫米的来源 | t_c 时 中位 / 95 分位 | 全程中位的中位 |")
+    L.append("|---|---|---|---|---|")
+    for g in "ABCD":
+        d0 = np.array([x["dev0"] for x in G[g]]) * 1000
+        dt = np.array([x["dev_tc"] for x in G[g]]) * 1000
+        over = [f"{SHORT[x['text']]} {x['demo']}" for x in G[g] if x["dev0"] > 0.005]
+        L.append(f"| {g} | {np.median(d0):.2f} / {d0.max():.2f} | {len(over)}{'（' + '，'.join(over[:6]) + '）' if over else ''} | {np.median(dt):.2f} / {np.percentile(dt, 95):.2f} | "
+                 f"{1000 * np.median([x['dev_median'] for x in G[g]]):.2f} |")
+
+    # ---------------- 指定来源的滑移 ----------------
+    L.append("\n## 4. #1 demo_23、demo_30 的抓取漂移（D_p 毫米 / D_R 度，[t_lift, t_lift + 15)；原始示教在前）\n")
+    for dm in ("demo_23", "demo_30"):
+        k = next((k for k in keys if k[1] == dm and K["B"][k]["text"] == "put the bowl on the stove"), None)
+        if k is None:
+            continue
+        o = K["B"][k]["D_orig"]["15"]
+        L.append(f"- {dm}：原始 {1000 * o[0]:.2f} / {np.degrees(o[1]):.2f}；" + "；".join(
+            f"{g} {1000 * K[g][k]['D']['15'][0]:.2f} / {np.degrees(K[g][k]['D']['15'][1]):.2f}（F = {int(F(K[g][k]))}）" for g in "ABCD"))
+
+    # ---------------- 穿透 ----------------
+    L.append("\n## 5. 手指穿透（五类；每格：> 5 毫米的来源数 / 最大值毫米）\n")
+    for ph, res in (("replay", "500"), ("replay", "20"), ("settle", "500"), ("W1_15", "500"), ("W2_15", "500"), ("W1_21", "500"), ("W2_21", "500")):
+        L.append(f"\n**阶段 {ph}，{res} Hz**\n")
+        L.append("| 组 | 指令 | " + " | ".join(Fd.CATS) + " |")
+        L.append("|---|---|" + "---|" * len(Fd.CATS))
+        for g in "ABCD":
+            for t in INSTRUCTIONS:
+                xs = by(g, t)
+                cells = []
+                for c in Fd.CATS:
+                    v = np.array([x["pen"][ph][c][res] for x in xs]) * 1000
+                    cells.append(f"{int((v > 5).sum())} / {v.max():.2f}")
+                L.append(f"| {g} | {SHORT[t]} | " + " | ".join(cells) + " |")
+    L.append("\n**严重穿透（任一类 > 5 毫米，正式重放）的来源数**\n")
+    L.append("| 组 | 500 Hz | 20 Hz |")
+    L.append("|---|---|---|")
+    sev = {}
+    for g in "ABCD":
+        sev[g] = {res: sum(any(x["pen"]["replay"][c][res] > 0.005 for c in Fd.CATS) for x in G[g]) for res in ("500", "20")}
+        L.append(f"| {g} | {sev[g]['500']} | {sev[g]['20']} |")
+    L.append("\n**最大穿透那个子步的机制量（正式重放、500 Hz；只列穿透 > 5 毫米的来源，中位）**\n")
+    L.append("| 组 | 来源数 | 类别 | 实际位置误差（毫米） | TCP 速度（毫米/秒） | 法向力（牛） |")
+    L.append("|---|---|---|---|---|---|")
+    for g in "ABCD":
+        ds = [x["pen_detail"] for x in G[g] if x["pen_detail"] and x["pen_detail"]["depth"] > 0.005]
+        if not ds:
+            L.append(f"| {g} | 0 | — | — | — | — |")
+            continue
+        cats = {}
+        for q in ds:
+            cats[q["category"]] = cats.get(q["category"], 0) + 1
+        sp = [q["tcp_speed"] for q in ds if q["tcp_speed"] is not None]
+        fo = [q["normal_force"] for q in ds if q["normal_force"] is not None]
+        L.append(f"| {g} | {len(ds)} | {cats} | {1000 * np.median([q['pos_error'] for q in ds]):.1f} | "
+                 f"{1000 * np.median(sp) if sp else float('nan'):.1f} | {np.median(fo) if fo else float('nan'):.1f} |")
+
+    # ---------------- 物理质量（忠实的来源里） ----------------
+    L.append("\n## 6. 物理质量（只看忠实的来源）：穿透 > 5 毫米（正式重放、500 Hz，按类）与严格接触违规（虚拟窗口 L = 15 / 21）\n")
+    L.append("| 组 | 忠实的来源 | " + " | ".join(Fd.CATS) + " | 违规 L = 15 | 违规 L = 21 |")
+    L.append("|---|---|" + "---|" * (len(Fd.CATS) + 2))
+    for g in "ABCD":
+        fx = [x for x in G[g] if F(x)]
+        cells = [str(sum(x["pen"]["replay"][c]["500"] > 0.005 for x in fx)) for c in Fd.CATS]
+        L.append(f"| {g} | {len(fx)} | " + " | ".join(cells) + f" | {sum(x['violations']['15']['n'] > 0 for x in fx)} | "
+                 f"{sum(x['violations']['21']['n'] > 0 for x in fx)} |")
+    L.append("\n**严格接触违规（全部来源）：有违规的来源数，第一次违规的原因（前几种）、持续时间中位 / 最大（毫秒）**\n")
+    L.append("| 组 | 指令 | L = 15 | L = 21 | 第一次违规（L = 21） | 持续时间 |")
+    L.append("|---|---|---|---|---|---|")
+    for g in "ABCD":
+        for t in INSTRUCTIONS:
+            xs = by(g, t)
+            v15 = sum(x["violations"]["15"]["n"] > 0 for x in xs)
+            v21 = [x for x in xs if x["violations"]["21"]["n"] > 0]
+            reasons = {}
+            for x in v21:
+                f0 = x["violations"]["21"]["first"]
+                key = f"W{f0['window']} {f0['reason'].split('：', 1)[1]}"
+                reasons[key] = reasons.get(key, 0) + 1
+            dur = [u for x in v21 for u in x["violations"]["21"]["durations_ms"]]
+            L.append(f"| {g} | {SHORT[t]} | {v15} | {len(v21)} | {reasons or '—'} | "
+                     + (f"{np.median(dur):.0f} / {max(dur)}" if dur else "—") + " |")
+
+    # ---------------- 目标误差 ----------------
+    L.append("\n## 7. 设置目标那一刻的 e = p* − p（毫米）\n")
+    L.append("| 组 | E₂ 中位的中位 | E_∞ 最大 | 有 E_∞ > 50 毫米的步的来源 | 这样的步数合计 |")
+    L.append("|---|---|---|---|---|")
+    for g in "ABCD":
+        L.append(f"| {g} | {1000 * np.median([x['E2_median'] for x in G[g]]):.2f} | {1000 * max(x['Einf_max'] for x in G[g]):.1f} | "
+                 f"{sum(x['n_Einf_gt_50mm'] > 0 for x in G[g])} | {sum(x['n_Einf_gt_50mm'] for x in G[g])} |")
+
+    # ---------------- α ----------------
+    L.append("\n## 8. 自由空间的单步响应比例 α（增量模式；中位 [四分位距]，步数）\n")
+    L.append("条件：t < t_c；末端比抓取高度（t_c 时的末端 z）高 ≥ 80 毫米；以这一步为中间的连续三个命令两两方向夹角 ≤ 15°、幅值最大 / 最小 ≤ 1.25；"
+             "命令对应的位移 ≥ 10 毫米；这一步没有接触（重放：子步记录器；原始示教：第 t、t+1 帧逐帧设状态）。"
+             "理论（理想临界阻尼）：α_steady ≈ 0.2655，α_first ≈ 0.1260；Astra 在原始示教上：α_norm 0.239 / 0.247 / 0.226，α_∥ 0.237 / 0.245 / 0.218。\n")
+    L.append("| 数据 | 指令 | 步数 | α_norm | α_∥ |")
+    L.append("|---|---|---|---|---|")
+    alpha = {}
+    q = lambda v: f"{np.median(v):.3f} [{np.percentile(v, 25):.3f}, {np.percentile(v, 75):.3f}]" if len(v) else "—"
+    for name, g, key in (("原始示教", "A", "alpha_orig"), ("A 组重放", "A", "alpha"), ("C 组重放", "C", "alpha")):
+        for t in INSTRUCTIONS:
+            an = np.concatenate([x[key]["norm"] for x in by(g, t)] or [np.zeros(0)])
+            ap = np.concatenate([x[key]["par"] for x in by(g, t)] or [np.zeros(0)])
+            alpha[f"{name} {SHORT[t]}"] = {"n": len(an), "norm": float(np.median(an)) if len(an) else None,
+                                           "par": float(np.median(ap)) if len(ap) else None}
+            L.append(f"| {name} | {SHORT[t]} | {len(an)} | {q(an)} | {q(ap)} |")
+
+    # ---------------- 预测对照 ----------------
+    over_c = sum(x["dev0"] > 0.005 for x in G["C"])
+    over_d = sum(x["dev0"] > 0.005 for x in G["D"])
+    d0 = {g: np.median([x["dev0"] for x in G[g]]) * 1000 for g in "ABCD"}
+    ks = [k for k in keys if k[1] in ("demo_23", "demo_30") and K["B"][k]["text"] == "put the bowl on the stove"]
+    slip_gone = {g: all(F(K[g][k]) for k in ks) for g in "AC"}
+    amax = max(v["norm"] for k, v in alpha.items() if not k.startswith("原始") and v["norm"] is not None)
+    L.append("\n## 9. 预测对照\n")
+    L.append(f"- 完全同步后第 0 步偏差 > 5 毫米的来源：C {over_c}、D {over_d}（不同步：A {sum(x['dev0'] > 0.005 for x in G['A'])}、"
+             f"B {sum(x['dev0'] > 0.005 for x in G['B'])}）；第 0 步偏差中位 A {d0['A']:.2f} → C {d0['C']:.2f}，B {d0['B']:.2f} → D {d0['D']:.2f} 毫米。")
+    L.append(f"- 增量模式更忠实：C {fc} 对 D {fd}（p = {main['p']:.3g}）。")
+    L.append(f"- demo_23、demo_30 的严重滑移在增量模式下消失（两条都忠实）：A {slip_gone['A']}，C {slip_gone['C']}。")
+    L.append(f"- 同一时间分辨率下增量模式的严重穿透更少：500 Hz C {sev['C']['500']} 对 D {sev['D']['500']}，20 Hz C {sev['C']['20']} 对 D {sev['D']['20']}。")
+    L.append(f"- 自由空间实测 α < 0.5：重放各组各指令 α_norm 中位的最大值 {amax:.3f}。")
+    L.append("\n## 判定\n")
+    L.append("- " + ("；".join(stop) + " → 停下" if stop else "B 组重复性核对与忠实度预期都相同。") + f" 触发分支 {branch}：{names[branch]}。")
+    (d / "summary.json").write_text(json.dumps({"summary": summ, "tests": tests, "branch": branch, "favored": favored,
+                                                "degradation": degr, "severe_pen": sev, "alpha": alpha, "stop": stop},
+                                               ensure_ascii=False, indent=1, default=float))
+    write(d, L, {"groups": {g: G[g] for g in "ABCD"}})
+
+
+def cmd_p25(args):
+    if args.report:
+        return p25_report(args)
+    assert args.group in GROUPS, "p25 要给 --group A|B|C|D 或 --report"
+    return p25_group(args)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=("p1", "p3", "p2", "p4"))
+    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p4"))
     ap.add_argument("--force", action="store_true")                 # 覆盖已有报告（只在核对代码时用）
+    ap.add_argument("--group", default=None)                        # p25：A / B / C / D
+    ap.add_argument("--report", action="store_true")                # p25：合并四组、出报告
     args = ap.parse_args()
-    {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
+    {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
 
 
 if __name__ == "__main__":

@@ -172,5 +172,63 @@ def test_stability():
     assert np.all(np.diff(cp) >= 0) and np.all(np.diff(cr) >= 0)
 
 
+def test_fidelity_categories_and_penetration():
+    from cerebel.demogen import fidelity as Fd
+    classes = ("arm", "palm", "finger_l", "finger_r", "akita_black_bowl_1", "cream_cheese_1", "wine_bottle_1", "plate_1",
+               "wooden_cabinet_1", "flat_stove_1", "wine_rack_1", "table", "world")
+    objs = ("akita_black_bowl_1", "cream_cheese_1", "wine_bottle_1", "plate_1")
+    fix = ("wooden_cabinet_1", "flat_stove_1", "wine_rack_1")
+    assert Fd.target_classes([["on", "akita_black_bowl_1", "flat_stove_1_cook_region"]], "akita_black_bowl_1", classes) == {"flat_stove_1"}
+    assert Fd.target_classes([["on", "cream_cheese_1", "akita_black_bowl_1"]], "cream_cheese_1", classes) == {"akita_black_bowl_1"}
+    cm = Fd.category_map(classes, "cream_cheese_1", objs, fix, {"akita_black_bowl_1"})
+    cat = lambda c: Fd.CATS[cm[classes.index(c)]] if cm[classes.index(c)] >= 0 else None
+    assert [cat(c) for c in ("palm", "cream_cheese_1", "akita_black_bowl_1", "plate_1", "flat_stove_1", "table", "world")] == \
+        [None, "grasped", "target", "other_obj", "fixture", "table", "table"]
+    cid = {c: i for i, c in enumerate(classes)}
+    # 两个策略步、每步 3 个子步：第 0 步保持（kind 2），第 1 步重放（kind 1）
+    meta = np.array([[0, 0, 2], [0, 1, 2], [0, 2, 2], [1, 0, 1], [1, 1, 1], [1, 2, 1]])
+    rec = {"meta": meta, "classes": classes,
+           "contact_sub": np.array([1, 3, 4, 4, 5]),
+           "contact_class": np.array([[cid["finger_l"], cid["table"]], [cid["finger_r"], cid["akita_black_bowl_1"]],
+                                      [cid["akita_black_bowl_1"], cid["finger_l"]], [cid["palm"], cid["plate_1"]],
+                                      [cid["finger_l"], cid["cream_cheese_1"]]]),
+           "contact_depth": np.array([0.001, 0.004, 0.006, 0.009, 0.002])}
+    step = np.array([-1, -1, -1, 0, 0, 0])
+    pen = Fd.penetration_table(rec, cm, Fd.phase_masks(rec, step, 0, {"W2_1": (0, 1)}))
+    assert pen["settle"]["table"]["500"] == 0.001 and pen["settle"]["table"]["20"] == 0.0     # 不在第 0 个子步
+    assert pen["replay"]["target"]["500"] == 0.006 and pen["replay"]["target"]["20"] == 0.004
+    assert pen["replay"]["other_obj"]["500"] == 0.0                                            # 手掌不算手指穿透
+    assert pen["replay"]["grasped"]["500"] == 0.002 and pen["W2_1"]["target"]["500"] == 0.006
+    assert Fd.faithful(True, 0.006, 0.01, 0.002, 0.01) and not Fd.faithful(True, 0.008, 0.01, 0.002, 0.01)
+    assert not Fd.faithful(False, 0.0, 0.0, 0.0, 0.0) and Fd.faithful(True, 0.011, 0.0, 0.002, 0.0, delta_p=0.010)
+
+
+def test_free_space_alpha():
+    from cerebel.demogen import fidelity as Fd
+    T, t_c = 40, 35
+    a = np.tile([0.6, 0.0, 0.0, 0, 0, 0, -1.0], (T, 1))            # 水平运动，高 1.3 米
+    a[10] = [0.0, 0.6, 0.0, 0, 0, 0, -1]                            # 第 10 步方向突变：第 9、10、11 步都不合格
+    a[t_c] = [0.0, -0.6, 0.0, 0, 0, 0, 1]                           # t_c 的命令换方向：第 t_c − 1 步不合格
+    pos = np.zeros((T + 1, 3))
+    pos[0, 2] = 1.3
+    for t in range(T):
+        pos[t + 1] = pos[t] + 0.25 * 0.05 * a[t, :3]               # α = 0.25 的理想响应
+    pos[t_c:, 2] = 1.2                                              # 抓取高度：比自由空间低 10 厘米
+    contact = np.zeros(T, bool)
+    contact[20] = True
+    ts, an, ap = Fd.free_space_steps(pos, a, t_c, contact)
+    assert 9 not in ts and 10 not in ts and 11 not in ts and 20 not in ts and 0 not in ts
+    assert len(ts) > 5 and np.allclose(an, 0.25) and np.allclose(ap, 0.25)
+    assert all(pos[t, 2] - pos[t_c, 2] >= 0.08 for t in ts)
+
+
+def test_violation_durations():
+    from cerebel.demogen import fidelity as Fd
+    obj = "akita_black_bowl_1"
+    rec = fake_rec([(0, obj, "table", 0.0), (1, "arm", obj, 0.0), (2, "arm", obj, 0.0), (4, "arm", obj, 0.0)], n_steps=6)
+    out = Fd.violations_detail(rec, rec["meta"][:, 0], [(2, 1, 5)], obj, {"table"}, t_lift=1)
+    assert out["n"] == 3 and out["first"]["rel_step"] == 0 and sorted(out["durations_ms"]) == [2, 4]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))

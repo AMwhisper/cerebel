@@ -21,6 +21,8 @@
   table      桌面
   world      其他（地面等）
 穿透深度 = max(0, −dist)，dist 是 MuJoCo 接触表里两个 geom 的有符号距离（所有 geom 的 margin 为 0，接触表里的都是真接触）。
+forces = True（默认关）：另记手指（finger_l / finger_r）接触的法向力（mujoco.mj_contactForce，只读 forward 已算好的约束力；
+  记录时刻是子步开始、forward 之后，用的是上一子步的控制力矩），其他接触记 NaN。
 """
 import numpy as np
 
@@ -40,6 +42,7 @@ class SubstepRecorder:
         self.objects, self.fixtures, self.tcp_site = dict(objects), dict(fixtures), tcp_site
         self.sim = None
         self._orig_step = None
+        self.forces = False                                         # 手指接触的法向力（默认关）
         self.clear()
 
     # ---------------- 挂上 / 取下 ----------------
@@ -72,6 +75,7 @@ class SubstepRecorder:
         self._geom_body = np.array(m.geom_bodyid)
         self._obj_body = np.array([m.body_name2id(b) for b in self.objects.values()])
         self._tcp = m.site_name2id(self.tcp_site)
+        self._finger_ids = [cid["finger_l"], cid["finger_r"]]
         self.sim = sim
         orig = type(sim).step
 
@@ -89,7 +93,7 @@ class SubstepRecorder:
     def clear(self):
         self.step_index, self.kind, self._sub = -1, "reset", 0
         self._meta, self._tcp_pos, self._tcp_mat, self._obj_pos, self._obj_quat = [], [], [], [], []
-        self._c_sub, self._c_body, self._c_dist = [], [], []
+        self._c_sub, self._c_body, self._c_dist, self._c_force = [], [], [], []
 
     def begin_step(self, kind):
         """场景在每次 env.step 之前调用：策略步号加一，记下这一步的种类（reset 后落稳 / 策略步 / 保持）。"""
@@ -110,9 +114,20 @@ class SubstepRecorder:
         if d.ncon:                                                   # 接触表按列读（长度 = ncon）
             con = d._data.contact
             g1, g2, dist = np.asarray(con.geom1), np.asarray(con.geom2), np.array(con.dist, dtype=np.float64)
+            body = np.stack([self._geom_body[g1], self._geom_body[g2]], axis=1)
             self._c_sub.append(np.full(len(dist), n, dtype=np.int64))
-            self._c_body.append(np.stack([self._geom_body[g1], self._geom_body[g2]], axis=1))
+            self._c_body.append(body)
             self._c_dist.append(dist)
+            if self.forces:
+                import mujoco
+                f = np.full(len(dist), np.nan)
+                cls = self._body_class[body]
+                fin = np.isin(cls, self._finger_ids).any(axis=1)
+                buf = np.zeros(6)
+                for k in np.where(fin)[0]:
+                    mujoco.mj_contactForce(self.sim.model._model, d._data, int(k), buf)
+                    f[k] = buf[0]
+                self._c_force.append(f)
 
     def snapshot(self):
         """当前 sim.data 里的接触（不记录、不推进）→ (contact_class [M, 2], 穿透深度 [M])。用于逐帧设状态的源示教。"""
@@ -138,7 +153,8 @@ class SubstepRecorder:
                 "obj_quat": np.array(self._obj_quat).reshape(-1, len(self.objects), 4),
                 "contact_sub": np.concatenate(self._c_sub) if self._c_sub else np.zeros(0, np.int64), "contact_body": body,
                 "contact_class": self._body_class[body] if len(body) else body,
-                "contact_depth": np.maximum(0.0, -dist), "contact_dist": dist, "classes": self.classes}
+                "contact_depth": np.maximum(0.0, -dist), "contact_dist": dist, "classes": self.classes,
+                "contact_force": np.concatenate(self._c_force) if self._c_force else np.full(len(dist), np.nan)}
 
 
 def class_pairs(arr, a, b):

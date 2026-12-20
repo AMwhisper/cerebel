@@ -42,27 +42,55 @@ class Replayer:
     def flat(self):
         return np.array(self.scene.physics.sim.get_state().flatten())
 
-    def setup(self, flat0, fixtures, obj, offset_xy, goal, seed=0, settle=SETTLE):
+    def poses(self):
+        """此刻的实际位姿（sim.data 里的 grip site，不 forward）与控制器的目标位姿（goal_pos / goal_ori；还没设过时为 None）。"""
+        ph = self.scene.physics
+        ctrl, m, d = ph.arm_controller(), ph.model, ph.data
+        i = m.site_name2id(ctrl.eef_name)
+        g = lambda x: None if x is None else np.array(x, dtype=np.float64).tolist()
+        return {"actual_pos": np.array(d.site_xpos[i]).tolist(), "actual_R": np.array(d.site_xmat[i]).reshape(3, 3).tolist(),
+                "goal_pos": g(getattr(ctrl, "goal_pos", None)), "goal_R": g(getattr(ctrl, "goal_ori", None))}
+
+    def sync(self):
+        """完全同步（只在生成路径里用，默认不做）：controller.update(force=True) 读当前实际位姿，reset_goal() 把位置、朝向目标
+        都设成它（robosuite 的 OSC）。不做时，reset 之后控制器缓存的还是重建时的位姿，第一个保持步会被拉向那里（见"EefTarget 第 1 步"）。"""
+        ctrl = self.scene.physics.arm_controller()
+        ctrl.update(force=True)
+        ctrl.reset_goal()
+
+    def setup(self, flat0, fixtures, obj, offset_xy, goal, seed=0, settle=SETTLE, sync=False):
         """第 1、2 步 → {"valid", "why", "d_A"（落稳后的实测水平偏移）, "dz", "p0"（挪动前的物体位置）, "flat0"（s_0）,
         "contacts0"（挪动前与物体接触的刚体）}。偏移为 0（P2 的零偏移重放）时不平移，也不做挪动有效性检查（只落稳）：
-        有的源示教第 0 帧物体本来就碰着别的东西（如 #1 demo_6 的碗碰着盘子），这不是挪动造成的。"""
+        有的源示教第 0 帧物体本来就碰着别的东西（如 #1 demo_6 的碗碰着盘子），这不是挪动造成的。
+        sync = True：平移之后、保持之前做完全同步（见 sync）。返回值另有 "poses"：同步前、同步后、保持结束后的实际与目标位姿。"""
         sc, ph = self.scene, self.scene.physics
         st = sc.reset(flat0, seed=seed, fixtures=fixtures, settle=0)
         i = OBJECTS.index(obj)
         p0 = np.array(st["obj_pos"][i], dtype=np.float64)
         contacts0 = sorted(ph.contacts_of(obj))
         off = np.array([offset_xy[0], offset_xy[1], 0.0])
+        poses = {}
         if not np.any(off):
+            poses["before_sync"] = self.poses()
+            if sync:
+                self.sync()
+            poses["after_sync"] = self.poses()
             st = sc.hold(settle)
+            poses["after_hold"] = self.poses()
             p1 = np.array(st["obj_pos"][i], dtype=np.float64)
             return {"valid": True, "why": None, "d_A": (p1 - p0)[:2], "dz": float(p1[2] - p0[2]), "p0": p0,
-                    "flat0": self.flat(), "contacts0": contacts0}
+                    "flat0": self.flat(), "contacts0": contacts0, "poses": poses}
         ph.translate_object(obj, off)
         c = ph.contacts_of(obj)
         if c != {"table"}:
             return {"valid": False, "why": "moved:" + (",".join(sorted(c)) or "no_contact"), "d_A": None, "dz": None, "p0": p0,
                     "contacts0": contacts0}
+        poses["before_sync"] = self.poses()
+        if sync:
+            self.sync()
+        poses["after_sync"] = self.poses()
         st = sc.hold(settle)
+        poses["after_hold"] = self.poses()
         c = ph.contacts_of(obj)
         p1 = np.array(st["obj_pos"][i], dtype=np.float64)
         dz = float(p1[2] - p0[2])
@@ -74,7 +102,7 @@ class Replayer:
         elif sc.check(goal):
             why = "goal_true"
         return {"valid": why is None, "why": why, "d_A": (p1 - p0)[:2], "dz": dz, "p0": p0, "flat0": self.flat(),
-                "contacts0": contacts0}
+                "contacts0": contacts0, "poses": poses}
 
     def run(self, cmds):
         """第 3 步：逐步执行命令 → {"flats" [T+1, 79], "goal_pos" [T, 3], "goal_ori" [T, 3, 3], "rec"（记录器数组）,
