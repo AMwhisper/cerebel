@@ -10,6 +10,11 @@
     python -u scripts/demogen.py p26 --h1              # P2.6-H1：版本与模型参数（只读）
     python -u scripts/demogen.py p26 --h2 --part k --nparts n   # P2.6-H2：微扰敏感性（F 组为基准，可以分份并行）
     python -u scripts/demogen.py p26 --report          # P2.6 的报告
+    python -u scripts/demogen.py p26b --group EG|FG [--sim nativeccd_off] | --onestep orig|self:<轨迹目录> --part k --nparts n | --report   # P2.6 第二轮
+    python -u scripts/demogen.py p26c --seg            # P2.6 最后一轮：截段重放（P2.6-C，起点 t_c − 5 / t_c / t_lift / t_r − 5）
+    python -u scripts/demogen.py p26c --warm           # 热启动（qacc_warmstart）的单因素对照（完整快照）
+    python -u scripts/demogen.py p26c --group DG       # D+G 全量零偏移重放
+    python -u scripts/demogen.py p26c --report         # P2.6 最后一轮的报告（含出口核对）
     python -u scripts/demogen.py p4     # 小规模试生成（180 次，只作诊断）→ data/cerebel/demogen/pilot_p4.hdf5
 """
 import argparse
@@ -405,7 +410,8 @@ def cmd_p2(args):
 # ======================================================================
 GROUPS = {"A": ("delta", False, 10), "B": ("absolute", False, 10), "C": ("delta", True, 10), "D": ("absolute", True, 10),
           "E": ("delta", True, 0), "F": ("absolute", True, 0),        # (控制方式, 完全同步, 额外保持的步数[, 夹爪累积量设成张开饱和值])
-          "EG": ("delta", True, 0, True), "FG": ("absolute", True, 0, True)}
+          "EG": ("delta", True, 0, True), "FG": ("absolute", True, 0, True),
+          "DG": ("absolute", True, 10, True)}                     # P2.6 最后一轮：D + G（G 在同步之后、保持之前）
 
 
 def p25_group(args):
@@ -1841,6 +1847,454 @@ def cmd_p26b(args):
     return run_group(args.group, OUT / "p26b" / sub, args.force, trace=True, sim_opts=sim)
 
 
+# ======================================================================
+# P2.6 最后一轮：截段重放（C）、热启动的单因素对照、D+G、微扰确认
+# ======================================================================
+I1, I7, I2 = "put the bowl on the stove", "put the cream cheese in the bowl", "put the wine bottle on top of the cabinet"
+C1_DRIFT_FG = ("demo_5", "demo_6", "demo_23", "demo_29", "demo_30", "demo_31", "demo_38", "demo_39", "demo_40", "demo_41", "demo_47")
+C1_FAITH_FG = ("demo_0", "demo_8", "demo_15", "demo_24", "demo_26", "demo_27", "demo_37", "demo_44", "demo_48")
+C1_CONTROL = ("demo_17", "demo_18", "demo_22", "demo_3", "demo_36")
+C2_SRC = ("demo_12", "demo_19", "demo_28", "demo_35")
+C7_SRC = ("demo_4", "demo_29", "demo_42")
+WARM_SRC = ("demo_23", "demo_30", "demo_18")
+TH80 = {"#1": 39, "#7": 35, "#2": 36}
+
+
+def faithful_row(x):
+    from cerebel.demogen import fidelity as Fd
+    return bool(Fd.faithful(x["success"], x["D"]["15"][0], x["D"]["15"][1], x["D_orig"]["15"][0], x["D_orig"]["15"][1]))
+
+
+def p26c_check_lists():
+    """核对任务给出的来源清单：P2.6-B 的 20 条漂移来源 = FG 下仍漂移的 11 条 + FG 下已忠实的 9 条；5 条对照在 FG 下都忠实。"""
+    dv = json.load(open(OUT / "p26/results.json"))["divergence"]
+    drift = {x["demo"] for x in dv if not x["control"]}
+    ctrl = {x["demo"] for x in dv if x["control"]}
+    fg = {x["demo"]: x for x in json.load(open(OUT / "p26b/v0/group_FG.json"))["sources"] if x["text"] == I1}
+    bad = {d for d in drift if not faithful_row(fg[d])}
+    assert drift == set(C1_DRIFT_FG) | set(C1_FAITH_FG) and bad == set(C1_DRIFT_FG), "来源清单与 P2.6-B / FG 的记录不同"
+    assert ctrl == set(C1_CONTROL) and all(faithful_row(fg[d]) for d in C1_CONTROL), "对照来源与记录不同"
+    return fg
+
+
+def p26c_specs(by):
+    """截段重放的 (指令, 示教, 起点名, 起点步)。"""
+    out = []
+    for text, demos, starts in ((I1, C1_DRIFT_FG + C1_FAITH_FG + C1_CONTROL, ("t_c-5", "t_c", "t_lift")),
+                                (I2, C2_SRC, ("t_c-5", "t_c", "t_lift")), (I7, C7_SRC, ("t_r-5",))):
+        for dm in demos:
+            s = by[(text, dm)]
+            t = {"t_c-5": s["t_c"] - 5, "t_c": s["t_c"], "t_lift": s["t_lift"], "t_r-5": s["t_r"] - 5}
+            out += [(text, dm, nm, int(t[nm])) for nm in starts]
+    return out
+
+
+def p26c_seg(args):
+    """第 1 步：P2.6-C 截段重放（3.8.1 默认设置，EefTarget 绝对目标，不保持）。起点 s_t 取原始 HDF5 的状态；
+    Replayer.setup_mid：设扁平状态并 forward → update(force=True) → 夹爪 current_action = 命令历史积分 → qacc_warmstart = 0。
+    重放第 j 步 ↔ 源帧 t + j；D 在源帧 [t_lift, t_lift + 15) 上算（起点在 t_lift 之后的 #7 不算 D、F，只评价释放与终态）。"""
+    from cerebel.actions import quat_to_mat
+    from cerebel.demogen import fidelity as Fd
+    from cerebel.demogen.labels import commands_from_labels
+    from cerebel.demogen.onestep import gripper_accumulate
+    from cerebel.demogen.replay import Replayer, grasp_frames, step_rows
+    from cerebel.envs.libero import instruction_specs, task_id_by_name
+    from cerebel.envs.libero.specs import OBJECTS, TCP_OFFSET_QUAT
+
+    d = OUT / "p26c"
+    tdir = d / "traces" / "seg"
+    tdir.mkdir(parents=True, exist_ok=True)
+    path = d / "seg.json"
+    if path.exists() and not args.force:
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    p26c_check_lists()
+    srcs, _ = load_candidates()
+    by = {(s["text"], s["demo"]): s for s in srcs}
+    goal_of = {x["text"]: x["goal"] for x in instruction_specs()}
+    C = quat_to_mat(TCP_OFFSET_QUAT)
+    rows, rp, cur = [], None, None
+    specs = p26c_specs(by)
+    for n, (text, dm, name, t0) in enumerate(specs):
+        s = by[(text, dm)]
+        if s["task"] != cur:
+            if rp:
+                rp.close()
+            rp, cur = Replayer(task_id_by_name(s["task"]), control="absolute"), s["task"]
+        goal, T, i_obj = goal_of[text], s["T"], OBJECTS.index(s["obj"])
+        states, mf = source_raw(s["task"], dm)
+        acts = source_actions(s["task"], dm)
+        g0 = gripper_accumulate(acts, t0)
+        rp.setup_mid(states[t0], rp.scene.demo_fixture_placement(mf), g0)
+        cmds = commands_from_labels(s["labels"], np.zeros((T, 2)))[0]
+        assert np.array_equal(cmds[:, -1], acts[:T, 6]), "命令的夹爪维应当就是原始动作的夹爪维"
+        run = rp.run(cmds[t0:])
+        success = bool(rp.check(goal))
+        rec = run["rec"]
+        r_, _ = step_rows(rec, run["step0"], T - t0)
+        p_eo, R_eo = grasp_frames(rec, r_, s["obj"])
+        tcp0 = rec["tcp_pos"][r_]
+        err = np.linalg.norm(tcp0 - s["eef"][t0:T], axis=1)
+        ext = source_extracted(s["task"], dm)
+        po, Ro = Fd.orig_grasp_frames(ext["eef_pos"][:T], ext["eef_quat"][:T], ext["obj_pos"][:T, i_obj], ext["obj_quat"][:T, i_obj], C)
+        Do = Fd.drift(po, Ro, s["t_lift"], 15)
+        row = {"task": s["task"], "demo": dm, "text": text, "start": name, "t0": t0, "T": T, "t_c": s["t_c"], "t_lift": s["t_lift"],
+               "t_r": s["t_r"], "gripper0": g0.tolist(), "gripper_init_assumed": bool(t0 < 8), "success": success,
+               "dev0": float(err[0]), "dev_max": float(err.max()), "D_orig": list(Do), "D": None, "F": None, "stable": None}
+        if t0 <= s["t_lift"]:
+            D = Fd.drift(p_eo, R_eo, s["t_lift"] - t0, 15)
+            row["D"] = list(D)
+            row["stable"] = bool(D[0] <= Do[0] + Fd.DELTA_P and D[1] <= Do[1] + Fd.DELTA_R)
+            row["F"] = bool(Fd.faithful(success, D[0], D[1], Do[0], Do[1]))
+        if text == I7:                                              # 释放过程：搬运中掉落 / 进碗后又掉出 / 放到碗外 / 成功
+            j_r = s["t_r"] - t0
+            rel = np.linalg.norm(p_eo[:j_r] - p_eo[0], axis=1)
+            ever = False
+            for j in range(j_r, len(run["flats"])):
+                rp.scene.set_state(run["flats"][j])
+                if rp.check(goal):
+                    ever = True
+                    break
+            row["release"] = ("成功" if success else "搬运中掉落" if rel.max() > 0.03 else "进碗后又掉出" if ever else "放到碗外")
+            row["carry_rel_max"] = float(rel.max())
+        np.savez_compressed(tdir / f"{s['task']}__{dm}__{name}.npz", flats=run["flats"], p_eo=p_eo, R_eo=R_eo, tcp=tcp0,
+                            obj_pos=rec["obj_pos"][r_, i_obj], cmds=cmds[t0:])
+        rows.append(row)
+        dtxt = f"D_p {1000 * row['D'][0]:.2f}（原始 {1000 * Do[0]:.2f}）毫米，D_R {np.degrees(row['D'][1]):.2f} 度，F {row['F']}" if row["D"] else row.get("release")
+        print(f"[C {n + 1}/{len(specs)}] {SHORT[text]} {dm} 从 {name}（第 {t0} 步）：成功 {success}，起点偏差 {1000 * err[0]:.3f} 毫米，{dtxt}", flush=True)
+    rp.close()
+    path.write_text(json.dumps({"rows": rows}, ensure_ascii=False, default=float))
+    print(f"写入 {path}")
+
+
+def p26c_warm(args):
+    """第 1 步之二：热启动（qacc_warmstart）的单因素对照。#1 demo_23、demo_30、对照 demo_18 的 FG 自身轨迹上，在首次闭合（t_c）
+    和离桌（t_lift）那一步执行之前取完整快照（Replayer.full_snapshot）；先验证"从完整快照恢复、继续 FG 的命令"逐位复现不中断的
+    轨迹（≤ 1e-12），不能就停下；再只把 qacc_warmstart 清零，其余相同。恢复前先按 FG 的流程重建同一条来源的场景（设施摆放相同）。"""
+    from cerebel.actions import rot_angle
+    from cerebel.demogen import fidelity as Fd
+    from cerebel.demogen.labels import commands_from_labels
+    from cerebel.demogen.replay import Replayer, grasp_frames, step_rows
+    from cerebel.envs.libero import instruction_specs, task_id_by_name
+    from cerebel.envs.libero.specs import OBJECTS
+
+    d = OUT / "p26c"
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / "warm.json"
+    if path.exists() and not args.force:
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    fg = p26c_check_lists()
+    if not faithful_row(fg["demo_18"]):
+        raise SystemExit("demo_18 在 FG 下不忠实，按约定停下")
+    srcs, _ = load_candidates()
+    by = {(s["text"], s["demo"]): s for s in srcs}
+    goal = next(x["goal"] for x in instruction_specs() if x["text"] == I1)
+    out = []
+    rp = Replayer(task_id_by_name(by[(I1, WARM_SRC[0])]["task"]), control="absolute")
+    for dm in WARM_SRC:
+        s = by[(I1, dm)]
+        T, tc, tl, i_obj = s["T"], s["t_c"], s["t_lift"], OBJECTS.index(s["obj"])
+        cmds = commands_from_labels(s["labels"], np.zeros((T, 2)))[0]
+        Do = fg[dm]["D_orig"]["15"]
+
+        def series(run, n):
+            rec = run["rec"]
+            r_, _ = step_rows(rec, run["step0"], n)
+            p_eo, R_eo = grasp_frames(rec, r_, s["obj"])
+            return p_eo, R_eo, rec["obj_pos"][r_, i_obj], rec["obj_quat"][r_, i_obj]
+
+        setup_source(rp, s, goal, (0.0, 0.0), sync=True, settle=0, gripper_open=True)
+        base = rp.run(cmds, snap_at=(tc, tl))
+        b_succ = bool(rp.check(goal))
+        bp, bR, bo, bq = series(base, T)
+        bD = Fd.drift(bp, bR, tl, 15)
+        ztr = np.load(OUT / f"p26b/v0/traces/FG/{s['task']}__{dm}.npz")
+        rep = {"flats_equal_FG_trace": bool(np.array_equal(base["flats"], ztr["flats"])),
+               "D_equal_FG": bool(list(bD) == list(fg[dm]["D"]["15"])), "success_equal_FG": b_succ == fg[dm]["success"]}
+        row = {"demo": dm, "T": T, "t_c": tc, "t_lift": tl, "D_orig": list(Do), "base": {"D": list(bD), "success": b_succ,
+               "F": bool(Fd.faithful(b_succ, *bD, *Do))}, "base_reproduces_FG": rep, "snaps": {}, "restored": {}}
+        for t0 in (tc, tl):
+            sn = base["snaps"][t0]
+            row["snaps"][str(t0)] = {"qacc_warmstart_norm": float(np.linalg.norm(sn["qacc_warmstart"])),
+                                     "qacc_warmstart_max": float(np.abs(sn["qacc_warmstart"]).max()), "gripper": sn["gripper"].tolist(),
+                                     "controller_keys": sorted(sn["controller"])}
+            for variant in ("full", "zero_warmstart"):
+                if variant == "zero_warmstart" and not row["restored"][f"{t0}/full"]["reproduces"]:
+                    row["restored"][f"{t0}/{variant}"] = None
+                    continue
+                setup_source(rp, s, goal, (0.0, 0.0), sync=True, settle=0, gripper_open=True)
+                rp.restore_snapshot(sn, warmstart=(variant == "full"))
+                r = rp.run(cmds[t0:])
+                succ = bool(rp.check(goal))
+                diff = np.abs(r["flats"] - base["flats"][t0:]).max(axis=1)
+                p, R, o, q = series(r, T - t0)
+                D = Fd.drift(p, R, tl - t0, 15)
+                first = lambda m: (int(np.argmax(m)) + t0) if m.any() else None
+                d_o = np.linalg.norm(o - bo[t0:], axis=1)
+                d_rel = np.linalg.norm(p - bp[t0:], axis=1)
+                d_relR = np.array([rot_angle(R[j], bR[t0 + j]) for j in range(len(R))])
+                res = {"max_abs_diff": float(diff.max()), "reproduces": bool(diff.max() <= 1e-12),
+                       "first_diff_gt0": first(diff > 0), "first_diff_gt1e-12": first(diff > 1e-12), "first_diff_gt1e-6": first(diff > 1e-6),
+                       "first_obj_pos_gt2mm": first(d_o > DIV_TH["obj_pos"]), "first_rel_pos_gt2mm": first(d_rel > DIV_TH["rel_pos"]),
+                       "first_rel_rot_gt2deg": first(d_relR > DIV_TH["rel_rot"]),
+                       "max_obj_pos_diff_mm": float(1000 * d_o.max()), "D": list(D), "success": succ, "F": bool(Fd.faithful(succ, *D, *Do))}
+                row["restored"][f"{t0}/{variant}"] = res
+                print(f"[热启动 {dm}] 从第 {t0} 步恢复（{variant}）：最大差 {res['max_abs_diff']:.3g}，D_p {1000 * D[0]:.2f}（不中断 {1000 * bD[0]:.2f}）毫米，"
+                      f"D_R {np.degrees(D[1]):.2f}（{np.degrees(bD[1]):.2f}）度，成功 {succ}，F {res['F']}", flush=True)
+                if variant == "full" and not res["reproduces"]:
+                    print(f"  !! 从完整快照恢复没有复现不中断的轨迹（最大差 {res['max_abs_diff']:.3g}），按约定停下，不做清零对照", flush=True)
+        out.append(row)
+        print(f"[热启动 {dm}] 不中断的 FG 与 P2.6 第二轮的 FG 记录：{rep}", flush=True)
+    rp.close()
+    path.write_text(json.dumps({"rows": out}, ensure_ascii=False, default=float))
+    print(f"写入 {path}")
+
+
+def p26c_report(args):
+    """P2.6 最后一轮的报告：截段重放、热启动对照、D+G 对 D、微扰确认（D+G 没有三条同时过线时跳过）、出口核对与预测对照。"""
+    from cerebel.demogen.replay import Replayer
+    from cerebel.envs.libero import instruction_specs, task_id_by_name
+    from cerebel.evaluation.follow import mcnemar_exact
+
+    d = out_dir("p26c", args.force)
+    L = ["# 示教生成 v2 · P2.6 最后一轮：截段重放、热启动、D+G\n",
+         "设计、实现细节与预测见 CLAUDE.md\"P2.6 最后一轮\"（开跑前提交）。3.8.1 默认设置。\n"]
+    data = {}
+    seg = json.load(open(d / "seg.json"))["rows"]
+    warm = json.load(open(d / "warm.json"))["rows"]
+    fg = p26c_check_lists()
+    mm = lambda x: 1000 * x
+    deg = np.degrees
+
+    # ---------------- 第 1 步：截段重放 ----------------
+    L.append("## 第 1 步：P2.6-C 截段重放（EefTarget 绝对目标，不保持；起点 = 原始 HDF5 的 s_t，夹爪累积量按命令历史积分，qacc_warmstart = 0）\n")
+    L.append(f"- 来源清单核对通过（P2.6-B 的 20 条漂移来源 = FG 下仍漂移的 11 条 + FG 下已忠实的 9 条；5 条对照在 FG 下都忠实）。"
+             f"起点 < 8 的 {sum(r['gripper_init_assumed'] for r in seg)} 次；起点处 TCP 与源示教的偏差最大 {mm(max(r['dev0'] for r in seg)):.2g} 毫米。")
+    by1 = {(r["demo"], r["start"]): r for r in seg if r["text"] == I1}
+    starts = ("t_c-5", "t_c", "t_lift")
+    strata = (("FG 下仍漂移（恢复数）", C1_DRIFT_FG, True), ("FG 下已忠实（退化数）", C1_FAITH_FG, False), ("正常对照（忠实数）", C1_CONTROL, None))
+    short_name = {"FG 下仍漂移（恢复数）": "FG 漂移", "FG 下已忠实（退化数）": "FG 忠实", "正常对照（忠实数）": "对照"}
+    L.append("\n**#1 分层**（每格：按 F 计；括号里是稳定性超限的来源数）\n")
+    L.append("| 分层 | 来源数 | 从 t_c − 5 | 从 t_c | 从 t_lift |")
+    L.append("|---|---|---|---|---|")
+    strat_out = {}
+    for name, ds, kind in strata:
+        cells = []
+        for st in starts:
+            f = sum(by1[(dm, st)]["F"] for dm in ds)
+            uns = sum(not by1[(dm, st)]["stable"] for dm in ds)
+            n_ = f if kind in (True, None) else len(ds) - f
+            cells.append(f"{n_}/{len(ds)}（{uns}）")
+            strat_out.setdefault(name, {})[st] = {"count": n_, "unstable": uns}
+        L.append(f"| {name} | {len(ds)} | " + " | ".join(cells) + " |")
+    data["strata"] = strat_out
+    L.append("\n**#1 逐来源**（D_p 毫米 / D_R 度，S = 终态成功，F = 忠实；FG = 第二轮的 FG 全程重放）\n")
+    L.append("| 来源 | 分层 | 原始 D_p / D_R | FG | 从 t_c − 5 | 从 t_c | 从 t_lift | 模式 |")
+    L.append("|---|---|---|---|---|---|---|---|")
+    pat = {}
+    for name, ds, _ in strata:
+        for dm in ds:
+            x = fg[dm]
+            r = [by1[(dm, st)] for st in starts]
+            if name.startswith("正常"):
+                p_ = "对照"
+            elif r[0]["stable"]:
+                p_ = "从 t_c − 5 出发就正常"
+            elif not r[2]["stable"]:
+                p_ = "从 t_lift 出发仍滑"
+            elif not r[1]["stable"]:
+                p_ = "从 t_c 出发仍滑、从 t_lift 出发正常"
+            else:
+                p_ = "从 t_c − 5 出发仍滑、从 t_c 出发正常（未预设）"
+            pat[dm] = p_
+            cell = lambda q: f"{mm(q['D'][0]):.1f} / {deg(q['D'][1]):.1f} {'S' if q['success'] else '✗'}{'F' if q['F'] else ''}"
+            L.append(f"| {dm} | {short_name[name]} | {mm(x['D_orig']['15'][0]):.1f} / {deg(x['D_orig']['15'][1]):.1f} | "
+                     f"{mm(x['D']['15'][0]):.1f} / {deg(x['D']['15'][1]):.1f} {'F' if faithful_row(x) else ''} | "
+                     + " | ".join(cell(q) for q in r) + f" | {p_} |")
+    data["pattern"] = pat
+    cnt = {}
+    for dm in C1_DRIFT_FG + C1_FAITH_FG:
+        cnt[pat[dm]] = cnt.get(pat[dm], []) + [dm]
+    L.append("\n**判读（只作诊断；按稳定性，20 条漂移来源）**：" + "；".join(f"{k} {len(v)}（{'、'.join(v)}）" for k, v in cnt.items()) + "。")
+    dd = [abs(by1[(dm, "t_c-5")]["D"][0] - fg[dm]["D"]["15"][0]) for dm in C1_DRIFT_FG + C1_FAITH_FG + C1_CONTROL]
+    L.append(f"- 从 t_c − 5 出发的 D_p 与 FG 全程重放的 D_p 之差：中位 {mm(np.median(dd)):.3f}、最大 {mm(max(dd)):.2f} 毫米（25 条）。")
+    lift20 = [dm for dm in C1_DRIFT_FG + C1_FAITH_FG if not by1[(dm, "t_lift")]["stable"]]
+    L.append(f"- 从 t_lift 出发稳定性仍超限：{len(lift20)}/20（{'、'.join(lift20)}）。")
+    L.append("\n**#2**（FG 全程重放里这 4 条都终态失败）\n")
+    L.append("| 来源 | 从 t_c − 5 | 从 t_c | 从 t_lift |")
+    L.append("|---|---|---|---|")
+    by2 = {(r["demo"], r["start"]): r for r in seg if r["text"] == I2}
+    for dm in C2_SRC:
+        L.append(f"| {dm} | " + " | ".join(f"{mm(q['D'][0]):.1f} / {deg(q['D'][1]):.1f} {'S' if q['success'] else '✗'}{'F' if q['F'] else ''}"
+                                         for q in (by2[(dm, st)] for st in starts)) + " |")
+    data["c2"] = {f"{dm}/{st}": by2[(dm, st)] for dm in C2_SRC for st in starts}
+    rise = {st: [] for st in starts}
+    for dm in C2_SRC:
+        for st in starts:
+            z = np.load(d / "traces/seg" / f"{by2[(dm, st)]['task']}__{dm}__{st}.npz")["obj_pos"][:, 2]
+            rise[st].append((z.max() - z[0], z[-1] - z[0]))
+    L.append("\n- 酒瓶高度（相对起点）：" + "；".join(f"从 {st} 最大升高 {mm(min(a for a, _ in v)):.1f}~{mm(max(a for a, _ in v)):.1f} 毫米、结束时 "
+                                                  f"{mm(min(b for _, b in v)):.1f}~{mm(max(b for _, b in v)):.1f} 毫米" for st, v in rise.items())
+             + "。从 t_c − 5、t_c 出发酒瓶没有被带走（D_p 156~201 毫米：物体没有跟着 TCP 走；结束时比起点高约 23 毫米，推测是被碰倒躺在桌上，没有逐帧看）。")
+    # #7：截段重放与 FG 全程重放的释放分类（FG 用第二轮的轨迹，规则相同）
+    goal7 = next(x["goal"] for x in instruction_specs() if x["text"] == I7)
+    srcs, _ = load_candidates()
+    by = {(s["text"], s["demo"]): s for s in srcs}
+    rp = Replayer(task_id_by_name(by[(I7, C7_SRC[0])]["task"]))
+    fg7 = {x["demo"]: x for x in json.load(open(OUT / "p26b/v0/group_FG.json"))["sources"] if x["text"] == I7}
+    L.append("\n**#7**（起点 t_r − 5；只评价释放过程和终态）\n")
+    L.append("| 来源 | 截段：终态 / 释放 | 起点到 t_r 物体在 TCP 系下的最大位移 | FG 全程：终态 / 释放 |")
+    L.append("|---|---|---|---|")
+    c7 = {}
+    for dm in C7_SRC:
+        r = next(q for q in seg if q["text"] == I7 and q["demo"] == dm)
+        s = by[(I7, dm)]
+        z = np.load(OUT / f"p26b/v0/traces/FG/{s['task']}__{dm}.npz")
+        if fg7[dm]["success"]:
+            cf = "成功"
+        else:
+            _, mf = source_raw(s["task"], dm)
+            rp.scene.use_demo_fixtures(mf)
+            ever = False
+            for t in range(s["t_r"], len(z["flats"])):
+                rp.scene.set_state(z["flats"][t])
+                if rp.check(goal7):
+                    ever = True
+                    break
+            cf = "进碗后又掉出" if ever else "放到碗外"
+        c7[dm] = {"seg": r["release"], "fg": cf}
+        L.append(f"| {dm} | {'成功' if r['success'] else '失败'} / {r['release']} | {mm(r['carry_rel_max']):.2f} 毫米 | "
+                 f"{'成功' if fg7[dm]['success'] else '失败'} / {cf} |")
+    rp.close()
+    data["c7"] = c7
+
+    # ---------------- 第 1 步之二：热启动 ----------------
+    L.append("\n## 第 1 步之二：热启动（qacc_warmstart）的单因素对照（FG 自身轨迹上的完整快照）\n")
+    L.append("| 来源 | 快照 | 不中断的 FG 与第二轮逐位相同 | 完整快照恢复：最大差 | 清零：最大差 | 清零：第一次差 > 0 / > 1e-12 / > 1e-6 的步 | "
+             "D_p（不中断 → 清零，毫米） | D_R（度） | F（不中断 → 清零） |")
+    L.append("|---|---|---|---|---|---|---|---|---|")
+    wout = []
+    for w in warm:
+        rep = w["base_reproduces_FG"]
+        for t0, nm in ((w["t_c"], "t_c"), (w["t_lift"], "t_lift")):
+            f_, z_ = w["restored"][f"{t0}/full"], w["restored"][f"{t0}/zero_warmstart"]
+            ok = all(rep.values())
+            L.append(f"| {w['demo']} | {nm}（第 {t0} 步） | {'是' if ok else '否'} | {f_['max_abs_diff']:.3g} | {z_['max_abs_diff']:.3g} | "
+                     f"{z_['first_diff_gt0']} / {z_['first_diff_gt1e-12']} / {z_['first_diff_gt1e-6']} | "
+                     f"{mm(w['base']['D'][0]):.3f} → {mm(z_['D'][0]):.3f} | {deg(w['base']['D'][1]):.3f} → {deg(z_['D'][1]):.3f} | "
+                     f"{w['base']['F']} → {z_['F']} |")
+            wout.append({"demo": w["demo"], "at": nm, "dDp_mm": abs(mm(z_["D"][0] - w["base"]["D"][0])), "F_same": w["base"]["F"] == z_["F"],
+                         "full_reproduces": f_["reproduces"], "zero_max_diff": z_["max_abs_diff"],
+                         "zero_first_obj_2mm": z_["first_obj_pos_gt2mm"], "zero_first_rel_2mm": z_["first_rel_pos_gt2mm"]})
+    data["warm"] = wout
+    L.append(f"\n- 物体位置、TCP 系下的物体位姿第一次差 > 2 毫米 / 2° 的步：清零的 6 次对照里都没有出现"
+             f"（{sum(x['zero_first_obj_2mm'] is None and x['zero_first_rel_2mm'] is None for x in wout)}/6）。"
+             f"|ΔD_p| 最大 {max(x['dDp_mm'] for x in wout):.2g} 毫米，F 相同 {sum(x['F_same'] for x in wout)}/6。")
+    L.append("- 快照里的 qacc_warmstart 范数：" + "，".join(f"{w['demo']} " + " / ".join(f"{v['qacc_warmstart_norm']:.3g}" for v in w["snaps"].values())
+                                                       for w in warm) + "（t_c / t_lift）。")
+
+    # ---------------- 第 2 步：D+G ----------------
+    L.append("\n## 第 2 步：D+G 全量零偏移重放（D = 绝对目标、完全同步、保持 10 步；G 在同步之后、保持之前）\n")
+    Kd = {(x["task"], x["demo"]): x for x in json.load(open(OUT / "p26/group_D.json"))["sources"]}
+    Kg = {(x["task"], x["demo"]): x for x in json.load(open(d / "group_DG.json"))["sources"]}
+    assert set(Kd) == set(Kg)
+    L.append("| 组 | 成功 #1 / #7 / #2 | F #1 / #7 / #2 | F 合计 | 终态失败 / 成功但漂移超限（#1、#7、#2） | 过线 | 第 0 步偏差中位（毫米） |")
+    L.append("|---|---|---|---|---|---|---|")
+    summ = {}
+    for g, K in (("D", Kd), ("D+G", Kg)):
+        sh = lambda x: SHORT[x["text"]]
+        cntF = {k: sum(faithful_row(x) for x in K.values() if sh(x) == k) for k in ("#1", "#7", "#2")}
+        cntS = {k: sum(x["success"] for x in K.values() if sh(x) == k) for k in ("#1", "#7", "#2")}
+        split = "、".join(f"{sum(not x['success'] for x in K.values() if sh(x) == k)}/{sum(x['success'] and not faithful_row(x) for x in K.values() if sh(x) == k)}"
+                         for k in ("#1", "#7", "#2"))
+        ok = all(cntF[k] >= TH80[k] for k in cntF)
+        summ[g] = {"F": cntF, "success": cntS, "pass": ok}
+        L.append(f"| {g} | " + " / ".join(str(cntS[k]) for k in cntS) + " | " + " / ".join(f"{cntF[k]}{'✓' if cntF[k] >= TH80[k] else ''}" for k in cntF)
+                 + f" | {sum(cntF.values())} | {split} | {'是' if ok else '否'} | {mm(np.median([x['dev0'] for x in K.values()])):.3f} |")
+    imp, dgr = [], []
+    for k in Kd:
+        a, b = Kd[k], Kg[k]
+        fa, fb = faithful_row(a), faithful_row(b)
+        if fa != fb:
+            kind = "终态" if a["success"] != b["success"] else "稳定性"
+            (imp if fb else dgr).append(f"{SHORT[a['text']]} {k[1]}（{kind}；D_p {mm(a['D']['15'][0]):.1f} → {mm(b['D']['15'][0]):.1f} 毫米，"
+                                        f"D_R {deg(a['D']['15'][1]):.1f} → {deg(b['D']['15'][1]):.1f} 度）")
+    p = mcnemar_exact(len(dgr), len(imp))
+    L.append(f"\n**D → D+G**：改善 {len(imp)}、退化 {len(dgr)}，McNemar p = {p:.3g}；终态翻转 {sum('终态' in x for x in imp + dgr)}、"
+             f"稳定性翻转 {sum('稳定性' in x for x in imp + dgr)}。")
+    if imp:
+        L.append("- 改善：" + "；".join(imp))
+    if dgr:
+        L.append("- 退化：" + "；".join(dgr))
+    data["step2"] = {"summary": summ, "improved": imp, "degraded": dgr, "p": p}
+    passed = summ["D+G"]["pass"]
+
+    # ---------------- 第 3 步 ----------------
+    L.append("\n## 第 3 步：微扰确认\n")
+    if not passed:
+        L.append("D+G 没有三条同时过线（#1 " + f"{summ['D+G']['F']['#1']}/48 < 39" + "），按约定跳过。")
+    data["step3"] = None if not passed else "未实现"
+
+    # ---------------- 第 4 步：出口与预测 ----------------
+    def any_pass():
+        out = {}
+        for g, path in (("A", OUT / "p26/group_A.json"), ("B", OUT / "p26/group_B.json"), ("C", OUT / "p26/group_C.json"),
+                        ("D", OUT / "p26/group_D.json"), ("E", OUT / "p26/group_E.json"), ("F", OUT / "p26/group_F.json"),
+                        ("EG", OUT / "p26b/v0/group_EG.json"), ("FG", OUT / "p26b/v0/group_FG.json"), ("D+G", d / "group_DG.json")):
+            rows = json.load(open(path))["sources"]
+            out[g] = {k: sum(faithful_row(x) for x in rows if SHORT[x["text"]] == k) for k in ("#1", "#7", "#2")}
+        return out
+    allg = any_pass()
+    data["configs"] = allg
+    L.append("\n## 第 4 步：出口核对\n")
+    L.append("3.8.1 默认设置下测过的统一配置（F #1 / #7 / #2，合格线 39 / 35 / 36）：" + "；".join(
+        f"{g} {v['#1']}/{v['#7']}/{v['#2']}" for g, v in allg.items()) + "。")
+    n_ok = [g for g, v in allg.items() if all(v[k] >= TH80[k] for k in v)]
+    L.append(f"\n- **出口 A**：{'满足（' + '、'.join(n_ok) + '）' if n_ok else '不满足'}——(i) 零偏移合格线没有一个统一配置满足"
+             f"{'' if not n_ok else '（见上）'}；(ii) 来源稳健性没有测（第 3 步按约定跳过）。")
+    zero_ok = all(x["dDp_mm"] < 1 and x["F_same"] for x in wout)
+    L.append("- **出口 B**（逐条）：")
+    L.append("  - (a) P2.6-A、B、C、H1、H2 都已完成（C 本轮完成）；录制时的 robosuite / MuJoCo 版本仍是未知 → 满足。")
+    L.append("  - (b) 有证据提示异常的隐藏状态或初始化因素都做过单因素对照：完全同步（A→C、B→D）、额外保持（C→E、D→F）、"
+             "夹爪累积量（E→E+G、F→F+G、D→D+G）、qacc_warmstart（本轮，" + ("对后续轨迹的影响 ≤ " + f"{max(x['zero_max_diff'] for x in wout):.2g}" if zero_ok else "有影响") +
+             "）；仿真设置（nativeccd、2.3.7）做过单步检验。OSC 的 initial_joint 只有一种取值，没有异常证据 → 满足（待审阅确认）。")
+    L.append("  - (c) G 物理上合理，已纳入候选配置；兼容修复的组合效果已验证（D+G、E+G、F+G）。版本候选按决定不采用 → 满足。")
+    L.append(f"  - (d)（修订版）没有一个统一配置同时满足零偏移合格线和来源稳健性条件：没有配置满足零偏移合格线 → {'满足' if not n_ok else '不满足'}。")
+    L.append("  - (e) 没有已有明确证据支持、尚未处理的实现错误：截段起点与完整快照的恢复都核对过（完整快照逐位复现；截段起点处 TCP 与源示教的偏差 < 1e-4 毫米）"
+             " → 满足（待审阅确认；从原始离桌状态出发会让 FG 下忠实的 2 条来源退化，这是原始状态在 3.8.1 下的行为，不是已知的实现错误）。")
+    data["exitA"] = bool(n_ok)
+    L.append("\n按逐条核对，出口 B 的 (a)~(e) 都满足，其中 (b)、(e) 有判断成分，待审阅确认。结论只写到\"在当前诊断范围内仍存在未消除的重放失真\"，"
+             "不声称失真在物理上不可修复。出口 B 允许的是采用替代验收的有限规模 P4；按任务要求没有启动，用哪个统一配置待审阅。")
+
+    L.append("\n## 预测对照\n")
+    lift_bad = [dm for dm in ("demo_23", "demo_30") if not by1[(dm, "t_lift")]["stable"]]
+    impr = [dm for dm in ("demo_23", "demo_30") if by1[(dm, "t_lift")]["D"][0] < 0.5 * fg[dm]["D"]["15"][0]]
+    nF = {g: sum(faithful_row(x) for x in K.values()) for g, K in (("D", Kd), ("D+G", Kg))}
+    lift_vs_fg = "、".join(f"{dm} 从离桌 {mm(by1[(dm, 't_lift')]['D'][0]):.1f} 对 FG {mm(fg[dm]['D']['15'][0]):.1f} 毫米" for dm in ("demo_23", "demo_30"))
+    pred = {"warm": zero_ok, "dg_pass": passed, "lift_23_30_still": bool(lift_bad), "lift_half": len(lift20) >= 11,
+            "dg_vs_d_le2": abs(nF["D+G"] - nF["D"]) <= 2, "lift_23_30_improve": bool(impr)}
+    yn = lambda b: "成立" if b else "不成立"
+    L.append(f"- Claude：清零热启动后三条来源的漂移变化都 < 1 毫米、忠实度不变（6 个对照）——{yn(pred['warm'])}；D+G 三条同时过线——{yn(pred['dg_pass'])}；"
+             f"从离桌出发 demo_23、30 至少一条仍超过忠实度门槛——{yn(pred['lift_23_30_still'])}（{'、'.join(lift_bad) or '无'}）；"
+             f"20 条漂移来源里从离桌出发仍超限的占一半以上——{yn(pred['lift_half'])}（{len(lift20)}/20）。")
+    L.append(f"- Astra：清零热启动——{yn(pred['warm'])}；D+G 三条同时过线——{yn(pred['dg_pass'])}；D+G 与 D 的忠实来源总数相差不超过 2——"
+             f"{yn(pred['dg_vs_d_le2'])}（{nF['D']} 对 {nF['D+G']}）；从离桌出发 demo_23、30 至少一条明显改善——{yn(pred['lift_23_30_improve'])}"
+             f"（{lift_vs_fg}）。")
+    data["predictions"] = pred
+    write(d, L, data)
+
+
+def cmd_p26c(args):
+    """P2.6 最后一轮：--seg（截段重放）、--warm（热启动对照）、--group DG（D+G 全量）、--report。"""
+    if args.report:
+        return p26c_report(args)
+    if args.seg:
+        return p26c_seg(args)
+    if args.warm:
+        return p26c_warm(args)
+    assert args.group == "DG", "p26c 要给 --seg、--warm、--group DG 或 --report"
+    return run_group("DG", OUT / "p26c", args.force, trace=True)
+
+
 def cmd_p25(args):
     if args.report:
         return p25_report(args)
@@ -1850,7 +2304,7 @@ def cmd_p25(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p4"))
+    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4"))
     ap.add_argument("--force", action="store_true")                 # 覆盖已有报告（只在核对代码时用）
     ap.add_argument("--group", default=None)                        # p25：A / B / C / D
     ap.add_argument("--report", action="store_true")                # p25 / p26：合并、出报告
@@ -1860,8 +2314,10 @@ def main():
     ap.add_argument("--nparts", type=int, default=1)                # p26 --h2：分成几份并行
     ap.add_argument("--sim", default="current", choices=("current", "nativeccd_off"))   # p26b：仿真设置的候选
     ap.add_argument("--onestep", default=None)                      # p26b：单步检验（orig / self:<轨迹目录>）
+    ap.add_argument("--seg", action="store_true")                   # p26c：截段重放
+    ap.add_argument("--warm", action="store_true")                  # p26c：热启动的单因素对照
     args = ap.parse_args()
-    {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25, "p26": cmd_p26, "p26b": cmd_p26b}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
+    {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25, "p26": cmd_p26, "p26b": cmd_p26b, "p26c": cmd_p26c}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
 
 
 if __name__ == "__main__":

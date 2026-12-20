@@ -79,6 +79,33 @@ def test_absolute_hold_keeps_eef():
     sc.close()
 
 
+def test_full_snapshot_restore_and_setup_mid():
+    """P2.6-C：取完整快照不改变轨迹；在同样的场景里恢复快照后继续同样的命令，逐位复现不中断的轨迹；
+    setup_mid 之后状态就是给定的扁平状态、qacc_warmstart 全为 0、夹爪的 current_action 是给定值。"""
+    from cerebel.demogen.replay import Replayer
+    rp = Replayer(TASK, control="absolute")
+    st = rp.scene.reset(seed=6001, settle=0)
+    p0 = st["eef_pos"] - np.array(rp.scene.state_spec.base_pos)
+    r0 = log_so3(quat_to_mat(st["eef_quat"]))
+    cmds = [np.r_[p0 + np.array([0.004 * k, -0.003 * k, -0.01 * k]), r0, -1.0 if k < 4 else 1.0] for k in range(8)]
+    a = rp.run(cmds, snap_at=(3, 5))
+    rp.scene.reset(seed=6001, settle=0)
+    b = rp.run(cmds)
+    assert np.array_equal(a["flats"], b["flats"])
+    assert np.abs(a["snaps"][5]["qacc_warmstart"]).max() > 0
+    for t0 in (3, 5):
+        rp.scene.reset(seed=6001, settle=0)
+        rp.restore_snapshot(a["snaps"][t0])
+        r = rp.run(cmds[t0:])
+        assert np.array_equal(r["flats"], a["flats"][t0:]), t0
+    g = np.array([0.3, -0.3])
+    rp.setup_mid(a["flats"][4], None, g)
+    assert np.array_equal(rp.flat(), a["flats"][4])
+    assert not np.any(rp.scene.physics.mj_data.qacc_warmstart)
+    assert np.array_equal(rp.scene.env.env.robots[0].gripper.current_action, g)
+    rp.close()
+
+
 def test_detail_and_probe_do_not_change_trajectory():
     """记录器的 detail、probe、forces 都打开（包了 set_state_from_flattened、forward），轨迹仍逐位相同；快照在预期的时刻。"""
     def go(on):

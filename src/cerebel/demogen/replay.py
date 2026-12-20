@@ -133,22 +133,69 @@ class Replayer:
         return {"valid": why is None, "why": why, "d_A": (p1 - p0)[:2], "dz": dz, "p0": p0, "flat0": self.flat(),
                 "contacts0": contacts0, "poses": poses}
 
-    def run(self, cmds, t_close=None):
+    def setup_mid(self, flat, fixtures, gripper, seed=0):
+        """P2.6-C：从示教中间的状态 s_t 出发（不落稳、不做 reset_goal：绝对模式每步的 set_goal 会覆盖目标）。
+        reset 到 s_t（按 model_file 恢复设施，设扁平状态并 forward）→ 控制器 update(force=True)（读当前位姿）→
+        夹爪 current_action = gripper（由命令历史积分，见 onestep.gripper_accumulate）→ qacc_warmstart 明确设为 0
+        （hard reset 重建仿真后本来就是 0）。→ {"flat0", "poses"}。"""
+        sc, ph = self.scene, self.scene.physics
+        sc.reset(flat, seed=seed, fixtures=fixtures, settle=0)
+        self.apply_sim_opts()
+        ph.arm_controller().update(force=True)
+        self.set_gripper(gripper)
+        ph.mj_data.qacc_warmstart[:] = 0.0
+        sc.substeps.mark("after_mid_init")
+        return {"flat0": self.flat(), "poses": self.poses()}
+
+    def full_snapshot(self):
+        """P2.6-C 热启动对照的完整快照（只读；在两个策略步之间取，即某一步执行之前）：扁平状态、qacc_warmstart、ctrl、
+        OSC 控制器对象上的全部数值属性（numpy 数组、数、布尔：目标、缓存的位姿 / 速度 / 雅可比 / 质量矩阵、new_update 等）、
+        夹爪的 current_action。ctrl 在每个子步 mj_step 之前都会被覆盖，存它只为完整。"""
+        import copy
+        ph = self.scene.physics
+        d = ph.mj_data
+        num = (np.ndarray, np.generic, bool, int, float)
+        cs = {k: copy.deepcopy(v) for k, v in vars(ph.arm_controller()).items() if isinstance(v, num)}
+        return {"flat": self.flat(), "qacc_warmstart": np.array(d.qacc_warmstart), "ctrl": np.array(d.ctrl), "controller": cs,
+                "gripper": np.array(self.scene.env.env.robots[0].gripper.current_action, dtype=np.float64)}
+
+    def restore_snapshot(self, snap, warmstart=True):
+        """把 full_snapshot 的快照设回当前环境（同一条来源、同样的设施摆放，先用 setup 重建过）：扁平状态 + forward →
+        qacc_warmstart（warmstart = False 时设为 0，其余都相同）、ctrl → 控制器的数值属性 → 夹爪的 current_action。"""
+        import copy
+        ph = self.scene.physics
+        ph.set_flat_state(snap["flat"])
+        d = ph.mj_data
+        d.qacc_warmstart[:] = snap["qacc_warmstart"] if warmstart else 0.0
+        d.ctrl[:] = snap["ctrl"]
+        ctrl = ph.arm_controller()
+        for k, v in snap["controller"].items():
+            setattr(ctrl, k, copy.deepcopy(v))
+        self.scene.env.env.robots[0].gripper.current_action = np.array(snap["gripper"], dtype=np.float64)
+        self.scene.substeps.mark("after_restore")
+
+    def run(self, cmds, t_close=None, snap_at=()):
         """第 3 步：逐步执行命令 → {"flats" [T+1, 79], "goal_pos" [T, 3], "goal_ori" [T, 3, 3], "rec"（记录器数组）,
-        "step0"（第一个重放步在记录器里的步号）}。t_close：第一次闭合命令的步号，记录器开着 probe 时在执行它之前记一个快照。"""
+        "step0"（第一个重放步在记录器里的步号）}。t_close：第一次闭合命令的步号，记录器开着 probe 时在执行它之前记一个快照。
+        snap_at（默认空）：在这些步执行之前取完整快照（full_snapshot，只读），返回值另有 "snaps" {步: 快照}。"""
         sc, ph = self.scene, self.scene.physics
         step0 = sc.substeps.step_index + 1
-        flats, gp, go = [self.flat()], [], []
+        flats, gp, go, snaps = [self.flat()], [], [], {}
         for t, c in enumerate(cmds):
             if t == t_close:
                 sc.substeps.mark("before_first_close")
+            if t in snap_at:
+                snaps[t] = self.full_snapshot()
             sc.step(c)
             ctrl = ph.arm_controller()
             gp.append(np.array(ctrl.goal_pos, dtype=np.float64))
             go.append(np.array(ctrl.goal_ori, dtype=np.float64))
             flats.append(self.flat())
-        return {"flats": np.array(flats), "goal_pos": np.array(gp), "goal_ori": np.array(go),
-                "rec": sc.substeps.arrays(), "step0": step0}
+        out = {"flats": np.array(flats), "goal_pos": np.array(gp), "goal_ori": np.array(go),
+               "rec": sc.substeps.arrays(), "step0": step0}
+        if snap_at:
+            out["snaps"] = snaps
+        return out
 
     def check(self, goal):
         return self.scene.check(goal)
