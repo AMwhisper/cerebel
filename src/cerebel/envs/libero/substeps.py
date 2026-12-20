@@ -23,6 +23,14 @@
 穿透深度 = max(0, −dist)，dist 是 MuJoCo 接触表里两个 geom 的有符号距离（所有 geom 的 margin 为 0，接触表里的都是真接触）。
 forces = True（默认关）：另记手指（finger_l / finger_r）接触的法向力（mujoco.mj_contactForce，只读 forward 已算好的约束力；
   记录时刻是子步开始、forward 之后，用的是上一子步的控制力矩），其他接触记 NaN。
+detail = 物体名（默认 None = 关）：另记每个子步两指关节的位置与速度、4 个物体自由关节的速度（线速度世界系、角速度物体系，MuJoCo 的约定）、
+  全部执行器的控制量 ctrl、约束求解器的迭代次数（各岛之和）；手指与这个物体的接触另记相对滑动速度
+  （接触点上两个刚体速度之差去掉法向分量；刚体在一点的速度由 mujoco.mj_objectVelocity 得到，只读）。
+probe = 物体名（默认 None = 关）：隐藏状态的快照（snapshots），每个是 {label, time, qacc_warmstart, warmstart_norm, solver_niter（各岛）,
+  improvement / gradient（岛 0 最后一次迭代）, ctrl, **extra()}。自动记的时刻：环境重建后（attach 时）、注入扁平状态后第一次 forward 前
+  （包一层 sim.set_state_from_flattened）、第一次 forward 后（包一层 sim.forward）、两指第一次同时接触这个物体的子步；
+  其他时刻由调用方 mark(label) 记。extra：调用方给的函数（如夹爪的 current_action、OSC 的 initial_joint 与目标朝向）。
+  这些包装只在调用原函数前后读数，不改变仿真。
 """
 import numpy as np
 
@@ -43,6 +51,9 @@ class SubstepRecorder:
         self.sim = None
         self._orig_step = None
         self.forces = False                                         # 手指接触的法向力（默认关）
+        self.detail = None                                          # 物体名：逐子步的细节（默认关）
+        self.probe = None                                           # 物体名：隐藏状态的快照（默认关）
+        self.extra = None                                           # 快照里另加的量（调用方给的函数）
         self.clear()
 
     # ---------------- 挂上 / 取下 ----------------
@@ -76,6 +87,13 @@ class SubstepRecorder:
         self._obj_body = np.array([m.body_name2id(b) for b in self.objects.values()])
         self._tcp = m.site_name2id(self.tcp_site)
         self._finger_ids = [cid["finger_l"], cid["finger_r"]]
+        self._cid = cid
+        mm = m._model
+        import mujoco
+        jid = lambda n: mujoco.mj_name2id(mm, mujoco.mjtObj.mjOBJ_JOINT, n)
+        self._fj_qpos = [int(mm.jnt_qposadr[jid(n)]) for n in ("gripper0_finger_joint1", "gripper0_finger_joint2")]
+        self._fj_dof = [int(mm.jnt_dofadr[jid(n)]) for n in ("gripper0_finger_joint1", "gripper0_finger_joint2")]
+        self._obj_dof = [int(mm.body_dofadr[b]) for b in self._obj_body]
         self.sim = sim
         orig = type(sim).step
 
@@ -84,16 +102,38 @@ class SubstepRecorder:
             return orig(sim, *args, **kwargs)
         sim.step = hooked
         self._orig_step = orig
+        if self.probe is not None:                                  # 隐藏状态：环境重建后；注入扁平状态前后（只读数）
+            self._snap("rebuilt")
+            orig_set, orig_fwd = type(sim).set_state_from_flattened, type(sim).forward
+            pending = {"v": False}
+
+            def set_flat(*a, **k):
+                r = orig_set(sim, *a, **k)
+                self._snap("injected_before_forward")
+                pending["v"] = True
+                return r
+
+            def fwd(*a, **k):
+                r = orig_fwd(sim, *a, **k)
+                if pending["v"]:
+                    pending["v"] = False
+                    self._snap("after_first_forward")
+                return r
+            sim.set_state_from_flattened, sim.forward = set_flat, fwd
 
     def detach(self):
-        if self.sim is not None and "step" in vars(self.sim):
-            del self.sim.step                                        # 去掉实例属性，回到类上的 step
+        if self.sim is not None:
+            for name in ("step", "set_state_from_flattened", "forward"):
+                if name in vars(self.sim):
+                    delattr(self.sim, name)                         # 去掉实例属性，回到类上的方法
         self.sim = None
 
     def clear(self):
         self.step_index, self.kind, self._sub = -1, "reset", 0
         self._meta, self._tcp_pos, self._tcp_mat, self._obj_pos, self._obj_quat = [], [], [], [], []
         self._c_sub, self._c_body, self._c_dist, self._c_force = [], [], [], []
+        self._d_fq, self._d_fv, self._d_ov, self._d_ctrl, self._d_niter, self._c_slip = [], [], [], [], [], []
+        self.snapshots, self._two_finger = [], False
 
     def begin_step(self, kind):
         """场景在每次 env.step 之前调用：策略步号加一，记下这一步的种类（reset 后落稳 / 策略步 / 保持）。"""
@@ -102,6 +142,47 @@ class SubstepRecorder:
         self.kind, self._sub = kind, 0
 
     # ---------------- 记录 ----------------
+    def _snap(self, label):
+        """隐藏状态的快照（见模块说明的 probe）。"""
+        d = self.sim.data._data
+        ni = int(d.nisland) if hasattr(d, "nisland") else 1
+        niter = [int(x) for x in np.asarray(d.solver_niter)[:max(ni, 1)]]
+        last = d.solver[max(niter[0] - 1, 0)] if niter and niter[0] > 0 else None
+        snap = {"label": label, "time": float(d.time), "qacc_warmstart": np.array(d.qacc_warmstart).tolist(),
+                "warmstart_norm": float(np.linalg.norm(d.qacc_warmstart)), "solver_niter": niter,
+                "improvement": None if last is None else float(last.improvement),
+                "gradient": None if last is None else float(last.gradient), "ctrl": np.array(d.ctrl).tolist()}
+        if self.extra is not None:
+            snap.update(self.extra())
+        self.snapshots.append(snap)
+
+    def _record_slip(self, d, body, n):
+        """手指与 detail 物体的接触：接触点上的相对滑动速度（切向），其他接触记 NaN。"""
+        import mujoco
+        mm, md = self.sim.model._model, d._data
+        con = md.contact
+        cls = self._body_class[body]
+        o = self._cid[self.detail]
+        slip = np.full(len(body), np.nan)
+        res = np.zeros(6)
+        for k in range(len(body)):
+            a, b = int(cls[k, 0]), int(cls[k, 1])
+            if not ((a in self._finger_ids and b == o) or (b in self._finger_ids and a == o)):
+                continue
+            p, nrm = np.array(con.pos[k]), np.array(con.frame[k][:3])
+            v = []
+            for bid in body[k]:
+                mujoco.mj_objectVelocity(mm, md, mujoco.mjtObj.mjOBJ_BODY, int(bid), res, 0)
+                v.append(res[3:] + np.cross(res[:3], p - md.xpos[int(bid)]))
+            rel = v[0] - v[1]
+            slip[k] = float(np.linalg.norm(rel - (rel @ nrm) * nrm))
+        self._c_slip.append(slip)
+
+    def mark(self, label):
+        """调用方在指定时刻记一个隐藏状态的快照（probe 开着时）。"""
+        if self.probe is not None:
+            self._snap(label)
+
     def _record(self):
         d = self.sim.data
         n = len(self._meta)
@@ -118,6 +199,15 @@ class SubstepRecorder:
             self._c_sub.append(np.full(len(dist), n, dtype=np.int64))
             self._c_body.append(body)
             self._c_dist.append(dist)
+            if self.detail is not None:
+                self._record_slip(d, body, n)
+            if self.probe is not None and not self._two_finger:
+                o = self._cid[self.probe]
+                cls = self._body_class[body]
+                hit = {int(c) for a, b in cls if o in (a, b) for c in (a, b) if c in self._finger_ids}
+                if len(hit) == 2:
+                    self._two_finger = True
+                    self._snap("two_finger_contact")
             if self.forces:
                 import mujoco
                 f = np.full(len(dist), np.nan)
@@ -128,6 +218,14 @@ class SubstepRecorder:
                     mujoco.mj_contactForce(self.sim.model._model, d._data, int(k), buf)
                     f[k] = buf[0]
                 self._c_force.append(f)
+        if self.detail is not None:
+            mm = self.sim.data._data
+            self._d_fq.append(np.array(mm.qpos[self._fj_qpos]))
+            self._d_fv.append(np.array(mm.qvel[self._fj_dof]))
+            self._d_ov.append(np.stack([np.array(mm.qvel[a:a + 6]) for a in self._obj_dof]))
+            self._d_ctrl.append(np.array(mm.ctrl))
+            ni = int(mm.nisland) if hasattr(mm, "nisland") else 1
+            self._d_niter.append(int(np.asarray(mm.solver_niter)[:max(ni, 1)].sum()))
 
     def snapshot(self):
         """当前 sim.data 里的接触（不记录、不推进）→ (contact_class [M, 2], 穿透深度 [M])。用于逐帧设状态的源示教。"""
@@ -154,7 +252,11 @@ class SubstepRecorder:
                 "contact_sub": np.concatenate(self._c_sub) if self._c_sub else np.zeros(0, np.int64), "contact_body": body,
                 "contact_class": self._body_class[body] if len(body) else body,
                 "contact_depth": np.maximum(0.0, -dist), "contact_dist": dist, "classes": self.classes,
-                "contact_force": np.concatenate(self._c_force) if self._c_force else np.full(len(dist), np.nan)}
+                "contact_force": np.concatenate(self._c_force) if self._c_force else np.full(len(dist), np.nan),
+                "contact_slip": np.concatenate(self._c_slip) if self._c_slip else np.full(len(dist), np.nan),
+                "finger_qpos": np.array(self._d_fq).reshape(-1, 2), "finger_qvel": np.array(self._d_fv).reshape(-1, 2),
+                "obj_qvel": np.array(self._d_ov).reshape(-1, len(self.objects), 6), "ctrl": np.array(self._d_ctrl),
+                "solver_niter": np.array(self._d_niter, dtype=np.int64)}
 
 
 def class_pairs(arr, a, b):

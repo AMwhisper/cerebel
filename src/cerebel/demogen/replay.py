@@ -57,6 +57,7 @@ class Replayer:
         ctrl = self.scene.physics.arm_controller()
         ctrl.update(force=True)
         ctrl.reset_goal()
+        self.scene.substeps.mark("after_sync")
 
     def setup(self, flat0, fixtures, obj, offset_xy, goal, seed=0, settle=SETTLE, sync=False):
         """第 1、2 步 → {"valid", "why", "d_A"（落稳后的实测水平偏移）, "dz", "p0"（挪动前的物体位置）, "flat0"（s_0）,
@@ -104,13 +105,15 @@ class Replayer:
         return {"valid": why is None, "why": why, "d_A": (p1 - p0)[:2], "dz": dz, "p0": p0, "flat0": self.flat(),
                 "contacts0": contacts0, "poses": poses}
 
-    def run(self, cmds):
+    def run(self, cmds, t_close=None):
         """第 3 步：逐步执行命令 → {"flats" [T+1, 79], "goal_pos" [T, 3], "goal_ori" [T, 3, 3], "rec"（记录器数组）,
-        "step0"（第一个重放步在记录器里的步号）}。"""
+        "step0"（第一个重放步在记录器里的步号）}。t_close：第一次闭合命令的步号，记录器开着 probe 时在执行它之前记一个快照。"""
         sc, ph = self.scene, self.scene.physics
         step0 = sc.substeps.step_index + 1
         flats, gp, go = [self.flat()], [], []
-        for c in cmds:
+        for t, c in enumerate(cmds):
+            if t == t_close:
+                sc.substeps.mark("before_first_close")
             sc.step(c)
             ctrl = ph.arm_controller()
             gp.append(np.array(ctrl.goal_pos, dtype=np.float64))
@@ -121,6 +124,19 @@ class Replayer:
 
     def check(self, goal):
         return self.scene.check(goal)
+
+    def watch(self, obj):
+        """打开记录器的 detail、probe（对 obj），并给快照加上夹爪的 current_action、OSC 的 initial_joint 与目标朝向。下一次 reset 起生效。"""
+        rec = self.scene.substeps
+        rec.detail = rec.probe = obj
+
+        def extra():
+            rob = self.scene.env.env.robots[0]
+            c = rob.controller
+            g = lambda x: None if x is None else np.array(x, dtype=np.float64).tolist()
+            return {"gripper_current_action": g(getattr(rob.gripper, "current_action", None)),
+                    "osc_initial_joint": g(getattr(c, "initial_joint", None)), "osc_goal_ori": g(getattr(c, "goal_ori", None))}
+        rec.extra = extra
 
     def close(self):
         self.scene.close()

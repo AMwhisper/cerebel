@@ -6,6 +6,10 @@
     python -u scripts/demogen.py p2     # 零偏移闭环重放（P3 的候选来源）：成功率、穿透、抓取稳定性阈值、接触规则自洽
     python -u scripts/demogen.py p25 --group A|B|C|D   # P2.5：零偏移重放的忠实度对照，四组各一个进程（可以并行）
     python -u scripts/demogen.py p25 --report          # 合并四组：B 组与 P2 的重复性核对、忠实度、配对检验、分支
+    python -u scripts/demogen.py p26 --group A~F       # P2.6：六组重跑并保存逐步轨迹与隐藏状态（E、F 不加额外保持）
+    python -u scripts/demogen.py p26 --h1              # P2.6-H1：版本与模型参数（只读）
+    python -u scripts/demogen.py p26 --h2 --part k --nparts n   # P2.6-H2：微扰敏感性（F 组为基准，可以分份并行）
+    python -u scripts/demogen.py p26 --report          # P2.6 的报告
     python -u scripts/demogen.py p4     # 小规模试生成（180 次，只作诊断）→ data/cerebel/demogen/pilot_p4.hdf5
 """
 import argparse
@@ -231,10 +235,12 @@ def source_extracted(task, demo):
         return {k: d[k][()].astype(np.float64) for k in ("eef_pos", "eef_quat", "obj_pos", "obj_quat")}
 
 
-def setup_source(rp, s, goal, offset_xy, seed=0, sync=False):
-    """一个来源、一个请求的偏移：设第 0 帧 + 示教的设施摆放 → 平移被操作物体 →（完全同步）→ 保持落稳 → 有效性（Replayer.setup）。"""
+def setup_source(rp, s, goal, offset_xy, seed=0, sync=False, settle=10, flat0=None):
+    """一个来源、一个请求的偏移：设第 0 帧 + 示教的设施摆放 → 平移被操作物体 →（完全同步）→ 保持 settle 步 → 有效性（Replayer.setup）。
+    flat0：代替源示教第 0 帧的扁平状态（H2 的微扰）。"""
     states, mf = source_raw(s["task"], s["demo"])
-    return rp.setup(states[0], rp.scene.demo_fixture_placement(mf), s["obj"], offset_xy, goal, seed=seed, sync=sync)
+    return rp.setup(states[0] if flat0 is None else flat0, rp.scene.demo_fixture_placement(mf), s["obj"], offset_xy, goal,
+                    seed=seed, sync=sync, settle=settle)
 
 
 def run_source(rp, s, goal, d_A):
@@ -396,10 +402,15 @@ def cmd_p2(args):
 # ======================================================================
 # P2.5：零偏移重放的忠实度对照（四组：增量 / 绝对 × 是否完全同步）
 # ======================================================================
-GROUPS = {"A": ("delta", False), "B": ("absolute", False), "C": ("delta", True), "D": ("absolute", True)}
+GROUPS = {"A": ("delta", False, 10), "B": ("absolute", False, 10), "C": ("delta", True, 10), "D": ("absolute", True, 10),
+          "E": ("delta", True, 0), "F": ("absolute", True, 0)}       # (控制方式, 完全同步, 额外保持的步数)
 
 
 def p25_group(args):
+    return run_group(args.group, OUT / "p25", args.force)
+
+
+def run_group(g, d, force=False, trace=False):
     from cerebel.actions import quat_to_mat
     from cerebel.demogen import fidelity as Fd
     from cerebel.demogen.design import window2_max_len
@@ -409,13 +420,14 @@ def p25_group(args):
     from cerebel.envs.libero import instruction_specs, task_id_by_name
     from cerebel.envs.libero.specs import OBJECTS, TCP_OFFSET_QUAT
 
-    g = args.group
-    control, sync = GROUPS[g]
-    d = OUT / "p25"
+    control, sync, hold = GROUPS[g]
     d.mkdir(parents=True, exist_ok=True)
     path = d / f"group_{g}.json"
-    if path.exists() and not args.force:
+    if path.exists() and not force:
         raise SystemExit(f"{path} 已存在，不覆盖")
+    tdir = d / "traces" / g
+    if trace:
+        tdir.mkdir(parents=True, exist_ok=True)
     srcs, _ = load_candidates()
     goal_of = {x["text"]: x["goal"] for x in instruction_specs()}
     C = quat_to_mat(TCP_OFFSET_QUAT)
@@ -427,10 +439,12 @@ def p25_group(args):
             rp, cur = Replayer(task_id_by_name(s["task"]), control=control), s["task"]
             rp.scene.substeps.forces = True
         goal = goal_of[s["text"]]
-        st = setup_source(rp, s, goal, (0.0, 0.0), seed=0, sync=sync)
+        if trace:
+            rp.watch(s["obj"])
+        st = setup_source(rp, s, goal, (0.0, 0.0), seed=0, sync=sync, settle=hold)
         T = s["T"]
         cmds = source_actions(s["task"], s["demo"])[:T] if control == "delta" else commands_from_labels(s["labels"], np.zeros((T, 2)))[0]
-        run = rp.run(cmds)
+        run = rp.run(cmds, t_close=s["t_c"])
         success = bool(rp.check(goal))
         rec = run["rec"]
         rows, step = step_rows(rec, run["step0"], T)
@@ -466,7 +480,7 @@ def p25_group(args):
                "violations": {L: v for L, v in viol.items()}, "windows": {k: list(v) for k, v in win.items()},
                "targets": sorted(targets), "support": sorted(support),
                "E2_median": float(np.median(E2)), "Einf_max": float(Einf.max()), "n_Einf_gt_50mm": int((Einf > 0.05).sum()),
-               "poses": st["poses"],
+               "poses": st["poses"], "contacts0": st["contacts0"],
                # 与 P2 对照（B 组的重复性核对）：同样的量、同样的算法
                "p2": {"pen": p2pen[0], "pen_step": int(step[p2pen[1]]) if p2pen[1] is not None else None,
                       "n_violations": len(rp_violations(rec, step, s, support, L1p2, L2p2)),
@@ -490,13 +504,46 @@ def p25_group(args):
                 cont[t] = snap[t] or snap[t + 1]
             ts, an, ap = Fd.free_space_steps(ext["eef_pos"][:T], source_actions(s["task"], s["demo"])[:T], s["t_c"], cont)
             row["alpha_orig"] = {"t": ts, "norm": an.tolist(), "par": ap.tolist()}
+        if trace:
+            row["snapshots"] = rec_snapshots(rp)
+            save_trace(tdir / f"{s['task']}__{s['demo']}.npz", run, rec, rows, step, cmds, i_obj)
         per.append(row)
         print(f"[{g} {n + 1}/{len(srcs)}] {SHORT[s['text']]} {s['demo']}：成功 {success}，第 0 步偏差 {1000 * err[0]:.2f} 毫米，"
               f"D_p(15) {1000 * D[15][0]:.2f}（原始 {1000 * Do[15][0]:.2f}）毫米，D_R(15) {np.degrees(D[15][1]):.2f}（{np.degrees(Do[15][1]):.2f}）度",
               flush=True)
     rp.close()
-    path.write_text(json.dumps({"group": g, "control": control, "sync": sync, "sources": per}, ensure_ascii=False, default=float))
+    path.write_text(json.dumps({"group": g, "control": control, "sync": sync, "hold": hold, "sources": per}, ensure_ascii=False, default=float))
     print(f"写入 {path}")
+
+
+def rec_snapshots(rp):
+    return list(rp.scene.substeps.snapshots)
+
+
+def save_trace(path, run, rec, rows, step, cmds, i_obj):
+    """逐步（第 0 个子步，20 Hz）与逐子步（500 Hz，只限重放）的轨迹，给 P2.6-B 的分叉定位与 #7 的失败分类用。"""
+    cls = rec["classes"]
+    obj_c = cls.index(["akita_black_bowl_1", "cream_cheese_1", "wine_bottle_1", "plate_1"][i_obj])
+    fl, fr = cls.index("finger_l"), cls.index("finger_r")
+    m = step >= 0
+    idx = np.where(m)[0]
+    n = len(rec["meta"])
+    left, right = np.zeros(n, bool), np.zeros(n, bool)
+    depth, force, slip = np.zeros(n), np.zeros(n), np.zeros(n)
+    cc, sub = rec["contact_class"], rec["contact_sub"]
+    for f, arr in ((fl, left), (fr, right)):
+        sel = ((cc[:, 0] == f) & (cc[:, 1] == obj_c)) | ((cc[:, 1] == f) & (cc[:, 0] == obj_c))
+        arr[sub[sel]] = True
+        np.maximum.at(depth, sub[sel], rec["contact_depth"][sel])
+        np.add.at(force, sub[sel], np.nan_to_num(rec["contact_force"][sel]))
+        np.maximum.at(slip, sub[sel], np.nan_to_num(rec["contact_slip"][sel]))
+    np.savez_compressed(path, tcp_pos=rec["tcp_pos"][rows], tcp_mat=rec["tcp_mat"][rows], obj_pos=rec["obj_pos"][rows],
+                        obj_quat=rec["obj_quat"][rows], obj_qvel=rec["obj_qvel"][rows], finger_qpos=rec["finger_qpos"][rows],
+                        finger_qvel=rec["finger_qvel"][rows], ctrl=rec["ctrl"][rows], goal_pos=run["goal_pos"], goal_ori=run["goal_ori"],
+                        cmds=np.asarray(cmds), flats=run["flats"], sub_step=step[idx], sub_index=rec["meta"][idx, 1],
+                        sub_left=left[idx], sub_right=right[idx], sub_depth=depth[idx], sub_force=force[idx], sub_slip=slip[idx],
+                        sub_obj_pos=rec["obj_pos"][idx, i_obj], sub_tcp_pos=rec["tcp_pos"][idx], sub_niter=rec["solver_niter"][idx],
+                        ctrl_step0=rec["ctrl"][idx[:25]])
 
 
 def rp_violations(rec, step, s, support, L1, L2):
@@ -745,6 +792,647 @@ def p25_report(args):
     write(d, L, {"groups": {g: G[g] for g in "ABCD"}})
 
 
+# ======================================================================
+# P2.6-H1：版本与模型参数（只读）
+# ======================================================================
+H1_BODIES = {"被操作物体与其他物体": ["akita_black_bowl_1_main", "cream_cheese_1_main", "wine_bottle_1_main", "plate_1_main"],
+             "设施": ["flat_stove_1_main", "flat_stove_1_base", "flat_stove_1_burner", "flat_stove_1_burner_plate", "flat_stove_1_button",
+                    "wooden_cabinet_1_main", "wooden_cabinet_1_base", "wooden_cabinet_1_cabinet_top", "wooden_cabinet_1_cabinet_middle",
+                    "wooden_cabinet_1_cabinet_bottom", "wine_rack_1_main"],
+             "桌面": ["table"],
+             "夹爪": ["gripper0_right_gripper", "gripper0_leftfinger", "gripper0_finger_joint1_tip", "gripper0_rightfinger",
+                    "gripper0_finger_joint2_tip"]}
+GEOM_ATTRS = ("size", "friction", "solref", "solimp", "condim", "margin", "priority", "solmix")
+JOINT_ATTRS = ("damping", "armature", "frictionloss", "stiffness")
+OPTION_ATTRS = ("timestep", "solver", "iterations", "tolerance", "ls_iterations", "noslip_iterations", "cone", "impratio", "integrator")
+
+
+def xml_defaults(root):
+    """<default> 树 → {类名: (父类名, {标签: 属性字典})}；顶层 <default> 的类名记为 main。"""
+    out = {}
+
+    def walk(el, parent):
+        name = el.get("class", "main")
+        out[name] = (parent, {c.tag: dict(c.attrib) for c in el if c.tag != "default"})
+        for c in el:
+            if c.tag == "default":
+                walk(c, name)
+    for el in root.findall("default"):
+        walk(el, None)
+    return out
+
+
+def xml_explicit(el, tag, attr, defaults, childclass):
+    """元素的属性在 XML 里有没有显式值（元素本身，或它的 <default> 类链；类 = class 属性 → 祖先的 childclass → main）。"""
+    if attr in el.attrib:
+        return True
+    cls = el.get("class") or childclass or "main"
+    seen = set()
+    while cls is not None and cls not in seen:
+        seen.add(cls)
+        parent, d = defaults.get(cls, (None, {}))
+        if attr in d.get(tag, {}):
+            return True
+        cls = parent if cls != "main" else None
+        if cls is None and "main" not in seen and "main" in defaults:
+            cls = "main"
+    return False
+
+
+def p26_h1(args):
+    import importlib.metadata as md
+    import re
+    import xml.etree.ElementTree as ET
+    import h5py
+    import mujoco
+    from cerebel.envs.libero import LiberoGoalScene
+
+    d = OUT / "p26"
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / "h1_params.json"
+    if path.exists() and not args.force:
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    ver = {}
+    for pkg in ("robosuite", "mujoco", "libero", "numpy"):
+        try:
+            ver[pkg] = md.version(pkg)
+        except md.PackageNotFoundError:
+            ver[pkg] = None
+    try:
+        ver["robosuite 声明的依赖"] = [r for r in (md.requires("robosuite") or []) if "mujoco" in r.lower()]
+    except md.PackageNotFoundError:
+        ver["robosuite 声明的依赖"] = None
+    req = (ROOT / "third_party/LIBERO/requirements.txt").read_text() if (ROOT / "third_party/LIBERO/requirements.txt").exists() else ""
+    ver["third_party LIBERO requirements"] = [x.strip() for x in req.splitlines() if re.search("robosuite|mujoco", x, re.I)]
+    setup = (ROOT / "third_party/LIBERO/setup.py").read_text() if (ROOT / "third_party/LIBERO/setup.py").exists() else ""
+    ver["third_party LIBERO setup.py 里提到的"] = [x.strip() for x in setup.splitlines() if re.search("robosuite|mujoco", x, re.I)]
+    raw = {}
+    for f in sorted(RAW_DIR.glob("*_demo.hdf5"))[:3]:
+        with h5py.File(f, "r") as h:
+            a = h["data"].attrs
+            ea = json.loads(a["env_args"])
+            raw[f.name] = {"tag": str(a.get("tag")), "env_args 里与版本有关的键": {k: v for k, v in ea.items() if re.search("version|robosuite|mujoco", k, re.I)}}
+    sc = LiberoGoalScene(1)
+    sc.reset(seed=0)
+    m = sc.physics.mj_model
+    root = ET.fromstring(sc.env.env.model.get_xml())
+    defaults = xml_defaults(root)
+    childclass = {}
+
+    def walk(el, cc):
+        for c in el:
+            if c.tag == "body":
+                walk(c, c.get("childclass") or cc)
+            elif c.tag in ("geom", "joint", "freejoint"):
+                childclass[("joint" if c.tag == "freejoint" else c.tag, c.get("name"))] = (c, cc)
+    wb = root.find("worldbody")
+    walk(wb, None)
+    name = lambda t, i: mujoco.mj_id2name(m, t, i)
+    rows = []
+    for group, bodies in H1_BODIES.items():
+        for b in bodies:
+            bid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, b)
+            if bid < 0:
+                continue
+            body = {"group": group, "body": b, "mass": float(m.body_mass[bid]), "inertia": m.body_inertia[bid].tolist(), "geoms": [], "joints": []}
+            for gid in range(m.ngeom):
+                if int(m.geom_bodyid[gid]) != bid or (int(m.geom_contype[gid]) == 0 and int(m.geom_conaffinity[gid]) == 0):
+                    continue
+                gname = name(mujoco.mjtObj.mjOBJ_GEOM, gid)
+                el, cc = childclass.get(("geom", gname), (None, None))
+                vals = {"size": m.geom_size[gid].tolist(), "friction": m.geom_friction[gid].tolist(), "solref": m.geom_solref[gid].tolist(),
+                        "solimp": m.geom_solimp[gid].tolist(), "condim": int(m.geom_condim[gid]), "margin": float(m.geom_margin[gid]),
+                        "priority": int(m.geom_priority[gid]), "solmix": float(m.geom_solmix[gid])}
+                src = {a: ("XML" if el is not None and xml_explicit(el, "geom", a, defaults, cc) else ("默认" if el is not None else "未知（XML 里找不到这个 geom）"))
+                       for a in GEOM_ATTRS}
+                body["geoms"].append({"name": gname, "type": int(m.geom_type[gid]), "values": vals, "source": src})
+            for jid in range(m.njnt):
+                if int(m.jnt_bodyid[jid]) != bid:
+                    continue
+                jname = name(mujoco.mjtObj.mjOBJ_JOINT, jid)
+                dof = int(m.jnt_dofadr[jid])
+                el, cc = childclass.get(("joint", jname), (None, None))
+                vals = {"damping": float(m.dof_damping[dof]), "armature": float(m.dof_armature[dof]),
+                        "frictionloss": float(m.dof_frictionloss[dof]), "stiffness": float(m.jnt_stiffness[jid])}
+                src = {a: ("XML" if el is not None and xml_explicit(el, "joint", a, defaults, cc) else ("默认" if el is not None else "未知"))
+                       for a in JOINT_ATTRS}
+                body["joints"].append({"name": jname, "type": int(m.jnt_type[jid]), "values": vals, "source": src})
+            rows.append(body)
+    acts = []
+    act_el = {a.get("name"): a for a in root.iter() if a.tag in ("motor", "position", "general", "velocity") and a.get("name")}
+    for i in range(m.nu):
+        an = name(mujoco.mjtObj.mjOBJ_ACTUATOR, i)
+        if not an.startswith("gripper0"):
+            continue
+        el = act_el.get(an)
+        acts.append({"name": an, "tag": None if el is None else el.tag, "gainprm": m.actuator_gainprm[i][:3].tolist(),
+                     "biasprm": m.actuator_biasprm[i][:3].tolist(), "ctrlrange": m.actuator_ctrlrange[i].tolist(),
+                     "forcerange": m.actuator_forcerange[i].tolist(), "ctrllimited": int(m.actuator_ctrllimited[i]),
+                     "forcelimited": int(m.actuator_forcelimited[i]), "xml_attrs": None if el is None else dict(el.attrib)})
+    opt_el = root.find("option")
+    opt = {"timestep": m.opt.timestep, "solver": int(m.opt.solver), "iterations": int(m.opt.iterations), "tolerance": m.opt.tolerance,
+           "ls_iterations": int(m.opt.ls_iterations), "noslip_iterations": int(m.opt.noslip_iterations), "cone": int(m.opt.cone),
+           "impratio": m.opt.impratio, "integrator": int(m.opt.integrator)}
+    opt_src = {k: ("XML" if opt_el is not None and k in opt_el.attrib else "默认") for k in OPTION_ATTRS}
+    sc.close()
+    out = {"versions": ver, "raw_files": raw, "bodies": rows, "gripper_actuators": acts, "option": opt, "option_source": opt_src,
+           "option_xml": None if opt_el is None else dict(opt_el.attrib),
+           "notes": "版本：原始文件只有 libero-v1 标签，记为未知；third_party 里 LIBERO 的依赖声明只是间接证据。"
+                    "参数来源：XML = 元素本身或它的 <default> 类链里有显式值；默认 = 当前 MuJoCo 的内置默认值（可能随版本变化）。"}
+    path.write_text(json.dumps(out, ensure_ascii=False, indent=1, default=float))
+    print(json.dumps({"versions": ver, "raw_files": raw, "option": opt, "option_source": opt_src}, ensure_ascii=False, indent=1, default=float))
+    print(f"写入 {path}")
+
+
+# ======================================================================
+# P2.6-H2：微扰敏感性（F 组为基准：绝对目标、完全同步、无额外保持）
+# ======================================================================
+H2_SALT, H2_R, H2_N = 2612, 1e-4, 5                                 # 种子盐、半径 0.1 毫米、每条来源 5 次
+
+
+def p26_h2(args):
+    from cerebel.actions import quat_to_mat
+    from cerebel.demogen import fidelity as Fd
+    from cerebel.demogen.labels import commands_from_labels
+    from cerebel.demogen.replay import Replayer, grasp_frames, step_rows
+    from cerebel.envs.libero import instruction_specs, task_id_by_name
+    from cerebel.envs.libero.specs import OBJECTS, TCP_OFFSET_QUAT
+
+    d = OUT / "p26"
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / f"h2_part{args.part}of{args.nparts}.json"
+    if path.exists() and not args.force:
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    srcs, _ = load_candidates()
+    goal_of = {x["text"]: x["goal"] for x in instruction_specs()}
+    C = quat_to_mat(TCP_OFFSET_QUAT)
+    out, rp, cur = [], None, None
+    for idx, s in enumerate(srcs):
+        if idx % args.nparts != args.part:
+            continue
+        if s["task"] != cur:
+            if rp:
+                rp.close()
+            rp, cur = Replayer(task_id_by_name(s["task"]), control="absolute"), s["task"]
+        goal, T = goal_of[s["text"]], s["T"]
+        states, mf = source_raw(s["task"], s["demo"])
+        fixtures = rp.scene.demo_fixture_placement(mf)
+        ext = source_extracted(s["task"], s["demo"])
+        i_obj = OBJECTS.index(s["obj"])
+        po, Ro = Fd.orig_grasp_frames(ext["eef_pos"][:T], ext["eef_quat"][:T], ext["obj_pos"][:T, i_obj], ext["obj_quat"][:T, i_obj], C)
+        Do = Fd.drift(po, Ro, s["t_lift"], 15)
+        cmds = commands_from_labels(s["labels"], np.zeros((T, 2)))[0]
+        rng = np.random.default_rng([H2_SALT, idx])
+        th0 = float(rng.uniform(0, 2 * np.pi))
+        ref = rp.setup(states[0], fixtures, s["obj"], (0.0, 0.0), goal, seed=0, settle=0, sync=True)["contacts0"]   # 未扰动的初始接触
+        qadr = rp.scene.physics._free_joint(s["obj"])[0]
+        row = {"index": idx, "task": s["task"], "demo": s["demo"], "text": s["text"], "seed": [H2_SALT, idx], "theta0": th0,
+               "contacts0_ref": ref, "D_orig": list(Do), "pert": []}
+        for j in range(H2_N):
+            th = th0 + 2 * np.pi * j / H2_N
+            flat = np.array(states[0], dtype=np.float64)
+            flat[1 + qadr:1 + qadr + 2] += H2_R * np.array([np.cos(th), np.sin(th)])   # 只改物体的水平位置，速度、朝向、其他物体都不动
+            st = rp.setup(flat, fixtures, s["obj"], (0.0, 0.0), goal, seed=0, settle=0, sync=True)
+            run = rp.run(cmds)
+            success = bool(rp.check(goal))
+            rows, _ = step_rows(run["rec"], run["step0"], T)
+            p_eo, R_eo = grasp_frames(run["rec"], rows, s["obj"])
+            D15, D21 = Fd.drift(p_eo, R_eo, s["t_lift"], 15), Fd.drift(p_eo, R_eo, s["t_lift"], 21)
+            row["pert"].append({"j": j + 1, "theta": th, "success": success, "D15": list(D15), "D21": list(D21),
+                                "F": Fd.faithful(success, D15[0], D15[1], Do[0], Do[1]), "contacts0": st["contacts0"],
+                                "contacts_changed": st["contacts0"] != ref})
+        out.append(row)
+        print(f"[H2 {args.part}/{args.nparts}] {SHORT[s['text']]} {s['demo']}：F = {[int(x['F']) for x in row['pert']]}，"
+              f"D_p(15) = {[round(1000 * x['D15'][0], 2) for x in row['pert']]} 毫米", flush=True)
+    rp.close()
+    path.write_text(json.dumps({"part": args.part, "nparts": args.nparts, "radius": H2_R, "n": H2_N, "salt": H2_SALT, "sources": out},
+                               ensure_ascii=False, default=float))
+    print(f"写入 {path}")
+
+
+# ======================================================================
+# P2.6 的报告
+# ======================================================================
+DIV_TH = {"obj_pos": 0.002, "obj_rot": np.radians(2.0), "rel_pos": 0.002, "rel_rot": np.radians(2.0), "angvel": 0.5}
+
+
+def wxyz_mat(q):
+    from cerebel.actions import quat_to_mat
+    return quat_to_mat([q[1], q[2], q[3], q[0]])
+
+
+def trace_series(z, i_obj):
+    """一个重放轨迹 → 逐步（20 Hz）的被操作物体位置、朝向、TCP 系下的位姿、角速度（世界系）、每步两指是否接触。"""
+    T = len(z["tcp_pos"])
+    R_e = z["tcp_mat"].reshape(T, 3, 3)
+    p_o = z["obj_pos"][:, i_obj]
+    R_o = np.stack([wxyz_mat(q) for q in z["obj_quat"][:, i_obj]])
+    p_eo = np.einsum("tji,tj->ti", R_e, p_o - z["tcp_pos"])
+    R_eo = np.einsum("tji,tjk->tik", R_e, R_o)
+    w = np.einsum("tij,tj->ti", R_o, z["obj_qvel"][:, i_obj, 3:6])   # 自由关节的角速度在物体系，换到世界系
+    st, sb, left, right = z["sub_step"], z["sub_index"], z["sub_left"], z["sub_right"]
+    cl, cr, cl0, cr0 = np.zeros(T, bool), np.zeros(T, bool), np.zeros(T, bool), np.zeros(T, bool)
+    cl[st[left]] = True                                             # 500 Hz：这一步的 25 个子步里有没有接触
+    cr[st[right]] = True
+    cl0[st[left & (sb == 0)]] = True                                # 20 Hz：这一步开始时（第 0 个子步）有没有接触
+    cr0[st[right & (sb == 0)]] = True
+    return {"p_o": p_o, "R_o": R_o, "p_eo": p_eo, "R_eo": R_eo, "w": np.linalg.norm(w, axis=1), "cl": cl, "cr": cr,
+            "cl0": cl0, "cr0": cr0}
+
+
+def first_divergence(a, b, contact="500"):
+    """两条逐步序列第一次分开的步与量 → {量: 步}（没分开的量不列）。阈值 DIV_TH；接触：两指的接触状态不同
+    （contact = "500"：一步里任一子步；"20"：每步第 0 个子步，与原始示教的状态帧可比）。
+    物体在 TCP 系下的位姿（rel_pos、rel_rot）只从两边都已有手指接触的那一步起比较：接触之前它只反映 TCP 路径的差别。"""
+    from cerebel.actions import rot_angle
+    T = min(len(a["p_o"]), len(b["p_o"]))
+    kl, kr = ("cl", "cr") if contact == "500" else ("cl0", "cr0")
+    fc = lambda x: next((t for t in range(T) if x[kl][t] or x[kr][t]), T)
+    t_rel = max(fc(a), fc(b))
+    tests = {"obj_pos": lambda t: np.linalg.norm(a["p_o"][t] - b["p_o"][t]) > DIV_TH["obj_pos"],
+             "obj_rot": lambda t: rot_angle(a["R_o"][t], b["R_o"][t]) > DIV_TH["obj_rot"],
+             "rel_pos": lambda t: t >= t_rel and np.linalg.norm(a["p_eo"][t] - b["p_eo"][t]) > DIV_TH["rel_pos"],
+             "rel_rot": lambda t: t >= t_rel and rot_angle(a["R_eo"][t], b["R_eo"][t]) > DIV_TH["rel_rot"],
+             "angvel": lambda t: abs(a["w"][t] - b["w"][t]) > DIV_TH["angvel"],
+             "contact": lambda t: (a[kl][t] != b[kl][t]) or (a[kr][t] != b[kr][t])}
+    out = {}
+    for name, f in tests.items():
+        for t in range(T):
+            if f(t):
+                out[name] = t
+                break
+    return out
+
+
+def p26_report(args):
+    from cerebel.actions import log_so3, quat_to_mat
+    from cerebel.demogen import fidelity as Fd
+    from cerebel.demogen.replay import Replayer, stability
+    from cerebel.demogen.sources import INSTRUCTIONS
+    from cerebel.envs.libero import instruction_specs, task_id_by_name
+    from cerebel.envs.libero.specs import OBJECTS, TCP_OFFSET_QUAT
+    from cerebel.evaluation.follow import mcnemar_exact
+
+    d = out_dir("p26", args.force)
+    groups = "ABCDEF"
+    G = {g: json.load(open(d / f"group_{g}.json"))["sources"] for g in groups}
+    keys = [(x["task"], x["demo"]) for x in G["B"]]
+    K = {g: {(x["task"], x["demo"]): x for x in G[g]} for g in groups}
+    text_of = {k: K["B"][k]["text"] for k in keys}
+    TH = {"put the bowl on the stove": 39, "put the cream cheese in the bowl": 35, "put the wine bottle on top of the cabinet": 36}
+    I1, I7 = INSTRUCTIONS[0], INSTRUCTIONS[1]
+
+    def F(x, dp=Fd.DELTA_P):
+        return bool(Fd.faithful(x["success"], x["D"]["15"][0], x["D"]["15"][1], x["D_orig"]["15"][0], x["D_orig"]["15"][1], dp))
+
+    by = lambda g, t: [x for x in G[g] if x["text"] == t]
+    L = ["# 示教生成 v2 · P2.6 零偏移重放失真的定位（A、B、H1、H2、隐藏状态）\n"]
+    data = {}
+
+    # ---------------- 0. A~D 重跑与 P2.5 ----------------
+    L.append("## 0. A~D 组重跑（开着逐步轨迹与隐藏状态的记录）与 P2.5 的对照\n")
+    rep = {}
+    for g in "ABCD":
+        old = {(x["task"], x["demo"]): x for x in json.load(open(OUT / "p25" / f"group_{g}.json"))["sources"]}
+        bad = []
+        for k in keys:
+            a, b = K[g][k], old[k]
+            diff = [f for f in b if f in a and a[f] != b[f]]
+            if diff:
+                bad.append(f"{k[1]}（{','.join(diff)}）")
+        rep[g] = bad
+        L.append(f"- {g}：P2.5 记录的全部字段 " + ("136/136 逐位相同" if not bad else f"**不同 {len(bad)} 个：{'，'.join(bad[:5])}**"))
+    data["rerun_mismatch"] = rep
+
+    # ---------------- 1. E、F 与 C→E、D→F ----------------
+    L.append("\n## 1. P2.6-A 取消额外保持（E = 增量 + 同步 + 0 步，F = 绝对 + 同步 + 0 步）\n")
+    L.append("| 组 | 成功 #1 / #7 / #2 | F #1 / #7 / #2 | F 合计（δ_p 2 / 5 / 10） | 终态失败 / 成功但漂移超限 #1、#7、#2 | 达标 | 第 0 步 > 5 毫米 | 第 0 步偏差最大（毫米） |")
+    L.append("|---|---|---|---|---|---|---|---|")
+    summ = {}
+    for g in groups:
+        cnt = {t: sum(F(x) for x in by(g, t)) for t in INSTRUCTIONS}
+        summ[g] = {"F": {SHORT[t]: cnt[t] for t in INSTRUCTIONS}, "pass": all(cnt[t] >= TH[t] for t in INSTRUCTIONS),
+                   "total": {dp: sum(F(x, dp) for x in G[g]) for dp in (0.002, 0.005, 0.010)}}
+        dec = "、".join(f"{sum(not x['success'] for x in by(g, t))}/{sum(x['success'] and not F(x) for x in by(g, t))}" for t in INSTRUCTIONS)
+        L.append(f"| {g} | " + " / ".join(str(sum(x["success"] for x in by(g, t))) for t in INSTRUCTIONS) + " | "
+                 + " / ".join(f"{cnt[t]}{'✓' if cnt[t] >= TH[t] else ''}" for t in INSTRUCTIONS)
+                 + f" | {summ[g]['total'][0.002]} / {summ[g]['total'][0.005]} / {summ[g]['total'][0.010]} | {dec} | {'是' if summ[g]['pass'] else '否'} | "
+                 + f"{sum(x['dev0'] > 0.005 for x in G[g])} | {1000 * max(x['dev0'] for x in G[g]):.4f} |")
+    data["summary"] = summ
+
+    def pair_list(a, b):
+        imp, deg = [], []
+        for k in keys:
+            fa, fb = F(K[a][k]), F(K[b][k])
+            if fa == fb:
+                continue
+            xa, xb = K[a][k], K[b][k]
+            item = (f"{SHORT[text_of[k]]} {k[1]}：终态 {int(xa['success'])}→{int(xb['success'])}，D_p {1000 * xa['D']['15'][0]:.1f}→"
+                    f"{1000 * xb['D']['15'][0]:.1f} 毫米，D_R {np.degrees(xa['D']['15'][1]):.1f}→{np.degrees(xb['D']['15'][1]):.1f} 度")
+            (imp if fb else deg).append(item)
+        return imp, deg, mcnemar_exact(len(deg), len(imp))
+    for a, b in (("C", "E"), ("D", "F"), ("E", "F")):
+        imp, deg, pval = pair_list(a, b)
+        data[f"pair {a}{b}"] = {"improved": imp, "degraded": deg, "p": pval}
+        L.append(f"\n**{a} → {b}**：改善（{b} 才忠实）{len(imp)}，退化（只有 {a} 忠实）{len(deg)}，McNemar p = {pval:.3g}（诊断用）")
+        for t in INSTRUCTIONS:
+            L.append(f"- {SHORT[t]}：改善 {sum(x.startswith(SHORT[t] + ' ') for x in imp)}、退化 {sum(x.startswith(SHORT[t] + ' ') for x in deg)}")
+        if imp:
+            L.append("  - 改善：" + "；".join(imp))
+        if deg:
+            L.append("  - 退化：" + "；".join(deg))
+
+    # ---------------- 2. 隐藏状态（E、F） ----------------
+    L.append("\n## 2. 隐藏状态（E、F 两组；只记录，不修）\n")
+    labels = ("rebuilt", "injected_before_forward", "after_first_forward", "after_sync", "before_first_close", "two_finger_contact")
+    L.append("| 组 | 时刻 | 来源数 | 仿真时间（中位） | ‖qacc_warmstart‖ 中位 [最小, 最大] | 求解器迭代（岛 0，中位） | 夹爪 current_action（出现的值） | 夹爪 ctrl（中位） |")
+    L.append("|---|---|---|---|---|---|---|---|")
+    hid = {}
+    for g in "EF":
+        for lab in labels:
+            sn = [y for x in G[g] for y in x.get("snapshots", []) if y["label"] == lab]
+            if not sn:
+                L.append(f"| {g} | {lab} | 0 | — | — | — | — | — |")
+                continue
+            wn = np.array([y["warmstart_norm"] for y in sn])
+            ga = sorted({tuple(float(v) for v in np.round(y["gripper_current_action"], 4)) for y in sn if y.get("gripper_current_action") is not None})
+            gc = np.median([y["ctrl"][7:9] for y in sn], axis=0)
+            hid[f"{g} {lab}"] = {"n": len(sn), "warmstart_median": float(np.median(wn)), "gripper_current_action": [list(v) for v in ga]}
+            L.append(f"| {g} | {lab} | {len(sn)} | {np.median([y['time'] for y in sn]):.3f} | {np.median(wn):.3g} [{wn.min():.3g}, {wn.max():.3g}] | "
+                     f"{np.median([y['solver_niter'][0] for y in sn]):.0f} | {ga[:4]}{'……' if len(ga) > 4 else ''} | {np.round(gc, 4).tolist()} |")
+    ij = {tuple(float(v) for v in np.round(y["osc_initial_joint"], 6)) for g in "EF" for x in G[g] for y in x.get("snapshots", []) if y.get("osc_initial_joint")}
+    L.append(f"\n- OSC 的 initial_joint：所有来源、所有时刻只有 {len(ij)} 种取值：{[list(v) for v in list(ij)[:2]]}（机器人的初始关节构型，来自环境配置，不随源示教变化）。")
+    ctrl0 = []
+    for g in "EF":
+        for x in G[g]:
+            z = np.load(d / "traces" / g / f"{x['task']}__{x['demo']}.npz")
+            ctrl0.append(z["ctrl_step0"][:, 7:9])
+    c0 = np.array(ctrl0)
+    L.append(f"- 第一步实际执行的夹爪控制量（ctrl[7:9]）：第 0 个子步 中位 {np.round(np.median(c0[:, 0], axis=0), 4).tolist()}，"
+             f"第 24 个子步 中位 {np.round(np.median(c0[:, -1], axis=0), 4).tolist()}；全开是 [0.04, −0.04]。")
+    gy = [y["osc_goal_ori"] for g in "EF" for x in G[g] for y in x.get("snapshots", []) if y["label"] == "after_sync"]
+    L.append(f"- 同步之后 OSC 的目标朝向由 reset_goal 设成 update(force=True) 刚读到的实际朝向（robosuite osc.py 的实现；快照只记了目标朝向，{len(gy)} 个）。")
+    data["hidden"] = hid
+
+    # ---------------- 3. 绝对目标的旋转增量（B、D） ----------------
+    L.append("\n## 3. 绝对目标相对当时朝向的旋转增量（B、D 组；按 OSC 的旋转缩放 0.5 弧度折算）\n")
+    for g in "BD":
+        amax, n_over, src_over, n_zero, n_steps = 0.0, 0, 0, 0, 0
+        for x in G[g]:
+            z = np.load(d / "traces" / g / f"{x['task']}__{x['demo']}.npz")
+            Rg, Rc = z["goal_ori"], z["tcp_mat"].reshape(-1, 3, 3)
+            a = np.array([log_so3(Rg[t] @ Rc[t].T) / 0.5 for t in range(len(Rg))])
+            m = np.abs(a).max(axis=1)
+            amax = max(amax, float(m.max()))
+            n_over += int((m > 1).sum())
+            src_over += int((m > 1).any())
+            n_zero += int(np.all(a == 0, axis=1).sum())
+            n_steps += len(a)
+        L.append(f"- {g}：{n_steps} 步，最大分量 {amax:.3f}；超过增量模式表达范围（任一分量 > 1）{n_over} 步、{src_over} 个来源；零旋转增量 {n_zero} 步。")
+
+    # ---------------- 4. P2.6-B 第一次分叉（#1） ----------------
+    L.append("\n## 4. P2.6-B 第一次分叉（#1）\n")
+    k1 = [k for k in keys if text_of[k] == I1]
+    drift = [k for k in k1 if any(K[g][k]["success"] and not F(K[g][k]) for g in groups)]
+    for dm in ("demo_23", "demo_30"):
+        k = next(k for k in k1 if k[1] == dm)
+        if k not in drift:
+            drift.append(k)
+    ctl_pool = sorted(k for k in k1 if all(F(K[g][k]) for g in groups))
+    ctl = [ctl_pool[i] for i in sorted(np.random.default_rng(0).choice(len(ctl_pool), 5, replace=False))]
+    L.append(f"来源：#1 中在 A~F 任一组成功但漂移超限的 {len(drift)} 条（含 demo_23、demo_30）+ 所有组都忠实的对照 5 条（种子 0 抽取：{[k[1] for k in ctl]}）。"
+             "量与阈值：物体位置 / 朝向、物体在 TCP 系下的位置 / 朝向（2 毫米 / 2°）、物体角速度（0.5 rad/s）、两指的接触状态。步号相对 t_c。\n")
+    C = quat_to_mat(TCP_OFFSET_QUAT)
+    i_obj = OBJECTS.index("akita_black_bowl_1")
+    rp = Replayer(task_id_by_name(k1[0][0]))
+    rec_cls = None
+    rows_b, in_window = [], []
+    L.append("| 来源 | 各组结局（F / 漂移 / 失败） | 两指首次接触（左 / 右，相对 t_c，F 组） | 实际离桌（F 组，相对 t_c） | 组间第一次分开（组对，步，量） | 与原始示教第一次分开（F 组：步，量） | D_p（按源 t_lift / 按自身离桌，F 组，毫米） |")
+    L.append("|---|---|---|---|---|---|---|")
+    for k in drift + ctl:
+        s0 = K["F"][k]
+        tc, tl = s0["t_c"], s0["t_lift"]
+        outc = {g: ("F" if F(K[g][k]) else ("漂移" if K[g][k]["success"] else "失败")) for g in groups}
+        ser, zs = {}, {}
+        for g in groups:
+            z = np.load(d / "traces" / g / f"{k[0]}__{k[1]}.npz")
+            zs[g], ser[g] = z, trace_series(z, i_obj)
+        # 组间：结局不同（忠实 vs 漂移）的组对
+        pairs = []
+        for i, a in enumerate(groups):
+            for b in groups[i + 1:]:
+                if {outc[a], outc[b]} == {"F", "漂移"}:
+                    fd = first_divergence(ser[a], ser[b])
+                    if fd:
+                        q = min(fd, key=fd.get)
+                        pairs.append((fd[q] - tc, f"{a}{b}", q))
+        pairs.sort()
+        # 与原始示教：提取文件的状态帧 + 逐帧设状态读两指接触
+        ext = source_extracted(*k)
+        states, mf = source_raw(*k)
+        T = s0["T"]
+        R_o = np.stack([quat_to_mat(q) for q in ext["obj_quat"][:T, i_obj]])
+        R_e = np.stack([quat_to_mat(q) @ C for q in ext["eef_quat"][:T]])
+        p_o = ext["obj_pos"][:T, i_obj]
+        rp.scene.use_demo_fixtures(mf)
+        if rec_cls is None:
+            rp.scene.reset(states[0], seed=0, settle=0)
+            rec_cls = rp.scene.substeps.classes
+            dof = rp.scene.physics._free_joint("akita_black_bowl_1")[1]
+            nq = rp.scene.physics.model.nq
+        fl, fr, ob = rec_cls.index("finger_l"), rec_cls.index("finger_r"), rec_cls.index("akita_black_bowl_1")
+        cl, cr = np.zeros(T, bool), np.zeros(T, bool)
+        for t in range(T):
+            rp.scene.set_state(states[t])
+            cc, _ = rp.scene.substeps.snapshot()
+            cl[t] = bool((((cc[:, 0] == fl) & (cc[:, 1] == ob)) | ((cc[:, 1] == fl) & (cc[:, 0] == ob))).any())
+            cr[t] = bool((((cc[:, 0] == fr) & (cc[:, 1] == ob)) | ((cc[:, 1] == fr) & (cc[:, 0] == ob))).any())
+        w_o = np.array([np.linalg.norm(R_o[t] @ states[t][1 + nq + dof + 3:1 + nq + dof + 6]) for t in range(T)])
+        orig = {"p_o": p_o, "R_o": R_o, "p_eo": np.einsum("tji,tj->ti", R_e, p_o - ext["eef_pos"][:T]),
+                "R_eo": np.einsum("tji,tjk->tik", R_e, R_o), "w": w_o, "cl0": cl, "cr0": cr}
+        fo = first_divergence(ser["F"], orig, contact="20")
+        qo = min(fo, key=fo.get) if fo else None
+        zF = zs["F"]
+        li = np.where(zF["sub_left"])[0]
+        ri = np.where(zF["sub_right"])[0]
+        st, sb = zF["sub_step"], zF["sub_index"]
+        fc = lambda idx: None if not len(idx) else round(float(st[idx[0]] + sb[idx[0]] / 25 - tc), 2)
+        z_o = ser["F"]["p_o"][:, 2]
+        own = next((t for t in range(len(z_o)) if z_o[t] >= z_o[0] + 0.02), None)
+        d_own = stability(ser["F"]["p_eo"], ser["F"]["R_eo"], own, min(15, len(z_o) - own)) if own is not None else (float("nan"), float("nan"))
+        div_step = pairs[0][0] if pairs else (fo[qo] - tc if qo else None)
+        first_contact = min([v for v in (fc(li), fc(ri)) if v is not None], default=None)
+        lift_rel = None if own is None else own - tc
+        if k in drift and div_step is not None and first_contact is not None and lift_rel is not None:
+            in_window.append(first_contact - 1 <= div_step <= lift_rel)
+        rows_b.append({"demo": k[1], "outcomes": outc, "pairs": pairs[:3], "orig_div": None if qo is None else (fo[qo] - tc, qo),
+                       "first_contact": (fc(li), fc(ri)), "lift_own": lift_rel, "lift_src": tl - tc, "D_src": s0["D"]["15"][0], "D_own": d_own[0],
+                       "control": k in ctl})
+        L.append(f"| {k[1]}{'（对照）' if k in ctl else ''} | {' '.join(f'{g}:{outc[g]}' for g in groups)} | {fc(li)} / {fc(ri)} | {lift_rel}（源 {tl - tc}） | "
+                 + ("；".join(f"{p} 第 {t} 步 {q}" for t, p, q in pairs[:3]) or "结局都相同") + " | "
+                 + ("—" if qo is None else f"第 {fo[qo] - tc} 步 {qo}") + f" | {1000 * s0['D']['15'][0]:.1f} / {1000 * d_own[0]:.1f} |")
+    rp.close()
+    data["divergence"] = rows_b
+    L.append(f"\n- 分叉（组间有不同结局时取最早的组对，否则取 F 组与原始示教）落在\"手指接触建立 → 实际抬升\"之间的来源："
+             f"{sum(in_window)}/{len(in_window)}（只算漂移来源；区间 = [第一次手指接触 − 1 步, F 组实际离桌]）。")
+
+    # ---------------- 5. #7 终态失败的分类 ----------------
+    L.append("\n## 5. #7 终态失败的分类（C、D、E、F）\n")
+    k7 = [k for k in keys if text_of[k] == I7]
+    goal7 = next(x["goal"] for x in instruction_specs() if x["text"] == I7)
+    rp = Replayer(task_id_by_name(k7[0][0]))
+    i7 = OBJECTS.index("cream_cheese_1")
+    cls7 = {}
+    for g in "CDEF":
+        for k in k7:
+            x = K[g][k]
+            if x["success"]:
+                continue
+            z = np.load(d / "traces" / g / f"{k[0]}__{k[1]}.npz")
+            zo = z["obj_pos"][:, i7, 2]
+            tr = x["t_r"]
+            lifted = np.where(zo >= zo[0] + 0.02)[0]
+            if not len(lifted):
+                c = "没抓起"
+            else:
+                tl = int(lifted[0])
+                ser = trace_series(z, i7)
+                rel = np.linalg.norm(ser["p_eo"][tl:tr] - ser["p_eo"][tl], axis=1)
+                if len(rel) and (rel.max() > 0.03 or (zo[tl:tr] < zo[0] + 0.01).any()):
+                    c = "搬运中掉落"
+                else:
+                    _, mf = source_raw(*k)
+                    rp.scene.use_demo_fixtures(mf)
+                    ever = False
+                    for t in range(tr, len(z["flats"])):
+                        rp.scene.set_state(z["flats"][t])
+                        if rp.scene.check(goal7):
+                            ever = True
+                            break
+                    c = "进碗后又掉出" if ever else "放到碗外"
+            cls7.setdefault(g, {}).setdefault(c, []).append(k[1])
+    rp.close()
+    L.append("| 组 | 失败数 | 没抓起 | 搬运中掉落 | 放到碗外 | 进碗后又掉出 |")
+    L.append("|---|---|---|---|---|---|")
+    for g in "CDEF":
+        c = cls7.get(g, {})
+        L.append(f"| {g} | {sum(len(v) for v in c.values())} | " + " | ".join(
+            f"{len(c.get(n, []))}{'（' + '、'.join(c[n]) + '）' if c.get(n) else ''}" for n in ("没抓起", "搬运中掉落", "放到碗外", "进碗后又掉出")) + " |")
+    data["fail7"] = cls7
+
+    # ---------------- 6. H1 ----------------
+    h1 = json.load(open(d / "h1_params.json"))
+    L.append("\n## 6. H1 版本与模型参数（只读；完整的表在 h1_params.json）\n")
+    v = h1["versions"]
+    L.append(f"- 版本：原始文件只有 tag = libero-v1，env_args 里没有版本字段 → **录制时的 robosuite / MuJoCo 版本未知**。"
+             f"third_party 里 LIBERO 的 requirements.txt 写的是 {v['third_party LIBERO requirements']}（间接证据），没有写 MuJoCo；"
+             f"robosuite 声明的依赖是 {v['robosuite 声明的依赖']}。当前环境：robosuite {v['robosuite']}、MuJoCo {v['mujoco']}。")
+    o, osrc = h1["option"], h1["option_source"]
+    L.append("- 仿真选项：" + "，".join(f"{k} = {o[k]}（{osrc[k]}）" for k in o) + "。solver 2 = Newton，cone 1 = elliptic，integrator 0 = Euler。")
+    L.append("\n| 刚体 | 质量（千克） | 碰撞几何体数 | friction | solref | solimp | condim | 来源（friction / solref / solimp / condim） |")
+    L.append("|---|---|---|---|---|---|---|---|")
+    for b in h1["bodies"]:
+        if not b["geoms"] and not b["joints"]:
+            continue
+        g0 = b["geoms"][0] if b["geoms"] else None
+        uniq = lambda key: sorted({tuple(float(v) for v in np.round(gg["values"][key], 6)) if isinstance(gg["values"][key], list) else gg["values"][key] for gg in b["geoms"]})
+        if g0:
+            srcs = " / ".join("、".join(sorted({gg["source"][a] for gg in b["geoms"]})) for a in ("friction", "solref", "solimp", "condim"))
+            L.append(f"| {b['body']} | {b['mass']:.4g} | {len(b['geoms'])} | {uniq('friction')} | {uniq('solref')} | {uniq('solimp')} | {uniq('condim')} | {srcs} |")
+    L.append("\n| 关节 | damping | armature | frictionloss | 来源 |")
+    L.append("|---|---|---|---|---|")
+    for b in h1["bodies"]:
+        for j in b["joints"]:
+            L.append(f"| {j['name']} | {j['values']['damping']:g} | {j['values']['armature']:g} | {j['values']['frictionloss']:g} | "
+                     + "，".join(f"{a} {j['source'][a]}" for a in ("damping", "armature", "frictionloss")) + " |")
+    for a in h1["gripper_actuators"]:
+        L.append(f"- 夹爪执行器 {a['name']}（{a['tag']}）：gain {a['gainprm']}、bias {a['biasprm']}、ctrlrange {a['ctrlrange']}、forcerange {a['forcerange']}（XML 显式：{sorted(a['xml_attrs'])}）")
+
+    # ---------------- 7. H2 ----------------
+    L.append("\n## 7. H2 微扰敏感性（F 组为基准；每条来源 5 次，被操作物体水平挪 0.1 毫米，方向 = 随机初始角 + 五等分）\n")
+    H = []
+    for f in sorted(d.glob("h2_part*of*.json")):
+        H += json.load(open(f))["sources"]
+    H.sort(key=lambda r: r["index"])
+    data["h2_n"] = len(H)
+    L.append(f"- 共 {len(H)} 条来源、{sum(len(r['pert']) for r in H)} 次重放；初始接触关系被扰动改变的重放 {sum(p['contacts_changed'] for r in H for p in r['pert'])} 次。")
+    L.append("\n| 范围 | N | 未扰动 F | F̄_pert | S_any | S_flip | 忠实→不忠实 | 不忠实→忠实 | 其中终态翻转 / 稳定性翻转 | R_p 中位（毫米） |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|")
+    h2s = {}
+    for scope, ts in [(SHORT[t], [t]) for t in INSTRUCTIONS] + [("合并", list(INSTRUCTIONS))]:
+        rs = [r for r in H if r["text"] in ts]
+        N = len(rs)
+        f0 = [F(K["F"][(r["task"], r["demo"])]) for r in rs]
+        fj = [[bool(p["F"]) for p in r["pert"]] for r in rs]
+        s0 = [K["F"][(r["task"], r["demo"])]["success"] for r in rs]
+        sj = [[p["success"] for p in r["pert"]] for r in rs]
+        s_any = np.mean([any(x != a for x in b) for a, b in zip(f0, fj)])
+        s_flip = np.mean([x != a for a, b in zip(f0, fj) for x in b])
+        fbar = np.mean([x for b in fj for x in b])
+        down = sum(a and not x for a, b in zip(f0, fj) for x in b)
+        up = sum((not a) and x for a, b in zip(f0, fj) for x in b)
+        term = stab = 0                                             # F 翻转里：终态也翻转的 / 终态没变（只是漂移变了）的
+        for a, b, a2, b2 in zip(f0, fj, s0, sj):
+            for x, y in zip(b, b2):
+                if x != a:
+                    if y != a2:
+                        term += 1
+                    else:
+                        stab += 1
+        Rp = [max(p["D15"][0] for p in r["pert"] + [{"D15": K["F"][(r["task"], r["demo"])]["D"]["15"]}])
+              - min(p["D15"][0] for p in r["pert"] + [{"D15": K["F"][(r["task"], r["demo"])]["D"]["15"]}]) for r in rs]
+        h2s[scope] = {"N": N, "F0": float(np.mean(f0)), "Fbar": float(fbar), "S_any": float(s_any), "S_flip": float(s_flip),
+                      "down": down, "up": up, "terminal": term, "stability": stab, "Rp_median": float(np.median(Rp))}
+        L.append(f"| {scope} | {N} | {np.mean(f0):.1%} | {fbar:.1%} | {s_any:.1%} | {s_flip:.1%} | {down} | {up} | {term} / {stab} | {1000 * np.median(Rp):.2f} |")
+    data["h2"] = h2s
+    big = []
+    for r in H:
+        k = (r["task"], r["demo"])
+        d0 = K["F"][k]["D"]["15"]
+        dp = [p["D15"][0] for p in r["pert"]]
+        dr = [p["D15"][1] for p in r["pert"]]
+        Rp_, Mp = max(dp + [d0[0]]) - min(dp + [d0[0]]), max(abs(x - d0[0]) for x in dp)
+        RR, MR = max(dr + [d0[1]]) - min(dr + [d0[1]]), max(abs(x - d0[1]) for x in dr)
+        if Rp_ > 0.01 or Mp > 0.01:
+            big.append(f"{SHORT[r['text']]} {r['demo']}：R_p {1000 * Rp_:.1f}、M_p {1000 * Mp:.1f} 毫米，R_R {np.degrees(RR):.1f}、M_R {np.degrees(MR):.1f} 度")
+    L.append("\n- R_p > 10 毫米或 M_p > 10 毫米的来源（只作描述；R = 6 次重放（含未扰动）的极差，M = 5 次扰动相对未扰动的最大偏差）："
+             + ("；".join(big) if big else "无"))
+
+    # ---------------- 8. 预测对照 ----------------
+    L.append("\n## 8. 预测对照\n")
+    dE, dF = max(x["dev0"] for x in G["E"]), max(x["dev0"] for x in G["F"])
+    up_any = summ["E"]["total"][0.005] > summ["C"]["total"][0.005] or summ["F"]["total"][0.005] > summ["D"]["total"][0.005]
+    slip = {dm: {g: not F(K[g][next(k for k in k1 if k[1] == dm)]) for g in groups} for dm in ("demo_23", "demo_30")}
+    L.append(f"- E、F 第 0 步偏差接近数值精度：E 最大 {1000 * dE:.2e} 毫米，F 最大 {1000 * dF:.2e} 毫米。")
+    L.append(f"- 取消保持后至少一组 F 合计提高：C {summ['C']['total'][0.005]} → E {summ['E']['total'][0.005]}，D {summ['D']['total'][0.005]} → F {summ['F']['total'][0.005]}："
+             f"{'是' if up_any else '否'}；两组都达标：{'是' if summ['E']['pass'] and summ['F']['pass'] else '否'}。")
+    L.append(f"- demo_23、demo_30 在 E、F 里仍不忠实：demo_23 E {slip['demo_23']['E']}、F {slip['demo_23']['F']}；demo_30 E {slip['demo_30']['E']}、F {slip['demo_30']['F']}。")
+    L.append(f"- #1 的分叉落在\"手指接触建立 → 实际抬升\"之间：{sum(in_window)}/{len(in_window)}。")
+    L.append(f"- S_any：#1 {h2s['#1']['S_any']:.1%}，合并 {h2s['合并']['S_any']:.1%}（警戒线 20%）。")
+    L.append(f"- F̄_pert 与未扰动 F 的差：合并 {100 * (h2s['合并']['Fbar'] - h2s['合并']['F0']):+.1f} 个百分点；"
+             + "，".join(f"{SHORT[t]} {100 * (h2s[SHORT[t]]['Fbar'] - h2s[SHORT[t]]['F0']):+.1f}" for t in INSTRUCTIONS) + "。")
+    L.append(f"- #1 抓取漂移对微扰的敏感性高于 #7：稳定性翻转 #1 {h2s['#1']['stability']}、#7 {h2s['#7']['stability']}；R_p 中位 #1 {1000 * h2s['#1']['Rp_median']:.2f}、#7 {1000 * h2s['#7']['Rp_median']:.2f} 毫米。")
+
+    # ---------------- 9. 出口 ----------------
+    L.append("\n## 9. 出口 A / B 目前满足到哪一步\n")
+    passing = [g for g in groups if summ[g]["pass"]]
+    L.append(f"- 出口 A（同一个统一配置三条指令都达到 80%）：{'满足：' + '、'.join(passing) if passing else '不满足——A~F 六种配置都没有三条同时达标'}。")
+    L.append("- 出口 B：(a) P2.6-A、B、H1、H2 已完成，C 还没做 → 不满足；(b) 有证据提示异常的隐藏状态 / 初始化因素里，完全同步（A→C、B→D）与额外保持（C→E、D→F）"
+             "做过单因素对照，夹爪的 current_action、qacc_warmstart 还没做 → 不满足；(c) 还没有确认有效的修复；(d) 目前测过的配置都不达标；(e) 待 C 与单因素对照之后判断。")
+    write(d, L, data)
+
+
+def cmd_p26(args):
+    if args.report:
+        return p26_report(args)
+    if args.h1:
+        return p26_h1(args)
+    if args.h2:
+        return p26_h2(args)
+    assert args.group in GROUPS, "p26 要给 --group A~F、--h1、--h2 或 --report"
+    return run_group(args.group, OUT / "p26", args.force, trace=True)
+
+
 def cmd_p25(args):
     if args.report:
         return p25_report(args)
@@ -754,12 +1442,16 @@ def cmd_p25(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p4"))
+    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p4"))
     ap.add_argument("--force", action="store_true")                 # 覆盖已有报告（只在核对代码时用）
     ap.add_argument("--group", default=None)                        # p25：A / B / C / D
-    ap.add_argument("--report", action="store_true")                # p25：合并四组、出报告
+    ap.add_argument("--report", action="store_true")                # p25 / p26：合并、出报告
+    ap.add_argument("--h1", action="store_true")                    # p26：版本与模型参数
+    ap.add_argument("--h2", action="store_true")                    # p26：微扰敏感性
+    ap.add_argument("--part", type=int, default=0)                  # p26 --h2：第几份（0 起）
+    ap.add_argument("--nparts", type=int, default=1)                # p26 --h2：分成几份并行
     args = ap.parse_args()
-    {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
+    {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25, "p26": cmd_p26}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
 
 
 if __name__ == "__main__":

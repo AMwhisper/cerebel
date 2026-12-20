@@ -79,5 +79,29 @@ def test_absolute_hold_keeps_eef():
     sc.close()
 
 
+def test_detail_and_probe_do_not_change_trajectory():
+    """记录器的 detail、probe、forces 都打开（包了 set_state_from_flattened、forward），轨迹仍逐位相同；快照在预期的时刻。"""
+    def go(on):
+        sc = LiberoGoalScene(TASK, control="absolute", substeps=True)
+        if on:
+            sc.substeps.detail = sc.substeps.probe = "cream_cheese_1"
+            sc.substeps.forces = True
+        st = sc.reset(seed=6004, settle=0)
+        digs = [state_digest(st)]
+        for a in ACTS:
+            p = sc.state()["eef_pos"] - np.array(sc.state_spec.base_pos) + 0.02 * a[:3]
+            digs.append(state_digest(sc.step(np.r_[p, log_so3(quat_to_mat(sc.state()["eef_quat"])), a[6]])))
+        snaps = [x["label"] for x in sc.substeps.snapshots]
+        rec = sc.substeps.arrays()
+        sc.close()
+        return digs, snaps, rec
+    off, _, _ = go(False)
+    on, snaps, rec = go(True)
+    assert off == on
+    assert snaps[:3] == ["rebuilt", "injected_before_forward", "after_first_forward"]
+    n = 25 * len(ACTS)
+    assert rec["finger_qpos"].shape == (n, 2) and rec["obj_qvel"].shape == (n, 4, 6) and rec["ctrl"].shape[0] == n
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))
