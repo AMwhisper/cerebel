@@ -12,7 +12,8 @@
 所以开不开记录器，轨迹逐位相同（golden 与绝对模式短运行核对过）。
 
 接触按所属刚体归类（CLASSES）：
-  arm        机械臂的其他刚体：robot0_* 连杆、手部、gripper0 的手掌（right_gripper、eef）、底座 mount0_*
+  arm        机械臂：robot0_* 连杆（含 robot0_right_hand 法兰）、底座 mount0_*
+  palm       夹爪的手掌：gripper0_right_gripper（hand_collision 所在的刚体）、gripper0_eef；与两指合起来就是夹爪
   finger_l   左指：gripper0_leftfinger、gripper0_finger_joint1_tip
   finger_r   右指：gripper0_rightfinger、gripper0_finger_joint2_tip
   物体名     akita_black_bowl_1、cream_cheese_1、wine_bottle_1、plate_1（按根刚体）
@@ -26,7 +27,8 @@ import numpy as np
 ROBOT_ROOT = "robot0_base"
 FINGERS = {"finger_l": ("gripper0_leftfinger", "gripper0_finger_joint1_tip"),
            "finger_r": ("gripper0_rightfinger", "gripper0_finger_joint2_tip")}
-ROBOT_CLASSES = ("arm", "finger_l", "finger_r")
+PALM = ("gripper0_right_gripper", "gripper0_eef")
+ROBOT_CLASSES = ("arm", "palm", "finger_l", "finger_r")
 KINDS = ("reset", "step", "hold")                                   # 记录发生在哪种 env.step 里
 SUBSTEP_ENV = "CEREBEL_SUBSTEPS"                                    # 设成非空：所有场景都开记录器（核对用）
 
@@ -54,6 +56,8 @@ class SubstepRecorder:
         for n, r in zip(names, root):
             if n in finger:
                 cls.append(finger[n])
+            elif n in PALM:
+                cls.append("palm")
             elif r == ROBOT_ROOT:
                 cls.append("arm")
             elif r in by_root:
@@ -62,7 +66,7 @@ class SubstepRecorder:
                 cls.append("table")
             else:
                 cls.append("world")
-        self.classes = tuple(dict.fromkeys(("arm", "finger_l", "finger_r", *self.objects, *self.fixtures, "table", "world")))
+        self.classes = tuple(dict.fromkeys((*ROBOT_CLASSES, *self.objects, *self.fixtures, "table", "world")))
         cid = {c: i for i, c in enumerate(self.classes)}
         self._body_class = np.array([cid[c] for c in cls])
         self._geom_body = np.array(m.geom_bodyid)
@@ -109,6 +113,16 @@ class SubstepRecorder:
             self._c_sub.append(np.full(len(dist), n, dtype=np.int64))
             self._c_body.append(np.stack([self._geom_body[g1], self._geom_body[g2]], axis=1))
             self._c_dist.append(dist)
+
+    def snapshot(self):
+        """当前 sim.data 里的接触（不记录、不推进）→ (contact_class [M, 2], 穿透深度 [M])。用于逐帧设状态的源示教。"""
+        d = self.sim.data
+        if not d.ncon:
+            return np.zeros((0, 2), np.int64), np.zeros(0)
+        con = d._data.contact
+        g1, g2 = np.asarray(con.geom1), np.asarray(con.geom2)
+        body = np.stack([self._geom_body[g1], self._geom_body[g2]], axis=1)
+        return self._body_class[body], np.maximum(0.0, -np.array(con.dist, dtype=np.float64))
 
     def arrays(self):
         """整理成数组：

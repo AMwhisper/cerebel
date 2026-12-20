@@ -24,7 +24,8 @@ MANIPULATED = {"put the bowl on the stove": "akita_black_bowl_1",          # 被
 
 def load_sources(n_val_demos=2, split_seed=42, cfg=None):
     """训练示教里三条指令的来源 → (sources 列表, 指令表, 全部训练片段)。每个来源是 dict（字段见模块说明，另有
-    task、demo、start、instr（编号）、text、obj、T、labels [T, 10]（EefTarget 标签）、z_obj [T]）。"""
+    task、demo、start、instr（编号）、text、obj、T、labels [T, 10]（EefTarget 标签）、z_obj [T]、
+    eef [T, 3]（末端位置，提取文件）、obj_p [T, 3]（被操作物体位置）。"""
     cfg = cfg or Config(action_dim=10)
     segs, instructions, _ = load_segments(cfg, "eef_target")
     train, _ = split_by_demo(segs, n_val_demos, split_seed)
@@ -43,6 +44,7 @@ def load_sources(n_val_demos=2, split_seed=42, cfg=None):
         times = window_times(lab[:, 2], ev["t_c"], t_lift, ev["t_r"])
         out.append({"task": s["task"], "demo": s["demo"], "start": 0, "instr": int(s["instr"]), "text": text, "obj": obj,
                     "T": len(lab), "labels": lab, "z_obj": z_obj, "x0": s["obs"][0, 9 * i: 9 * i + 2].astype(np.float64),
+                    "eef": s["obs"][:, 61:64].astype(np.float64), "obj_p": s["obs"][:, 9 * i: 9 * i + 3].astype(np.float64),
                     "e_tc": lab[ev["t_c"], :2].copy(), **ev, "t_lift": t_lift, **times})
     return out, instructions, train
 

@@ -1,0 +1,234 @@
+"""示教生成 v2 · 闭环重放与筛选（P2、P4；需要 LIBERO）。设计见 CLAUDE.md"示教生成 v2"。
+
+重放（Replayer）：
+  1. 设置源示教第 0 帧的扁平状态，按 model_file 恢复设施（scene.reset(..., settle=0)：不落稳）；
+  2. 平移被操作物体（z、朝向不变）；挪动有效性同 choose_displacement：挪动后只与桌面接触 → 保持 SETTLE 步落稳
+     （scene.hold，P0 修好的按控制模式保持）→ 仍只与桌面接触、高度变化 < Z_TOL、指令谓词为假；
+  3. 执行 T 步（绝对模式：命令见 demogen.labels）；子步接触记录器全程开着。
+  保存 s_0…s_T（扁平状态，T+1 个）和 T 个命令；每步之后读回控制器的目标（goal_pos、goal_ori，世界系 grip site）。
+记录器里每个策略步的第 0 个子步就是这一步开始时的状态 s_t（robosuite 刚 forward，控制器 set_goal 读的也是它），
+  所以逐步的末端（TCP = grip site）与物体位姿、增量标签的 (p_c, R_c) 都取第 0 个子步。
+
+接触类别（envs/libero/substeps.py）：arm、palm、finger_l、finger_r（机器人；夹爪 = palm + 两指），物体名、设施名、table、world（环境）。
+手指穿透：手指（finger_l / finger_r）与物体、设施、桌面、world 的接触里最大的穿透深度。机器人自身之间的接触不算。
+接触规则（只在窗口里检查，窗口外的抓取、放置接触都允许；obj = 被操作物体，support = 重放第 0 步时与它接触的非机器人类别）：
+  窗口 1：机器人与任何非机器人的接触都违规；obj 与 support 以外的接触违规。
+  窗口 2：只允许夹爪（palm、两指）↔ obj；arm ↔ obj、机器人 ↔ 其他任何非机器人、obj ↔ 夹爪以外的任何东西都违规。
+抓取稳定性（W2 = [t_lift, t_lift + L)，逐步取第 0 个子步）：
+  p_eo(t) = R_e(t)ᵀ[p_o(t) − p_e(t)]，R_eo(t) = R_e(t)ᵀR_o(t)；
+  D_p = max ‖p_eo(t) − p_eo(t_lift)‖，D_R = max arccos(clip((tr[R_eo(t_lift)ᵀR_eo(t)] − 1)/2, −1, 1))。
+"""
+import numpy as np
+
+from cerebel.actions import quat_to_mat
+from cerebel.envs.libero.specs import OBJECTS
+
+SETTLE = 10                 # 挪动之后保持落稳的步数（与 choose_displacement 相同）
+Z_TOL = 0.01                # 落稳前后被挪物体的高度变化上限（米）
+UNMOVED_TOL = 0.01          # 非目标物体全程位移上限（米）
+ROBOT = ("arm", "palm", "finger_l", "finger_r")
+GRIPPER = ("palm", "finger_l", "finger_r")
+FINGERS = ("finger_l", "finger_r")
+
+
+class Replayer:
+    """一个任务场景上的重放器（control：absolute / delta）。"""
+
+    def __init__(self, task_id, control="absolute"):
+        from cerebel.envs.libero import LiberoGoalScene
+        self.control = control
+        self.scene = LiberoGoalScene(task_id, control=control, substeps=True)
+
+    def flat(self):
+        return np.array(self.scene.physics.sim.get_state().flatten())
+
+    def setup(self, flat0, fixtures, obj, offset_xy, goal, seed=0, settle=SETTLE):
+        """第 1、2 步 → {"valid", "why", "d_A"（落稳后的实测水平偏移）, "dz", "p0"（挪动前的物体位置）, "flat0"（s_0）,
+        "contacts0"（挪动前与物体接触的刚体）}。偏移为 0（P2 的零偏移重放）时不平移，也不做挪动有效性检查（只落稳）：
+        有的源示教第 0 帧物体本来就碰着别的东西（如 #1 demo_6 的碗碰着盘子），这不是挪动造成的。"""
+        sc, ph = self.scene, self.scene.physics
+        st = sc.reset(flat0, seed=seed, fixtures=fixtures, settle=0)
+        i = OBJECTS.index(obj)
+        p0 = np.array(st["obj_pos"][i], dtype=np.float64)
+        contacts0 = sorted(ph.contacts_of(obj))
+        off = np.array([offset_xy[0], offset_xy[1], 0.0])
+        if not np.any(off):
+            st = sc.hold(settle)
+            p1 = np.array(st["obj_pos"][i], dtype=np.float64)
+            return {"valid": True, "why": None, "d_A": (p1 - p0)[:2], "dz": float(p1[2] - p0[2]), "p0": p0,
+                    "flat0": self.flat(), "contacts0": contacts0}
+        ph.translate_object(obj, off)
+        c = ph.contacts_of(obj)
+        if c != {"table"}:
+            return {"valid": False, "why": "moved:" + (",".join(sorted(c)) or "no_contact"), "d_A": None, "dz": None, "p0": p0,
+                    "contacts0": contacts0}
+        st = sc.hold(settle)
+        c = ph.contacts_of(obj)
+        p1 = np.array(st["obj_pos"][i], dtype=np.float64)
+        dz = float(p1[2] - p0[2])
+        why = None
+        if c != {"table"}:
+            why = "settled:" + (",".join(sorted(c)) or "no_contact")
+        elif abs(dz) >= Z_TOL:
+            why = f"dz={dz:.4f}"
+        elif sc.check(goal):
+            why = "goal_true"
+        return {"valid": why is None, "why": why, "d_A": (p1 - p0)[:2], "dz": dz, "p0": p0, "flat0": self.flat(),
+                "contacts0": contacts0}
+
+    def run(self, cmds):
+        """第 3 步：逐步执行命令 → {"flats" [T+1, 79], "goal_pos" [T, 3], "goal_ori" [T, 3, 3], "rec"（记录器数组）,
+        "step0"（第一个重放步在记录器里的步号）}。"""
+        sc, ph = self.scene, self.scene.physics
+        step0 = sc.substeps.step_index + 1
+        flats, gp, go = [self.flat()], [], []
+        for c in cmds:
+            sc.step(c)
+            ctrl = ph.arm_controller()
+            gp.append(np.array(ctrl.goal_pos, dtype=np.float64))
+            go.append(np.array(ctrl.goal_ori, dtype=np.float64))
+            flats.append(self.flat())
+        return {"flats": np.array(flats), "goal_pos": np.array(gp), "goal_ori": np.array(go),
+                "rec": sc.substeps.arrays(), "step0": step0}
+
+    def check(self, goal):
+        return self.scene.check(goal)
+
+    def close(self):
+        self.scene.close()
+
+
+# ======================================================================
+# 记录的整理（只用 numpy）
+# ======================================================================
+def step_rows(rec, step0, T):
+    """重放第 t 步第 0 个子步在记录里的行号 [T]，以及每个子步行属于第几个重放步（不属于重放的为 −1）。"""
+    meta = rec["meta"]
+    step = np.where(meta[:, 0] >= step0, meta[:, 0] - step0, -1)
+    rows = np.where((meta[:, 1] == 0) & (step >= 0))[0]
+    assert len(rows) == T, (len(rows), T)
+    return rows, step
+
+
+def class_ids(rec, names):
+    return [rec["classes"].index(n) for n in names if n in rec["classes"]]
+
+
+def finger_penetration(rec, mask=None):
+    """手指与非机器人的接触里最大的穿透深度 → (深度（米）, 所在子步的行号或 None)。mask：只看这些子步行。"""
+    cc, sub = rec["contact_class"], rec["contact_sub"]
+    fin, rob = class_ids(rec, FINGERS), class_ids(rec, ROBOT)
+    a_f, b_f = np.isin(cc[:, 0], fin), np.isin(cc[:, 1], fin)
+    a_r, b_r = np.isin(cc[:, 0], rob), np.isin(cc[:, 1], rob)
+    sel = (a_f & ~b_r) | (b_f & ~a_r)
+    if mask is not None:
+        sel &= mask[sub]
+    if not sel.any():
+        return 0.0, None
+    j = np.argmax(np.where(sel, rec["contact_depth"], -1.0))
+    return float(rec["contact_depth"][j]), int(sub[j])
+
+
+def source_finger_penetration(scene, states):
+    """源示教逐帧设状态（不推进物理）时手指与非机器人接触的最大穿透 → (深度（米）, 帧号)。scene 要开着子步记录器
+    （借用它的刚体 → 类别表），并已恢复示教的设施摆放。"""
+    rec = scene.substeps
+    fin = [rec.classes.index(c) for c in FINGERS]
+    rob = [rec.classes.index(c) for c in ROBOT]
+    best, at = 0.0, None
+    for t, flat in enumerate(states):
+        scene.set_state(flat)
+        cc, depth = rec.snapshot()
+        sel = (np.isin(cc[:, 0], fin) & ~np.isin(cc[:, 1], rob)) | (np.isin(cc[:, 1], fin) & ~np.isin(cc[:, 0], rob))
+        if sel.any() and depth[sel].max() > best:
+            best, at = float(depth[sel].max()), t
+    return best, at
+
+
+def support_classes(rec, row, obj):
+    """第 row 个子步时与 obj 接触的非机器人类别。"""
+    cc, sub = rec["contact_class"], rec["contact_sub"]
+    o, rob = rec["classes"].index(obj), class_ids(rec, ROBOT)
+    out = set()
+    for a, b in cc[sub == row]:
+        for x, y in ((a, b), (b, a)):
+            if x == o and y not in rob:
+                out.add(rec["classes"][y])
+    return out
+
+
+def contact_violations(rec, step, windows, obj, support):
+    """接触规则（见模块说明）。windows：[(1 或 2, a, L)]（重放步号）。返回违规列表 [(子步行号, 重放步号, 窗口, 原因)]，按时间排序。"""
+    names = rec["classes"]
+    cc, sub = rec["contact_class"], rec["contact_sub"]
+    o = names.index(obj)
+    rob, grip = set(class_ids(rec, ROBOT)), set(class_ids(rec, GRIPPER))
+    sup = {names.index(s) for s in support}
+    out = []
+    for w, a, L in windows:
+        if L <= 0:
+            continue
+        in_w = (step[sub] >= a) & (step[sub] < a + L)
+        for j in np.where(in_w)[0]:
+            x, y = int(cc[j, 0]), int(cc[j, 1])
+            if x in rob and y in rob:                                # 机器人自身之间的接触不算
+                continue
+            why = None
+            for p, q in ((x, y), (y, x)):
+                if w == 1:
+                    if p in rob:
+                        why = f"窗口1：机器人（{names[p]}）碰 {names[q]}"
+                    elif p == o and q not in sup:
+                        why = f"窗口1：被操作物体碰 {names[q]}（不是初始支撑）"
+                else:
+                    if p in rob and not (p in grip and q == o):
+                        why = f"窗口2：{names[p]} 碰 {names[q]}"
+                    elif p == o and q not in grip:
+                        why = f"窗口2：被抓物体碰 {names[q]}"
+                if why:
+                    break
+            if why:
+                out.append((int(sub[j]), int(step[sub[j]]), w, why))
+    out.sort()
+    return out
+
+
+def grasp_frames(rec, rows, obj):
+    """逐步的 (p_eo [T, 3], R_eo [T, 3, 3])：TCP（grip site）系下被操作物体的位姿（第 0 个子步）。"""
+    i = OBJECTS.index(obj)
+    p_e, R_e = rec["tcp_pos"][rows], rec["tcp_mat"][rows]
+    p_o = rec["obj_pos"][rows, i]
+    q = rec["obj_quat"][rows, i]                                     # MuJoCo 的 wxyz
+    R_o = np.stack([quat_to_mat([w[1], w[2], w[3], w[0]]) for w in q])
+    p_eo = np.einsum("tji,tj->ti", R_e, p_o - p_e)
+    R_eo = np.einsum("tji,tjk->tik", R_e, R_o)
+    return p_eo, R_eo
+
+
+def stability(p_eo, R_eo, t0, L):
+    """(D_p（米）, D_R（弧度）)：W2 = [t0, t0 + L)。"""
+    dp = np.linalg.norm(p_eo[t0:t0 + L] - p_eo[t0], axis=1).max()
+    tr = np.einsum("ij,tij->t", R_eo[t0], R_eo[t0:t0 + L])            # tr(R_eo(t0)ᵀ R_eo(t))
+    dr = np.arccos(np.clip((tr - 1) / 2, -1, 1)).max()
+    return float(dp), float(dr)
+
+
+def stability_curve(p_eo, R_eo, t0, L_max):
+    """L = 1…L_max 的 (D_p, D_R)（窗口越长越大：累计最大值）。"""
+    n = min(L_max, len(p_eo) - t0)
+    dp = np.linalg.norm(p_eo[t0:t0 + n] - p_eo[t0], axis=1)
+    tr = np.einsum("ij,tij->t", R_eo[t0], R_eo[t0:t0 + n])
+    dr = np.arccos(np.clip((tr - 1) / 2, -1, 1))
+    return np.maximum.accumulate(dp), np.maximum.accumulate(dr)
+
+
+def unmoved_displacement(rec, step, objects):
+    """重放期间（全部子步）每个物体相对重放第 0 步第 0 个子步的最大位移 {物体: 米}。"""
+    meta = rec["meta"]
+    m = step >= 0
+    first = np.where(m & (meta[:, 1] == 0))[0][0]
+    out = {}
+    for o in objects:
+        i = OBJECTS.index(o)
+        out[o] = float(np.linalg.norm(rec["obj_pos"][m, i] - rec["obj_pos"][first, i], axis=1).max())
+    return out

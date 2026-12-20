@@ -188,12 +188,199 @@ def cmd_p3(args):
     write(d, L, {"sources": rows, "window_table": table, "n7_windows": tot, "n7_multi": multi})
 
 
+# ======================================================================
+# 重放的公共部分（P2、P4）
+# ======================================================================
+L_MAX = 25                                                          # 抓取稳定性阈值校准到的最长窗口
+
+
+def load_candidates():
+    """P3 的候选来源（runs/demogen/p3/results.json 里 candidate 为真的）→ (来源列表, 指令表)。"""
+    from cerebel.demogen.sources import load_sources
+    rows = json.load(open(OUT / "p3/results.json"))["sources"]
+    cand = {(r["task"], r["demo"]) for r in rows if r["candidate"]}
+    srcs, instructions, _ = load_sources()
+    out = [s for s in srcs if (s["task"], s["demo"]) in cand]
+    assert len(out) == len(cand), (len(out), len(cand))
+    return out, instructions
+
+
+def source_raw(task, demo):
+    """原始示教的扁平状态与 model_file。"""
+    import h5py
+    with h5py.File(RAW_DIR / f"{task}_demo.hdf5", "r") as f:
+        d = f["data"][demo]
+        return d["states"][()], d.attrs["model_file"]
+
+
+def setup_source(rp, s, goal, offset_xy, seed=0):
+    """一个来源、一个请求的偏移：设第 0 帧 + 示教的设施摆放 → 平移被操作物体 → 保持落稳 → 有效性（Replayer.setup）。"""
+    states, mf = source_raw(s["task"], s["demo"])
+    return rp.setup(states[0], rp.scene.demo_fixture_placement(mf), s["obj"], offset_xy, goal, seed=seed)
+
+
+def run_source(rp, s, goal, d_A):
+    """setup_source 之后：按过渡窗口生成命令（窗口长度按实测偏移 d_A）并重放，整理记录。d_A = 0：o ≡ 0。"""
+    from cerebel.demogen.design import offset_traj, window_len
+    from cerebel.demogen.labels import commands_from_labels
+    from cerebel.demogen.replay import (contact_violations, finger_penetration, grasp_frames, step_rows,
+                                        support_classes)
+    L = window_len(d_A)
+    o, _, _ = offset_traj(s["T"], d_A, s["t_lift"], L, L)
+    cmds, lab = commands_from_labels(s["labels"], o)
+    run = rp.run(cmds)
+    rec, T = run["rec"], s["T"]
+    rows, step = step_rows(rec, run["step0"], T)
+    tw = np.array([rp.scene.target_to_world(c)[0] for c in cmds])
+    out = dict(run=run, L=L, d_A=np.asarray(d_A, dtype=np.float64), o=o, cmds=cmds, labels=lab, rows=rows, step=step,
+               success=rp.check(goal), support=support_classes(rec, rows[0], s["obj"]),
+               pen=finger_penetration(rec), readback=float(np.abs(tw - run["goal_pos"]).max()),
+               tcp=rec["tcp_pos"][rows], tcp_mat=rec["tcp_mat"][rows], obj_p=rec["obj_pos"][rows])
+    out["p_eo"], out["R_eo"] = grasp_frames(rec, rows, s["obj"])
+    out["violations"] = lambda windows: contact_violations(rec, step, windows, s["obj"], out["support"])
+    return out
+
+
+def replay_once(rp, s, goal, offset_xy, seed=0):
+    """setup_source + run_source（零偏移时不平移，o ≡ 0）。无效时只有 {"setup": ...}。"""
+    st = setup_source(rp, s, goal, offset_xy, seed)
+    if not st["valid"]:
+        return {"setup": st}
+    out = run_source(rp, s, goal, st["d_A"] if np.any(offset_xy) else np.zeros(2))
+    out["setup"] = st
+    return out
+
+
+# ======================================================================
+# P2：零偏移闭环重放
+# ======================================================================
+def cmd_p2(args):
+    from cerebel.demogen.design import window2_fits, window2_max_len
+    from cerebel.demogen.replay import Replayer, source_finger_penetration, stability_curve
+    from cerebel.demogen.sources import INSTRUCTIONS
+    from cerebel.envs.libero import instruction_specs, task_id_by_name
+
+    d = out_dir("p2", args.force)
+    srcs, instructions = load_candidates()
+    goal_of = {x["text"]: x["goal"] for x in instruction_specs()}
+    per, rp, cur = [], None, None
+    for n, s in enumerate(srcs):
+        if s["task"] != cur:
+            if rp:
+                rp.close()
+            rp, cur = Replayer(task_id_by_name(s["task"])), s["task"]
+        r = replay_once(rp, s, goal_of[s["text"]], (0.0, 0.0))
+        assert r["setup"]["valid"], (s["demo"], r["setup"]["why"])
+        L1 = min(21, s["t_near"] - 1)
+        L2 = min(21, window2_max_len(s, s["t_lift"], s["t_r"]))
+        viol = r["violations"]([(1, 0, L1), (2, s["t_lift"], L2)])
+        dp, dr = stability_curve(r["p_eo"], r["R_eo"], s["t_lift"], L_MAX)
+        eef_err = np.linalg.norm(r["tcp"] - s["eef"], axis=1)
+        states, _ = source_raw(s["task"], s["demo"])                  # 对照：源示教本身（逐帧设状态，设施已是示教的摆放）
+        src_pen = source_finger_penetration(rp.scene, states[:s["T"]])
+        per.append({"task": s["task"], "demo": s["demo"], "text": s["text"], "T": s["T"], "success": bool(r["success"]),
+                    "pen": r["pen"][0], "pen_step": int(r["step"][r["pen"][1]]) if r["pen"][1] is not None else None,
+                    "src_pen": src_pen[0], "src_pen_frame": src_pen[1],
+                    "eef_err": eef_err, "readback": r["readback"], "dp": dp, "dr": dr, "L1": L1, "L2": L2,
+                    "fits": [bool(window2_fits(s, s["t_lift"], s["t_r"], L)) for L in range(1, L_MAX + 1)],
+                    "violations": viol[:5], "n_violations": len(viol), "support": sorted(r["support"]),
+                    "contacts0": r["setup"]["contacts0"], "settle_drift": float(np.linalg.norm(r["setup"]["d_A"])),
+                    "t_lift": s["t_lift"], "t_r": s["t_r"]})
+        print(f"[{n + 1}/{len(srcs)}] {SHORT[s['text']]} {s['demo']}：成功 {r['success']}，手指最大穿透 {1000 * r['pen'][0]:.2f} 毫米，"
+              f"违规 {len(viol)}，末端差中位 {1000 * np.median(eef_err):.2f} 毫米", flush=True)
+    rp.close()
+
+    L = ["# 示教生成 v2 · P2 零偏移闭环重放（P3 的 136 条候选来源）\n",
+         "流程：源示教第 0 帧 + 示教的设施摆放 → 不平移 → 保持 10 步落稳 → 绝对模式执行 EefTarget 标签（o ≡ 0）；子步记录器全程开着。\n"]
+    stop = []
+    L.append("## 1. 谓词成功率（终态 s_T）与逐步末端位置差（实际 TCP − 源示教的末端，毫米）\n")
+    L.append("| 指令 | 成功 | 末端差 中位 / 95 分位 / 最大 | 读回 goal_pos 与下发目标的最大差 |")
+    L.append("|---|---|---|---|")
+    passed = {t: [x for x in per if x["text"] == t and x["success"]] for t in INSTRUCTIONS}
+    for t in INSTRUCTIONS:
+        xs = [x for x in per if x["text"] == t]
+        e = 1000 * np.concatenate([x["eef_err"] for x in xs])
+        rate = len(passed[t]) / len(xs)
+        if rate < 0.8:
+            stop.append(f"{SHORT[t]} 成功率 {rate:.0%} < 80%")
+        L.append(f"| {SHORT[t]} | {len(passed[t])}/{len(xs)} | {np.median(e):.2f} / {np.percentile(e, 95):.2f} / {e.max():.2f} | "
+                 f"{max(x['readback'] for x in xs):.1e} 米 |")
+    fails = [f"{SHORT[x['text']]} {x['demo']}" for x in per if not x["success"]]
+    L.append(f"\n失败的来源：{'，'.join(fails) or '无'}")
+    L.append("\n## 2. 手指穿透（每个来源全部子步的最大值；手指对物体、设施、桌面）\n")
+    L.append("| 指令 | 中位 | 95 分位 | 最大（来源，重放步） | τ_pen（通过的来源里的最大值） |")
+    L.append("|---|---|---|---|---|")
+    th = {"tau_pen": {}, "tau_p": {}, "tau_R": {}, "L_max": L_MAX, "units": "米 / 弧度"}
+    for t in INSTRUCTIONS:
+        xs = [x for x in per if x["text"] == t]
+        pen = np.array([x["pen"] for x in xs]) * 1000
+        j = int(np.argmax(pen))
+        tau = max(x["pen"] for x in passed[t])
+        th["tau_pen"][SHORT[t]] = tau
+        if pen.max() > 5:
+            stop.append(f"{SHORT[t]} 手指穿透最大 {pen.max():.2f} 毫米 > 5 毫米")
+        L.append(f"| {SHORT[t]} | {np.median(pen):.2f} | {np.percentile(pen, 95):.2f} | {pen[j]:.2f}（{xs[j]['demo']}，第 {xs[j]['pen_step']} 步） | "
+                 f"{1000 * tau:.2f} 毫米 |")
+    L.append("\n对照：源示教本身（逐帧设状态，不推进物理）的手指最大穿透（毫米）：")
+    for t in INSTRUCTIONS:
+        xs = [x for x in per if x["text"] == t]
+        sp = np.array([x["src_pen"] for x in xs]) * 1000
+        j = int(np.argmax(sp))
+        over = [f"{x['demo']}（重放 {1000 * x['pen']:.2f}，源 {1000 * x['src_pen']:.2f}）" for x in xs if x["pen"] > 0.005]
+        L.append(f"- {SHORT[t]}：中位 {np.median(sp):.2f}、95 分位 {np.percentile(sp, 95):.2f}、最大 {sp[j]:.2f}（{xs[j]['demo']}，第 {xs[j]['src_pen_frame']} 帧）；"
+                 f"重放 > 5 毫米的来源：{'，'.join(over) or '无'}")
+    L.append("\n## 3. 抓取稳定性阈值（虚拟窗口 [t_lift, t_lift + L)；只用通过、且 t_lift + L ≤ min(t_far, t_r − M) 的来源）\n")
+    L.append("每格：有效来源数，τ_p（毫米）/ τ_R（度）。中位、95 分位、产生最大值的来源见 thresholds.json。\n")
+    L.append("| L | " + " | ".join(SHORT[t] for t in INSTRUCTIONS) + " |")
+    L.append("|---|---|---|---|")
+    for Lw in range(1, L_MAX + 1):
+        cells = []
+        for t in INSTRUCTIONS:
+            v = [x for x in passed[t] if x["fits"][Lw - 1]]
+            key = f"{SHORT[t]}"
+            if not v:
+                th["tau_p"].setdefault(key, {})[Lw] = None
+                th["tau_R"].setdefault(key, {})[Lw] = None
+                cells.append("0")
+                continue
+            dp = np.array([x["dp"][Lw - 1] for x in v])
+            dr = np.array([x["dr"][Lw - 1] for x in v])
+            jp, jr = int(np.argmax(dp)), int(np.argmax(dr))
+            th["tau_p"].setdefault(key, {})[Lw] = {"tau": float(dp.max()), "n": len(v), "median": float(np.median(dp)),
+                                                   "p95": float(np.percentile(dp, 95)), "argmax": v[jp]["demo"]}
+            th["tau_R"].setdefault(key, {})[Lw] = {"tau": float(dr.max()), "n": len(v), "median": float(np.median(dr)),
+                                                   "p95": float(np.percentile(dr, 95)), "argmax": v[jr]["demo"]}
+            cells.append(f"{len(v)}，{1000 * dp.max():.2f} / {np.degrees(dr.max()):.2f}")
+        L.append(f"| {Lw} | " + " | ".join(cells) + " |")
+    L.append("\n## 4. 自洽检查：零偏移重放在各自的虚拟窗口里违反接触规则的来源数\n")
+    L.append("窗口 1 = [0, L)，窗口 2 = [t_lift, t_lift + L)；L 取 21，放不下时取能放下的最大值（窗口 2 不满足 z_e(t_peak) ≥ z_e(t_r) + h_2 时不检查）。\n")
+    L.append("| 指令 | 违规来源 / 全部 | 比例 | 违规（第一条） |")
+    L.append("|---|---|---|---|")
+    for t in INSTRUCTIONS:
+        xs = [x for x in per if x["text"] == t]
+        bad = [x for x in xs if x["n_violations"]]
+        frac = len(bad) / len(xs)
+        if frac > 0.05:
+            stop.append(f"{SHORT[t]} 自洽检查违规 {frac:.1%} > 5%")
+        L.append(f"| {SHORT[t]} | {len(bad)}/{len(xs)} | {frac:.1%} | "
+                 + "；".join(f"{x['demo']} 第 {x['violations'][0][1]} 步 {x['violations'][0][3]}" for x in bad[:6]) + " |")
+    L.append("\n窗口长度（每个来源实际用的）：" + "；".join(
+        f"{SHORT[t]} 窗口 1 {min(x['L1'] for x in per if x['text'] == t)}~{max(x['L1'] for x in per if x['text'] == t)}、"
+        f"窗口 2 {min(x['L2'] for x in per if x['text'] == t)}~{max(x['L2'] for x in per if x['text'] == t)}" for t in INSTRUCTIONS))
+    L.append("\n## 判定\n")
+    L.append("- " + ("；".join(stop) + " → 停下" if stop else "全部判据通过：成功率都 ≥ 80%，手指穿透都 ≤ 5 毫米，自洽检查违规都 ≤ 5%。"))
+    (d / "thresholds.json").write_text(json.dumps(th, ensure_ascii=False, indent=1))
+    rows = [{k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in x.items() if k != "eef_err"}
+            | {"eef_err_median": float(np.median(x["eef_err"])), "eef_err_max": float(x["eef_err"].max())} for x in per]
+    write(d, L, {"sources": rows, "stop": stop})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("stage", choices=("p1", "p3", "p2", "p4"))
     ap.add_argument("--force", action="store_true")                 # 覆盖已有报告（只在核对代码时用）
     args = ap.parse_args()
-    {"p1": cmd_p1, "p3": cmd_p3}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
+    {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
 
 
 if __name__ == "__main__":
