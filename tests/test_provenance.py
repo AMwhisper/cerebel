@@ -7,6 +7,8 @@
 它的 SHA-256 与记录一致，而且能在仓库里反向应用（git apply -R --check，说明存下的就是工作区与 HEAD 的真实差别）；
 未跟踪的文件只记路径；不是 git 仓库时不报错；environment.yml 的哈希与直接计算的一致；命令行原样记录。
 load_policy：带 / 不带 provenance 的 checkpoint 都照常加载，权重相同。
+数据版本：每个文件的哈希与直接计算的一致；划分清单原文写进运行目录、哈希就是文件字节的 SHA-256；清单与片段顺序无关，
+按 (split, task_id, 示教编号, start) 排序，训练 / 验证重叠时报错；真实数据上 528 个训练片段、22 个验证片段，每条指令 2 个验证片段。
 """
 import hashlib
 import subprocess
@@ -14,12 +16,14 @@ import sys
 import types
 from pathlib import Path
 
+import h5py
 import pytest
 import torch
 
 from cerebel.config import Config
 from cerebel.policies.loading import build_policy, load_policy, policy_action_spec
-from cerebel.provenance import DIFF_NAME, collect, log_lines
+from cerebel.data.libero_goal import MANIFEST_HEADER, LiberoGoalTokenDataset, load_segments, split_manifest
+from cerebel.provenance import DIFF_NAME, MANIFEST_NAME, collect, data_log_lines, data_provenance, log_lines
 
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
 
@@ -138,6 +142,78 @@ def test_load_real_old_checkpoint():
         pytest.skip("没有 runs/libero/names/ep0100.pt")
     _, _, _, ck = load_policy(path, "cpu")
     assert "provenance" not in ck
+
+
+def test_data_provenance(tmp_path):
+    a, b = tmp_path / "a.hdf5", tmp_path / "b.pt"
+    a.write_bytes(b"\x00\x01" * 300000)                              # 比读块大，检查分块读的哈希
+    b.write_bytes(b"emb")
+    manifest = "split\ttask_id\ndemo\t\u4e2d\n"                   # 含非 ASCII：按 UTF-8 字节算
+    out = tmp_path / "run"
+    out.mkdir()
+    d = data_provenance([("states", a), ("embeddings", b)], manifest, out)
+    assert [r["role"] for r in d["files"]] == ["states", "embeddings"]
+    for r, f in zip(d["files"], (a, b)):
+        assert r["path"] == str(f.resolve()) and r["bytes"] == f.stat().st_size
+        assert r["sha256"] == hashlib.sha256(f.read_bytes()).hexdigest()
+    assert (out / MANIFEST_NAME).read_bytes() == manifest.encode("utf-8") and d["split_manifest_file"] == MANIFEST_NAME
+    assert d["split_manifest_sha256"] == hashlib.sha256((out / MANIFEST_NAME).read_bytes()).hexdigest()
+    assert d["generation_config"] is None and d["source_demo_ids"] is None
+    lines = data_log_lines(d)
+    assert len(lines) == 4 and not any("Error" in x or "Traceback" in x for x in lines)
+    d2 = data_provenance([("states", a)], manifest)                  # 不给运行目录：不写文件
+    assert d2["split_manifest_file"] is None and d2["split_manifest_sha256"] == d["split_manifest_sha256"]
+    with pytest.raises(FileNotFoundError):
+        data_provenance([("aug", tmp_path / "missing.hdf5")], manifest)
+
+
+def fake_states(path):
+    """只有任务组和 task_id 属性的提取文件（split_manifest 只读这些）。"""
+    with h5py.File(path, "w") as f:
+        f.create_group("task_b").attrs["task_id"] = 0
+        f.create_group("task_a").attrs["task_id"] = 1
+    return Config(states_path=str(path))
+
+
+def seg(task, demo, start=0, instr=0):
+    return {"task": task, "demo": demo, "start": start, "instr": instr}
+
+
+def test_split_manifest_order(tmp_path):
+    cfg = fake_states(tmp_path / "s.hdf5")
+    instructions = ["open", "put"]
+    train = [seg("task_a", "demo_10"), seg("task_a", "demo_2", 30, 1), seg("task_a", "demo_2", 0, 0), seg("task_b", "demo_1")]
+    val = [seg("task_b", "demo_3")]
+    m = split_manifest(cfg, train, val, instructions)
+    assert split_manifest(cfg, train[::-1], val, instructions) == m              # 与片段顺序无关
+    lines = m.split("\n")
+    assert lines[0] == "\t".join(MANIFEST_HEADER) and lines[-1] == "" and m.endswith("\n")
+    assert lines[1:-1] == ["train\t0\ttask_b\tdemo_1\t0\t0\topen",        # 按 task_id、示教编号（数值）、起点排序
+                           "train\t1\ttask_a\tdemo_2\t0\t0\topen",
+                           "train\t1\ttask_a\tdemo_2\t30\t1\tput",
+                           "train\t1\ttask_a\tdemo_10\t0\t0\topen",
+                           "val\t0\ttask_b\tdemo_3\t0\t0\topen"]
+    with pytest.raises(AssertionError):                                         # 同一条示教同时在训练和验证里
+        split_manifest(cfg, train, [seg("task_a", "demo_10", 50, 1)], instructions)
+    with pytest.raises(AssertionError):                                         # 重复的片段
+        split_manifest(cfg, train + [train[0]], val, instructions)
+
+
+def test_split_manifest_real():
+    """真实数据：清单的行数、划分不重叠、每条指令 2 个验证片段；数据集报告读过的文件。没有提取文件时跳过。"""
+    cfg = Config()
+    if not Path(cfg.states_path).is_file():
+        pytest.skip("没有提取文件")
+    segments, instructions, _ = load_segments(cfg)
+    kw = dict(segments=segments, instructions=instructions)
+    tr, va = LiberoGoalTokenDataset(cfg, train=True, **kw), LiberoGoalTokenDataset(cfg, train=False, **kw)
+    rows = [x.split("\t") for x in split_manifest(cfg, tr.segments, va.segments, instructions).splitlines()[1:]]
+    assert len(rows) == 550 and sum(r[0] == "train" for r in rows) == 528
+    train_demos = {(r[1], r[3]) for r in rows if r[0] == "train"}
+    assert not train_demos & {(r[1], r[3]) for r in rows if r[0] == "val"}
+    assert sorted(int(r[5]) for r in rows if r[0] == "val") == sorted(list(range(11)) * 2)
+    assert [role for role, _ in tr.data_files()] == ["states", "embeddings"]
+    assert str(tr.data_files()[0][1]) == cfg.states_path
 
 
 if __name__ == "__main__":

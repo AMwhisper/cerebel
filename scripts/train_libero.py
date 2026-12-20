@@ -20,16 +20,19 @@
 最后一行是验证 loss 和最终权重（policy、EMA）的摘要。两个开关都不改变训练本身。
 来源信息（cerebel.provenance）：训练开始时把 git 提交号、有没有未提交改动（有就记 diff 的 SHA-256，原文另存为运行目录里的
 git_diff.patch）、environment.yml 的 SHA-256、完整命令行写进日志，并存进每个 checkpoint 的 "provenance"；不改变训练的数值。
+读完数据后再补上数据版本（provenance["data"]）：实际读取的每个数据文件（提取文件、每份变体文件、指令 / 名字向量文件）
+完整内容的 SHA-256，以及训练 / 验证划分清单（原文存为运行目录里的 split_manifest.tsv）的 SHA-256。
 """
 import argparse, hashlib, json, math, os, time                      # 标准库
 import numpy as np                                                  # 数值计算
 import torch                                                        # 张量
 from cerebel.config import Config                                   # 数据路径与时间窗口
-from cerebel.data.libero_goal import LiberoGoalTokenDataset, load_segments  # 数据集
+from cerebel.data.libero_goal import LiberoGoalTokenDataset, load_segments, split_manifest  # 数据集、划分清单
 from cerebel.obs.libero_goal import OBJECT_NAMES, SITE_NAMES      # 元素名字
 from cerebel.policies.diffusion import EMA                          # 权重的滑动平均
 from cerebel.policies.loading import build_policy, policy_action_spec   # 按超参数构建策略（评估时用同一个函数）、动作空间
 from cerebel.provenance import collect as collect_provenance, log_lines as provenance_lines   # 来源信息
+from cerebel.provenance import data_log_lines, data_provenance       # 数据版本（文件哈希、划分清单）
 
 
 def cosine_lr(step, total, warmup):                                 # 线性 warm-up，然后余弦衰减
@@ -110,6 +113,10 @@ def main():                                                         # 入口
               segments=segments, instructions=instructions)
     train_ds = LiberoGoalTokenDataset(cfg, train=True, state_noise=args.state_noise, aug_path=args.aug, **kw)  # 训练集（可加噪声、增强）
     val_ds = LiberoGoalTokenDataset(cfg, train=False, **kw)         # 验证集（不加噪声）
+    provenance["data"] = data_provenance(train_ds.data_files(),     # 数据版本：读过的文件的哈希、划分清单（原文存进输出目录）
+                                         split_manifest(cfg, train_ds.segments, val_ds.segments, instructions), args.out)
+    for line in data_log_lines(provenance["data"]):
+        print(line, flush=True)
     dl = torch.utils.data.DataLoader(train_ds, args.bs, shuffle=True, num_workers=args.workers,
                                      pin_memory=True, persistent_workers=args.workers > 0, drop_last=True)  # 训练
     vdl = torch.utils.data.DataLoader(val_ds, args.bs, shuffle=False, num_workers=min(2, args.workers))  # 验证（顺序固定）

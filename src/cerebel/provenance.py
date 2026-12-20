@@ -13,6 +13,13 @@
   command                 完整命令行：[解释器, *sys.argv]（shell 的重定向看不到）
   cwd                     运行时的当前目录（命令行里的相对路径相对它）
   started_at              开始时间（本地时间，ISO 8601）
+  data                    数据版本（data_provenance 的返回值，训练脚本在读完数据之后补上）：
+    files                   训练实际读取的每个数据文件：{"role", "path"（绝对路径）, "bytes", "sha256"（完整内容）}
+    split_manifest_sha256   训练 / 验证划分清单原文（UTF-8 字节）的 SHA-256
+    split_manifest_file     清单原文另存的文件名（在运行目录里，MANIFEST_NAME）；没给运行目录时为 None
+    generation_config       预留：示教生成的配置（生成数据进入训练时再填），现在为 None
+    source_demo_ids         预留：生成示教的来源示教，现在为 None
+    hash_seconds            算这些哈希用的时间（秒）
 旧 checkpoint 没有这些字段，load_policy 不读它们，照常加载。
 """
 import hashlib
@@ -25,6 +32,7 @@ from pathlib import Path
 
 CODE_DIR = Path(__file__).resolve().parents[2]                      # 代码所在的目录（src/cerebel/ 的上两级，即仓库根目录）
 DIFF_NAME = "git_diff.patch"                                        # 未提交改动的原文，存在运行目录里
+MANIFEST_NAME = "split_manifest.tsv"                                # 训练 / 验证划分清单的原文，存在运行目录里
 
 
 def _git(args, cwd):
@@ -40,10 +48,43 @@ def sha256_bytes(b):
     return hashlib.sha256(b).hexdigest()
 
 
+def _sha256_stream(path, chunk=1 << 20):
+    """按块读完整个文件算 SHA-256（大文件不必一次读进内存）。"""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(chunk), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
 def sha256_file(path):
     """文件的 SHA-256；文件不存在时返回 None。"""
     p = Path(path)
-    return sha256_bytes(p.read_bytes()) if p.is_file() else None
+    return _sha256_stream(p) if p.is_file() else None
+
+
+def file_record(role, path):
+    """一个实际读取的数据文件：角色、绝对路径、字节数、完整内容的 SHA-256。文件不存在就报错（它刚被读过）。"""
+    p = Path(path).resolve()
+    return {"role": role, "path": str(p), "bytes": p.stat().st_size, "sha256": _sha256_stream(p)}
+
+
+def data_provenance(files, manifest_text, out_dir=None):
+    """数据版本（字段见模块说明的 data）。
+
+    files：[(角色, 路径), ...]，训练实际读取的每个数据文件（原始数据、每份增强数据、指令 / 名字向量文件），按给定顺序。
+    manifest_text：训练 / 验证划分清单的原文（如 cerebel.data.libero_goal.split_manifest 的输出）；
+      给了 out_dir 时原文写到 out_dir/MANIFEST_NAME，哈希就是这个文件的字节的 SHA-256。
+    """
+    t0 = time.monotonic()
+    raw = manifest_text.encode("utf-8")
+    info = {"files": [file_record(role, p) for role, p in files], "split_manifest_sha256": sha256_bytes(raw),
+            "split_manifest_file": None, "generation_config": None, "source_demo_ids": None}
+    if out_dir is not None:
+        Path(out_dir, MANIFEST_NAME).write_bytes(raw)
+        info["split_manifest_file"] = MANIFEST_NAME
+    info["hash_seconds"] = round(time.monotonic() - t0, 3)
+    return info
 
 
 def collect(out_dir=None, repo=CODE_DIR, argv=None):
@@ -89,6 +130,15 @@ def log_lines(info):
     lines.append(f"  environment.yml 的 SHA-256 {info['environment_yml_sha256']}")
     lines.append(f"  命令行：{shlex.join(info['command'])}")
     lines.append(f"  当前目录：{info['cwd']}  开始时间：{info['started_at']}")
+    return lines
+
+
+def data_log_lines(data):
+    """数据版本写进训练日志的几行（data_provenance 的返回值）。"""
+    lines = [f"数据：{r['role']} {r['path']}（{r['bytes']} 字节）SHA-256 {r['sha256']}" for r in data["files"]]
+    where = f"，原文存在 {data['split_manifest_file']}" if data["split_manifest_file"] else ""
+    lines.append(f"  训练 / 验证划分清单的 SHA-256 {data['split_manifest_sha256']}{where}")
+    lines.append(f"  哈希耗时 {data['hash_seconds']:.2f} 秒")
     return lines
 
 

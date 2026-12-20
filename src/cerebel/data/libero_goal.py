@@ -200,6 +200,30 @@ def split_by_demo(segments, n_val=2, seed=42):
     return train_segs, val_segs
 
 
+MANIFEST_HEADER = ("split", "task_id", "task", "demo_id", "start", "instr", "instruction")
+
+
+def split_manifest(cfg: Config, train_segments, val_segments, instructions):
+    """训练 / 验证划分清单（制表符分隔的文本，第一行是表头 MANIFEST_HEADER）：每个片段一行。
+
+    (task_id, demo_id) 是原始示教的唯一标识（task_id 取自提取文件里每个任务组的 task_id 属性）；同时记下片段的起点帧
+    与所属的原子指令（编号与文本）。任务 3 的一条示教拆成两个片段，占两行。
+    行按 (split, task_id, 示教编号, start) 排序，与片段列表的顺序无关；换行符 \\n，最后一行也以 \\n 结尾。
+    训练脚本把原文存进运行目录，SHA-256 记进来源信息（cerebel.provenance.data_provenance）。
+    """
+    with h5py.File(cfg.states_path, "r") as f:
+        task_ids = {t: int(f[t].attrs["task_id"]) for t in f}
+    rows = [(split, task_ids[s["task"]], s["task"], s["demo"], int(s["start"]), int(s["instr"]))
+            for split, segs in (("train", train_segments), ("val", val_segments)) for s in segs]
+    rows.sort(key=lambda r: (r[0], r[1], int(r[3].split("_")[1]), r[4]))
+    assert len({r[:2] + r[3:5] for r in rows}) == len(rows), "清单里有重复的片段"
+    demos = {sp: {(r[1], r[3]) for r in rows if r[0] == sp} for sp in ("train", "val")}
+    assert not demos["train"] & demos["val"], "同一条示教同时出现在训练和验证里"
+    lines = ["\t".join(MANIFEST_HEADER)]
+    lines += ["\t".join(map(str, (*r, instructions[r[5]]))) for r in rows]
+    return "\n".join(lines) + "\n"
+
+
 def load_instruction_embeddings(instructions, path=EMBEDDINGS_PATH):
     """按指令表的顺序取出预计算的 CLIP 向量 → ([n_instr, D], 模型名)。
 
@@ -310,6 +334,8 @@ class LiberoGoalTokenDataset(Dataset):
             assert name_model == self.embedding_model, (name_model, self.embedding_model)
         self.state_noise = float(state_noise) if train else 0.0
         self.cfg = cfg
+        self.embeddings_path = embeddings_path
+        self.aug_paths = []                                    # 实际读取的变体文件（只有训练集）
 
         self.obs72 = np.concatenate([s["obs"] for s in self.segments])     # [N, 72]，所有片段首尾相接
         self.action = np.concatenate([s["action"] for s in self.segments])
@@ -319,6 +345,7 @@ class LiberoGoalTokenDataset(Dataset):
         self.var_obs72, self.var_start, self.n_variants = None, None, None
         if train and aug_path is not None:                     # 反事实变体：只用于训练集
             paths = [aug_path] if isinstance(aug_path, (str, os.PathLike)) else list(aug_path)
+            self.aug_paths = paths
             chunks, self.var_start, m = [], [[] for _ in self.segments], 0
             for p in paths:                                    # 多个文件：变体按片段合在一起，下标依次错开
                 obs72, starts = load_variants(cfg, self.segments, p, n_val_demos, seed)
@@ -328,6 +355,12 @@ class LiberoGoalTokenDataset(Dataset):
                 m += len(obs72)
             self.var_obs72 = np.concatenate(chunks)
             self.n_variants = np.array([len(v) for v in self.var_start])
+
+    def data_files(self):
+        """这个数据集实际读取的数据文件 [(角色, 路径), ...]，给 cerebel.provenance.data_provenance 算哈希：
+        提取文件（片段与变体观测都从它读；片段由外部传入时，调用方要用同一个 cfg 读）、每个变体文件、指令 / 名字向量文件。"""
+        return ([("states", self.cfg.states_path)] + [("aug", p) for p in self.aug_paths]
+                + [("embeddings", self.embeddings_path)])
 
     def stats(self):
         """归一化统计用的原始数据（只来自本划分的原片段，不含反事实变体）。

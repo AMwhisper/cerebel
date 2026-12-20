@@ -14,6 +14,7 @@
   cerebel.envs.libero  导入包不载入 LIBERO（场景按需加载），整个环境包都不依赖训练数据 cerebel.data
   cerebel.data.libero_goal  从环境的对象表取任务常量，但不载入 LIBERO
   cerebel.evaluation 的 chains / metrics / contacts / failures  不载入 LIBERO，可以离线分析已有结果
+  cerebel.evaluation.follow  位置扰动下的指标，只读 results.json：只用 numpy（不载入 torch、scipy、h5py、训练数据、环境）
 """
 import json
 import subprocess
@@ -43,6 +44,7 @@ RULES = {
     "cerebel.evaluation.metrics": SIM + ("rclpy",),
     "cerebel.evaluation.contacts": SIM + ("rclpy",),
     "cerebel.evaluation.failures": SIM + ("rclpy",),
+    "cerebel.evaluation.follow": ENV_AND_DATA + ("torch", "scipy"),
 }
 
 
