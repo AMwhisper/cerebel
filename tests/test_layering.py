@@ -15,6 +15,8 @@
   cerebel.data.libero_goal  从环境的对象表取任务常量，但不载入 LIBERO
   cerebel.evaluation 的 chains / metrics / contacts / failures  不载入 LIBERO，可以离线分析已有结果
   cerebel.evaluation.follow  位置扰动下的指标，只读 results.json：只用 numpy（不载入 torch、scipy、h5py、训练数据、环境）
+  cerebel.envs.libero.substeps  子步接触记录器：不载入 LIBERO、torch、训练数据
+  cerebel.demogen.design / stats  示教生成的冻结设计与 P1 统计：只用 numpy
 """
 import json
 import subprocess
@@ -45,6 +47,10 @@ RULES = {
     "cerebel.evaluation.contacts": SIM + ("rclpy",),
     "cerebel.evaluation.failures": SIM + ("rclpy",),
     "cerebel.evaluation.follow": ENV_AND_DATA + ("torch", "scipy"),
+    # 子步记录器只读 sim.data（由场景传入），自己不载入 LIBERO；示教生成的设计与统计只用 numpy
+    "cerebel.envs.libero.substeps": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),
+    "cerebel.demogen.design": ENV_AND_DATA + ("torch", "scipy"),
+    "cerebel.demogen.stats": ENV_AND_DATA + ("torch", "scipy"),
 }
 
 
