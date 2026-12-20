@@ -89,6 +89,7 @@ cerebel/
 │   ├── protocols.py         # 接口（只依赖 numpy）：State / StateSpec / ControlSpec、动作命令 PolicyAction / EefDelta / EefTarget、Event / Command、MiddleStatus；Scene / Planner / MiddleLayer 协议（见"分层与接口"）
 │   ├── control.py           # 控制适配层 ControlAdapter：中间层的动作命令 → 环境的控制命令；LIBERO_OSC_ACTIONS（增量动作）、EEF_TARGET_ACTIONS（基座系目标）
 │   ├── actions.py           # 动作表示的换算（只依赖 numpy）：增量 → 控制器目标（OSC_POSE 的公式）、世界系 ↔ 基座系、四元数 / 轴角 / 6D、10 维目标标签
+│   ├── provenance.py        # 训练产物的来源信息（只用标准库）：git 提交号、未提交改动的 diff 与哈希、environment.yml 的哈希、命令行
 │   ├── runtime/             # 运行时：中间层与运行循环（不依赖上层）；公开名字都从 cerebel.runtime 导入；python -m cerebel.runtime 自检
 │   │   ├── middle.py        # 中间层 Cerebel（满足 MiddleLayer：act → 动作命令、observe → 事件、status() 快照、check_first）
 │   │   ├── stall.py         # StallDetector 与停滞检测的默认参数
@@ -162,6 +163,7 @@ cerebel/
 │   ├── test_protocols.py            # LiberoGoalScene 满足 Scene 协议：规格、state() 只读、render 与旧写法逐像素相同、horizon
 │   ├── test_control.py              # 控制适配层：透传逐位不变、末端增量换算、尺度 / 夹爪换算、超出范围只统计、频率不同报错、目标位姿换算
 │   ├── test_actions.py              # 动作表示：与 robosuite 约定的公式、旋转全零沿用上一步、基座系的一般齐次变换、10 维标签
+│   ├── test_provenance.py           # 来源信息：干净 / 未暂存 / 已暂存 / 未跟踪 / 不是仓库，diff 原文能反向应用；load_policy 兼容新旧 checkpoint
 │   ├── test_config.py               # config.ROOT：默认是项目根目录，CEREBEL_ROOT 可以覆盖
 │   └── reference/ddpm_minidp.py     # mini_dp 的 DDPM 调度器，仅作对照，不改
 ├── test/                    # 探索与验证脚本（不是单元测试）
@@ -254,6 +256,7 @@ cerebel/
 
 **依赖规则**（`tests/test_layering.py` 强制：每个模块在新进程里单独导入，检查载入了哪些模块）
 - `protocols`、`control`：只依赖 numpy / typing，连 torch、scipy 都不载入。
+- `provenance`（训练产物的来源信息）：只用标准库，连 numpy 都不载入。
 - `runtime`、`upper`（含 `eyes`）、`obs`、`policies`（`loading`、`normalizer`）：可以用 torch，不载入 LIBERO / robosuite / MuJoCo / h5py / rclpy、
   训练数据 `cerebel.data`、环境 `cerebel.envs`。策略不依赖任何数据模块：归一化器是策略自己的（`policies/normalizer.py`）。
 - `runtime` 只有中间层和运行循环，不载入上层 `cerebel.upper`；写死的上层 `upper.scripted` 只依赖 protocols，连 torch 都不载入。
@@ -486,7 +489,7 @@ nohup python -u scripts/train_libero.py --out runs/libero/names_aug_objaug --obj
 - SHA-256 清单：备份目录里的 `SHA256SUMS`，全部 1056 个文件，路径相对 `runs/libero/`（`cd runs/libero && sha256sum -c <清单>` 核对）；
   清单本身的 SHA-256 为 `fbb9326005576eaf09dadbcb99a5e9bafe5d59adb109633a39a906518f5d6cba`。复制前后源目录的清单不变，
   复制后在备份处重算，1056 个逐个一致。清单是 2026-12-19 的快照：以后的评估结果还会写进这两个目录，checkpoint 不会再变。
-- 训练时的 git 提交号：checkpoint（`args` 等字段）和训练日志里都没有记录。
+- 训练时的 git 提交号：checkpoint（`args` 等字段）和训练日志里都没有记录（2026-12-19 起训练的 checkpoint 有，见下面的"来源信息"）。
 - 主要文件的 SHA-256（`latest.pt` 与 `ep0100.pt` 字节不同，都保留）：
 
   | 文件 | SHA-256 |
@@ -506,6 +509,17 @@ nohup python -u scripts/train_libero.py --out runs/libero/names_aug_objaug --obj
   `val_loss_per_instr`；开 `--object_names` 时还有 `element_names`、`name_embeddings`。
   评估时用 `cerebel.policies.loading.load_policy(路径, 设备)`：按 checkpoint 里的参数调同一个 `build_policy` 重建结构，
   再 `load_state_dict(ck["ema"])`（归一化器可直接载入）。
+- **来源信息**（`cerebel/provenance.py`，2026-12-19 起）：训练开始时写进日志（开头几行"来源：……"），并存进每个 checkpoint 的 `provenance`。
+  只用标准库、不消耗随机数，不改变训练的数值（训练冒烟逐位相同、golden 10 组逐步相同）。字段：
+  - `git_commit`：代码所在 git 仓库的 HEAD 提交号。
+  - `git_dirty`：已跟踪的文件相对 HEAD 有没有改动（已暂存 + 未暂存，即 `git diff HEAD` 非空）。
+  - `git_diff_sha256`、`git_diff_file`：有改动时，`git diff HEAD --binary` 原文（字节）的 SHA-256；原文另存为运行目录里的 `git_diff.patch`。
+  - `git_untracked`：未跟踪、也没被 `.gitignore` 忽略的文件，只记路径。新加的、还没 `git add` 的源文件不在 diff 里，要靠这一项发现。
+  - `environment_yml_sha256`：仓库里 `environment.yml`（锁文件）的 SHA-256；只说明锁文件是哪一版，不核对实际环境。
+  - `command`：完整命令行 `[解释器, *sys.argv]`（shell 的重定向看不到）；`cwd`：当时的当前目录；`started_at`：开始时间。
+  - 拿不到的项为 None（不是 git 仓库、还没有提交、没有 environment.yml）。
+  - 恢复训练时的代码：`git checkout <git_commit>`，再 `git apply <运行目录>/git_diff.patch`；`git_untracked` 里的文件内容没有记录。
+  - 旧 checkpoint 没有 `provenance`，`load_policy` 不读它，照常加载（`tests/test_provenance.py`）。Push-T 的 `train_pusht.py` 是遗留，没有加。
 - 验证 loss 按指令分别统计，固定随机种子（每个 epoch 同样的扩散噪声和步数，曲线之间可比）；
   每个 epoch 打印总体均值、11 条指令的平均值和最差 3 条（`#编号`，编号表在日志开头）。
 - **这一版没有环境评估**，验证 loss 只用来确认训练正常。
