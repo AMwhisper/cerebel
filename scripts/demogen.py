@@ -20,6 +20,11 @@
     python -u scripts/demogen.py p4b --phase equiv --part k --nparts 3    # P4b 第 3 步：69 条共同示教用带暂停的代码路径重跑（等价性）
     python -u scripts/demogen.py p4b --phase rescue --part k --nparts 3   # P4b 第 4、5 步：44 条增量越界的示教各补救重放一次、完整重筛
     python -u scripts/demogen.py p4b --report                              # P4b 的报告 → runs/demogen/p4b/，恢复的 → pilot_p4b.hdf5
+    python -u scripts/demogen.py g1 --step requests                        # G1 步 1：请求表（136 × 40）→ runs/demogen/g1/requests.json
+    python -u scripts/demogen.py g1 --step regression --part k --nparts 3  # G1 步 2：用 G1 的代码路径重跑 P4 / P4b 的 113 条并逐个比较
+    python -u scripts/demogen.py g1 --step regression_merge                # 合并回归 → regression.json
+    python -u scripts/demogen.py g1 --step run --part k --nparts n         # G1 步 3：全量生成（按来源连续分份；已完成的来源跳过）
+    python -u scripts/demogen.py g1 --step report                          # G1 步 4：报告 → runs/demogen/g1/，g1_common.hdf5、g1_absolute_only.hdf5
 """
 import argparse
 import json
@@ -3481,6 +3486,795 @@ def p4b_report(args):
     write(d, L, data)
 
 
+# ======================================================================
+# G1：全量生成（暂停式推进；设计见 CLAUDE.md"G1"）
+# ======================================================================
+G1_DIR = OUT / "g1"
+G1_N, G1_QUOTA, G1_RMAX = 40, 10, 0.070
+G1_COMMON, G1_ABS = "共同合格", "只在绝对模式下合格"
+G1_CATS = ("挪动无效", "窗口放不下", "物理拒绝", G1_ABS, G1_COMMON)
+G1_NK = {I1: 48, I7: 43, I2: 45}
+G1_COVER = {I1: 39, I7: 35, I2: 36}
+G1_NEFF = {I1: 38.11, I7: 33.64, I2: 35.35}
+G1_R2_GATE = {I1: (0.579, 0.725), I7: (0.602, 0.685), I2: (0.539, 0.749)}
+G1_ARRAYS = P4B_ARRAYS + ("n1", "n2", "paused")
+G1_PHYS_ORDER = ("终态失败", "非目标物体位移", "接触违规", "抓取漂移", "穿透")
+
+
+def g1_sources():
+    """P3 的 136 条候选来源，顺序：#1、#7、#2，同一指令内按 demo 编号升序；全部须是训练示教。"""
+    srcs, _ = load_candidates()
+    order = {I1: 0, I7: 1, I2: 2}
+    srcs = sorted(srcs, key=lambda s: (order[s["text"]], int(s["demo"][5:])))
+    cnt = {t: sum(s["text"] == t for s in srcs) for t in (I1, I7, I2)}
+    if cnt != G1_NK:
+        raise SystemExit(f"候选来源数 {cnt} 与 48 / 43 / 45 不同，停下")
+    train, val, _, _ = train_split()
+    tr = {(s["task"], s["demo"]) for s in train}
+    va = {(s["task"], s["demo"]) for s in val}
+    for s in srcs:
+        if (s["task"], s["demo"]) not in tr or (s["task"], s["demo"]) in va:
+            raise SystemExit(f"来源 {s['task']} {s['demo']} 不是训练示教")
+    return srcs
+
+
+def g1_requests(args):
+    """步 1：请求表 runs/demogen/g1/requests.json（136 × 40），SHA-256 另存 requests.sha256。已存在时拒绝。"""
+    import hashlib
+    from cerebel import provenance as Pv
+    path, hpath = G1_DIR / "requests.json", G1_DIR / "requests.sha256"
+    if path.exists() or hpath.exists():
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    G1_DIR.mkdir(parents=True, exist_ok=True)
+    srcs = g1_sources()
+    p3 = [r for r in json.load(open(OUT / "p3/results.json"))["sources"] if r["candidate"]]
+    order = {I1: 0, I7: 1, I2: 2}
+    p3 = sorted(p3, key=lambda r: (order[r["text"]], int(r["demo"][5:])))
+    if [(r["task"], r["demo"]) for r in p3] != [(s["task"], s["demo"]) for s in srcs]:
+        raise SystemExit("来源顺序与 P3 的候选不一致，停下")
+    out = {"rule": "rng = numpy.random.default_rng([2026, i, j])；u1 = rng.random()，u2 = rng.random()；r = 0.070·sqrt(u1)，θ = 2π·u2；"
+                   "请求偏移 = (r·cos θ, r·sin θ)（基座系，与世界系平行）",
+           "sources": [], "requests": []}
+    for i, s in enumerate(srcs):
+        out["sources"].append({"i": i, "task": s["task"], "demo": s["demo"], "text": s["text"], "short": SHORT[s["text"]]})
+        for j in range(G1_N):
+            rng = np.random.default_rng([2026, i, j])
+            u1, u2 = rng.random(), rng.random()
+            r, th = G1_RMAX * np.sqrt(u1), 2 * np.pi * u2
+            out["requests"].append({"i": i, "j": j, "seed": [2026, i, j], "u1": u1, "u2": u2, "r": float(r), "theta": float(th),
+                                    "offset": [float(r * np.cos(th)), float(r * np.sin(th))]})
+    rr = np.array([q["r"] for q in out["requests"]])
+    if len(rr) != 136 * G1_N or rr.max() > G1_RMAX:
+        raise SystemExit("请求数或半径不对，停下")
+    raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+    path.write_bytes(raw)
+    h = hashlib.sha256(raw).hexdigest()
+    hpath.write_text(h + "\n")
+    assert Pv.sha256_file(path) == h
+    emp = [float(np.mean(rr <= c)) for c in (0.02, 0.04, 0.05, 0.06)]
+    th = [(c / G1_RMAX) ** 2 for c in (0.02, 0.04, 0.05, 0.06)]
+    print(f"请求 {len(rr)} 个，来源 {len(srcs)} 条（#1 48、#7 43、#2 45，全部是训练示教，顺序与 P3 候选一致），r 最大 {1000 * rr.max():.3f} 毫米")
+    print("r ≤ 2 / 4 / 5 / 6 厘米的比例：经验 " + " / ".join(f"{100 * v:.1f}%" for v in emp) + "；理论 " + " / ".join(f"{100 * v:.1f}%" for v in th))
+    print(f"SHA-256 {h}")
+
+
+def g1_load_requests():
+    from cerebel import provenance as Pv
+    path = G1_DIR / "requests.json"
+    h = (G1_DIR / "requests.sha256").read_text().strip()
+    if Pv.sha256_file(path) != h:
+        raise SystemExit("请求表与记录的 SHA-256 不同，停下")
+    return json.load(open(path)), h
+
+
+class G1Ctx:
+    """一个进程里的共用量：非目标物体清单、指令谓词、两种归一化器的范围、group_DG.json、P95 参照的缓存、每个任务的两个重放器。"""
+
+    def __init__(self):
+        from cerebel.actions import quat_to_mat
+        from cerebel.envs.libero import instruction_specs
+        from cerebel.envs.libero.specs import TCP_OFFSET_QUAT
+        from cerebel.evaluation.diagnostics import unmoved_objects
+        _, _, _, cfg = train_split()
+        self.unmoved = {t: [v["object"] for v in tab.values()] for t, tab in unmoved_objects(cfg, 2, 42).items()}
+        self.goal_of = {x["text"]: x["goal"] for x in instruction_specs()}
+        self.dlo, self.dhi, _, _ = p4_norm_range("runs/libero/names_aug_objaug/ep0100.pt")
+        _, _, self.esc, self.eof = p4_norm_range("runs/libero/names_aug_objaug_eeft/ep0100.pt")
+        self.dgrows = {(x["text"], x["demo"]): x for x in json.load(open(OUT / "p26c/group_DG.json"))["sources"]}
+        self.C = quat_to_mat(TCP_OFFSET_QUAT)
+        self.refs_cache, self.task, self.rp, self.rp_d = {}, None, None, None
+        self.cost = {"zero": [0, 0.0], "p95": [0, 0.0], "run": [0, 0.0], "delta": [0, 0.0], "setup_only": [0, 0.0]}
+
+    def replayers(self, task):
+        from cerebel.demogen.replay import Replayer
+        from cerebel.envs.libero import task_id_by_name
+        if task != self.task:
+            self.close()
+            self.rp = Replayer(task_id_by_name(task), control="absolute")
+            self.rp_d = Replayer(task_id_by_name(task), control="delta")
+            self.rp.scene.substeps.forces = True
+            self.task = task
+        return self.rp, self.rp_d
+
+    def close(self):
+        for r in (self.rp, self.rp_d):
+            if r:
+                r.close()
+        self.rp = self.rp_d = self.task = None
+
+
+def g1_source_ctx(ctx, s):
+    """一条来源的准备：零偏移 D+G 重跑并与 group_DG.json 核对（终态、D(15)、落稳与正式重放两个阶段的五类穿透）；需要时取 P95 参照。"""
+    import time
+    from cerebel.demogen import fidelity as Fd
+    from cerebel.demogen import design as Dsg
+    from cerebel.envs.libero.specs import OBJECTS
+    text, T, obj = s["text"], s["T"], s["obj"]
+    goal = ctx.goal_of[text]
+    rp, rp_d = ctx.replayers(s["task"])
+    states, mf = source_raw(s["task"], s["demo"])
+    fixtures = rp.scene.demo_fixture_placement(mf)
+    ext = source_extracted(s["task"], s["demo"])
+    i_obj = OBJECTS.index(obj)
+    po, Ro = Fd.orig_grasp_frames(ext["eef_pos"][:T], ext["eef_quat"][:T], ext["obj_pos"][:T, i_obj], ext["obj_quat"][:T, i_obj], ctx.C)
+    t0 = time.perf_counter()
+    z = p4_run_zero(rp, s, goal)
+    ctx.cost["zero"][0] += 1
+    ctx.cost["zero"][1] += time.perf_counter() - t0
+    x = ctx.dgrows[(text, s["demo"])]
+    same = (z["success"] == x["success"] and list(z["D15"]) == x["D"]["15"]
+            and all(z["pen"][ph][c]["500"] == x["pen"][ph][c]["500"] for ph in ("settle", "replay") for c in z["pen"][ph]))
+    if not same:
+        raise SystemExit(f"{SHORT[text]} {s['demo']} 的 D+G 零偏移重跑与 group_DG.json 不同，停下")
+    t0 = time.perf_counter()
+    had = text in ctx.refs_cache
+    refs = p4_refs(text, s["task"], goal, ctx.refs_cache) if not z["grasp"][0] else None
+    if refs is not None and not had:
+        ctx.cost["p95"][0] += len(refs)
+        ctx.cost["p95"][1] += time.perf_counter() - t0
+    nq = rp.scene.physics.mj_model.nq
+    qa, va = rp.scene.physics._free_joint(obj)
+    vo = states[0, 1 + nq + va:1 + nq + va + 6]
+    pose7 = lambda flat: np.asarray(flat[1 + qa:1 + qa + 7], dtype=np.float64)
+    cx = {"rp": rp, "s": s, "goal": goal, "z": z, "refs": refs, "unmoved": ctx.unmoved[text], "dlo": ctx.dlo, "dhi": ctx.dhi,
+          "esc": ctx.esc, "eof": ctx.eof, "po": po, "Ro": Ro}
+    return {"s": s, "goal": goal, "rp": rp, "rp_d": rp_d, "states": states, "fixtures": fixtures, "z": z, "faithful": faithful_row(x),
+            "grasp": bool(z["grasp"][0]), "fallback": refs is not None, "pose7": pose7, "cx": cx,
+            "obj_v0": {"lin": float(np.linalg.norm(vo[:3])), "ang": float(np.linalg.norm(vo[3:]))},
+            "D1": s["t_near"] - 1, "D2": min(s["t_far"], s["t_r"] - Dsg.M)}
+
+
+def g1_attempt(ctx, sc, req, k_att, meta):
+    """一个请求（G1 的代码路径）：落稳有效性 → 名义窗口 → 暂停式推进重放（补救失败则诊断续跑）→ 全部筛选（实际窗口）→ 两类标签与分级
+    → 归类；共同合格的做增量重放（不符排查线就停）。→ (row, arr 或 None)。meta：写进 row 的请求信息。"""
+    import time
+    from cerebel.actions import POS_SCALE, ROT_SCALE, log_so3
+    from cerebel.demogen import design as Dsg
+    from cerebel.demogen.labels import command_at
+    from cerebel.demogen.pause import PauseSchedule, pause_segments
+    s, goal, rp, rp_d, pose7 = sc["s"], sc["goal"], sc["rp"], sc["rp_d"], sc["pose7"]
+    T, tl = s["T"], s["t_lift"]
+    row = {**meta, "task": s["task"], "demo": s["demo"], "text": s["text"], "attempt": k_att, "requested": [float(v) for v in req],
+           "source_faithful": sc["faithful"], "source_grasp": sc["grasp"], "obj_v0": sc["obj_v0"],
+           "reasons": [], "accepted": False, "accepted_claude": False, "accepted_cap5": False}
+    t0 = time.perf_counter()
+    st = setup_source(rp, s, goal, tuple(req), seed=0, sync=True, settle=10, gripper_open=True)
+    row["valid"], row["why"] = bool(st["valid"]), st["why"]
+    if st["d_A"] is not None:
+        row["achieved"] = [float(v) for v in st["d_A"]]
+        row["dz"] = st["dz"]
+    if not st["valid"]:
+        row.update(category="挪动无效", first_reason="挪动无效", all_reasons=["挪动无效"])
+        ctx.cost["setup_only"][0] += 1
+        ctx.cost["setup_only"][1] += time.perf_counter() - t0
+        return row, None
+    d_A = np.asarray(st["d_A"], dtype=np.float64)
+    L = Dsg.window_len(d_A)
+    f1, f2 = bool(Dsg.window1_fits(s, L)), bool(Dsg.window2_fits(s, tl, s["t_r"], L))
+    row.update(L1=L, L2=L, fit1=f1, fit2=f2)
+    if not (f1 and f2):
+        row.update(category="窗口放不下", first_reason="窗口放不下", all_reasons=["窗口放不下"])
+        ctx.cost["setup_only"][0] += 1
+        ctx.cost["setup_only"][1] += time.perf_counter() - t0
+        return row, None
+    sch = PauseSchedule(T, d_A, L, tl, sc["D1"], sc["D2"])
+    cmds, labs, offs, a_pre, Rcs = np.zeros((T, 7)), np.zeros((T, 10)), np.zeros((T, 2)), np.zeros((T, 3)), np.zeros((T, 3, 3))
+
+    def choose(t):
+        p_c, R_c = rp.controller_pose()
+        Rcs[t] = R_c
+
+        def legal(o):
+            c, _ = command_at(s["labels"][t], o)
+            a = (rp.scene.target_to_world(c)[0] - p_c) / POS_SCALE
+            m = float(np.abs(a).max())
+            return m <= 1.0, m
+        o = sch.step(t, legal)
+        c, lb = command_at(s["labels"][t], o)
+        cmds[t], labs[t], offs[t] = c, lb, o
+        a_pre[t] = (rp.scene.target_to_world(c)[0] - p_c) / POS_SCALE
+        return c
+
+    def after(t, gp, go):
+        if np.abs(log_so3(np.asarray(go) @ np.asarray(Rcs[t]).T) / ROT_SCALE).max() > 1.0:
+            sch.mark_rotation(t)
+
+    run = rp.run_adaptive(T, choose, after=after, t_close=s["t_c"])
+    sm = sch.summary()
+    L1a, L2a = sm["L1_act"], sm["L2_act"]
+    if L1a is None or L2a is None or L1a > sc["D1"] or tl + L2a > sc["D2"]:
+        raise SystemExit(f"{SHORT[s['text']]} {s['demo']} 尝试 {k_att} 的窗口没有按时完成（{sm}），停下")
+    ev = p4_judge(sc["cx"], row, run, cmds, labs, offs, L1a, L2a, st["poses"]["after_hold"]["goal_R"])
+    a_d, g_pos, g_rot, tcp0 = ev["a_d"], ev["g_pos"], ev["g_rot"], ev["tcp0"]
+    if not p4b_same(a_pre, a_d[:, :3]):
+        raise SystemExit(f"{SHORT[s['text']]} {s['demo']} 尝试 {k_att}：发命令前算的平移候选标签与事后的 delta_labels 不同，停下")
+    ctx.cost["run"][0] += 1
+    ctx.cost["run"][1] += time.perf_counter() - t0
+    seg, interp = pause_segments(T, tl, sch.n1, sch.n2, L, L2a)
+    arr = {"flats": run["flats"], "eef_target": labs, "delta": a_d, "commands": cmds, "offset": offs, "tcp": tcp0,
+           "grade_pos": g_pos, "grade_rot": g_rot, "segment_id": seg.astype("S1"), "is_interpolated": interp,
+           "obj0_src": pose7(sc["states"][0]), "obj0_new": pose7(run["flats"][0]), "n1": sch.n1, "n2": sch.n2, "paused": sch.paused,
+           "cand_adv": np.array([sch.cand.get(t, {}).get("advance", np.nan) for t in range(T)]),
+           "cand_hold": np.array([sch.cand.get(t, {}).get("hold", np.nan) for t in range(T)]),
+           "goal_pos": run["goal_pos"], "goal_ori": run["goal_ori"]}
+    row["L1_act"], row["L2_act"] = L1a, L2a
+    row["pause"] = {**sm, "pause_steps": np.where(sch.paused)[0].tolist(),
+                    "out_pos": int((np.abs(a_d[:, :3]) > 1).any(axis=1).sum()), "out_rot": int((np.abs(a_d[:, 3:6]) > 1).any(axis=1).sum()),
+                    "deadline": [sc["D1"], sc["D2"]], "slack_used": [L1a - L, L2a - L], "slack": [sc["D1"] - L, sc["D2"] - (tl + L)]}
+    rescue_ok = sm["failed"] is None
+    if not rescue_ok:
+        f = sm["failed"]
+        a = a_d[f["step"]]
+        ax = ("x", "y", "z")[int(np.argmax(np.abs(a[:3])))] if np.abs(a[:3]).max() > 1 else ("rx", "ry", "rz")[int(np.argmax(np.abs(a[3:6])))]
+        row["rescue_fail"] = {**f, "axis": ax, "value": float(np.abs(a[:6]).max())}
+    if rescue_ok and (g_pos.max() >= 2 or g_rot.max() >= 2):
+        raise SystemExit(f"{SHORT[s['text']]} {s['demo']} 尝试 {k_att}：补救成功却有 |a| > 1 的步，停下")
+    cat = "物理拒绝" if not row["accepted"] else (G1_COMMON if rescue_ok else G1_ABS)
+    allr = ([row["rescue_fail"]["reason"]] if not rescue_ok else []) + list(row["reasons"])
+    row.update(category=cat, all_reasons=allr, first_reason=allr[0] if allr else None, rescue_ok=rescue_ok)
+    row["delta_replay"] = None
+    if cat == G1_COMMON:
+        t0 = time.perf_counter()
+        row["delta_replay"] = p4_delta_replay(rp_d, run, sc["fixtures"], a_d, tcp0, goal, T, pose7)
+        ctx.cost["delta"][0] += 1
+        ctx.cost["delta"][1] += time.perf_counter() - t0
+        dr = row["delta_replay"]
+        if not dr["success"] or dr["tcp_dev_mm_max"] > 0.1:
+            raise SystemExit(f"{SHORT[s['text']]} {s['demo']} 尝试 {k_att}：共同合格的增量重放不符（成功 {dr['success']}，"
+                             f"TCP 差最大 {dr['tcp_dev_mm_max']:.4f} 毫米），停下")
+    return row, arr
+
+
+def g1_regression(args):
+    """步 2：用 G1 的代码路径、P4 的请求，重跑 P4 共同集合 69 条与 P4b 的 44 条，与 P4 / P4b 的轨迹文件和筛选字段逐个比较。按指令分份。"""
+    path = G1_DIR / f"regression_part{args.part}of{args.nparts}.json"
+    if path.exists():
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    G1_DIR.mkdir(parents=True, exist_ok=True)
+    common, rescue = p4b_targets()
+    p4b_rows = {(r["text"], r["demo"], r["attempt"]): r for r in json.load(open(OUT / "p4b/results.json"))["rescue"]}
+    targets = {**{k: ("P4", v) for k, v in common.items()}, **{k: ("P4b", p4b_rows[k]) for k in rescue}}
+    srcs = g1_sources()
+    idx = {(s["text"], s["demo"]): i for i, s in enumerate(srcs)}
+    p4s = p4_sources()
+    ctx, out = G1Ctx(), []
+    for si, s in enumerate(p4s):
+        if si * args.nparts // len(p4s) != args.part:
+            continue
+        mine = sorted(k[2] for k in targets if k[:2] == (s["text"], s["demo"]))
+        if not mine:
+            continue
+        sc = g1_source_ctx(ctx, s)
+        print(f"[G1 回归 {SHORT[s['text']]} {s['demo']}] 零偏移与 group_DG.json 相同；请求 {mine}", flush=True)
+        for k_att in mine:
+            key = (s["text"], s["demo"], k_att)
+            src, ref = targets[key]
+            row, arr = g1_attempt(ctx, sc, tuple(ref["requested"]), k_att, {"i": idx[(s["text"], s["demo"])], "regression_of": src})
+            if src == "P4":
+                fpath = OUT / "p4/accepted" / f"{s['task']}__{s['demo']}__{k_att:02d}.npz"
+                want_cat = G1_COMMON
+            else:
+                sub = "accepted" if ref["common"] else "diagnostic"
+                fpath = OUT / "p4b" / sub / f"{s['task']}__{s['demo']}__{k_att:02d}.npz"
+                want_cat = G1_COMMON if ref["common"] else G1_ABS
+            zf = np.load(fpath)
+            chk = {}
+            for k in G1_ARRAYS:
+                if k in zf.files:
+                    chk[f"arr:{k}"] = p4b_same(arr[k], zf[k])
+                else:                                           # P4 的文件没有 n1 / n2 / 暂停标记：应为"不暂停"
+                    T, L, tl = s["T"], row["L1"], s["t_lift"]
+                    exp = {"n1": np.array([min(t, L) for t in range(tl)] + [L] * (T - tl), dtype=int),
+                           "n2": np.array([0] * tl + [min(t - tl, L) for t in range(tl, T)], dtype=int),
+                           "paused": np.zeros(T, dtype=bool)}[k]
+                    chk[f"arr:{k}"] = p4b_same(arr[k], exp)
+            new = json.loads(json.dumps({k: row.get(k) for k in P4B_FIELDS}, default=float))
+            chk.update({f"row:{k}": new[k] == ref.get(k) for k in P4B_FIELDS})
+            chk["category"] = row["category"] == want_cat
+            bad = [k for k, v in chk.items() if not v]
+            out.append({"task": s["task"], "demo": s["demo"], "text": s["text"], "attempt": k_att, "from": src, "file": str(fpath.relative_to(ROOT)),
+                        "category": row["category"], "checks": chk})
+            print(f"  [{SHORT[s['text']]} {s['demo']} 尝试 {k_att}（{src}）] {row['category']}；核对 {len(chk)} 项"
+                  + ("全部相同" if not bad else f"不同：{bad}"), flush=True)
+            if bad:
+                path.write_text(json.dumps({"rows": out, "stopped": True}, ensure_ascii=False, default=float))
+                raise SystemExit("G1 回归与 P4 / P4b 不同，停下")
+    ctx.close()
+    path.write_text(json.dumps({"rows": out, "cost": ctx.cost}, ensure_ascii=False, default=float))
+    print(f"写入 {path}")
+
+
+def g1_regression_merge(args):
+    path = G1_DIR / "regression.json"
+    if path.exists():
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    rows, cost = [], {}
+    for f in sorted(G1_DIR.glob("regression_part*of*.json")):
+        j = json.load(open(f))
+        if j.get("stopped"):
+            raise SystemExit(f"{f} 是中途停下的，停下")
+        rows += j["rows"]
+        for k, (n, t) in j["cost"].items():
+            c = cost.setdefault(k, [0, 0.0])
+            c[0] += n
+            c[1] += t
+    keys = {(r["text"], r["demo"], r["attempt"]) for r in rows}
+    ok = len(rows) == 113 == len(keys) and all(all(r["checks"].values()) for r in rows)
+    summ = {"n": len(rows), "all_equal": ok, "from": {k: sum(r["from"] == k for r in rows) for k in ("P4", "P4b")},
+            "category": {c: sum(r["category"] == c for r in rows) for c in G1_CATS}, "checks_per_row": len(rows[0]["checks"]) if rows else 0,
+            "cost": cost}
+    path.write_text(json.dumps({"summary": summ, "rows": rows}, ensure_ascii=False, indent=1, default=float))
+    print(json.dumps(summ, ensure_ascii=False))
+    if not ok:
+        raise SystemExit("G1 回归不全部相同，停下")
+
+
+def g1_run(args):
+    """步 3：全量生成（按来源连续分份）。每条来源写 sources/<i>.json（最后写；存在即已完成，续跑时跳过）。"""
+    import time
+    outdir = Path(args.outdir) if args.outdir else G1_DIR
+    reqs, h = g1_load_requests()
+    srcs = g1_sources()
+    if [(x["task"], x["demo"]) for x in reqs["sources"]] != [(s["task"], s["demo"]) for s in srcs]:
+        raise SystemExit("请求表的来源与当前候选不同，停下")
+    only = {int(v) for v in args.sources.split(",")} if args.sources else None
+    (outdir / "sources").mkdir(parents=True, exist_ok=True)
+    for sub in ("common", "absolute_only"):
+        (outdir / "npz" / sub).mkdir(parents=True, exist_ok=True)
+    byi = {}
+    for q in reqs["requests"]:
+        byi.setdefault(q["i"], []).append(q)
+    ctx = G1Ctx()
+    for i, s in enumerate(srcs):
+        if (only is not None and i not in only) or (only is None and i * args.nparts // len(srcs) != args.part):
+            continue
+        spath = outdir / "sources" / f"{i:03d}.json"
+        if spath.exists():
+            print(f"[G1 {i:03d} {SHORT[s['text']]} {s['demo']}] 已完成，跳过", flush=True)
+            continue
+        t_src = time.perf_counter()
+        c0 = {k: list(v) for k, v in ctx.cost.items()}
+        sc = g1_source_ctx(ctx, s)
+        rows, ncom = [], 0
+        qs = sorted(byi[i], key=lambda q: q["j"])
+        assert [q["j"] for q in qs] == list(range(G1_N))
+        for q in qs:
+            if ncom >= G1_QUOTA:
+                break
+            row, arr = g1_attempt(ctx, sc, q["offset"], q["j"], {"i": i, "j": q["j"], "seed": q["seed"], "r": q["r"], "theta": q["theta"]})
+            if row["category"] in (G1_COMMON, G1_ABS):
+                sub = "common" if row["category"] == G1_COMMON else "absolute_only"
+                np.savez_compressed(outdir / "npz" / sub / f"{s['task']}__{s['demo']}__{q['j']:02d}.npz", **arr)
+            ncom += row["category"] == G1_COMMON
+            rows.append(row)
+            print(f"  [{i:03d} {SHORT[s['text']]} {s['demo']} j{q['j']:02d}] r {1000 * q['r']:.1f} 毫米：{row['category']}"
+                  + (f"（{row['first_reason']}）" if row["category"] != G1_COMMON and row.get("first_reason") else "")
+                  + (f"，暂停 {row['pause']['n_pause']}" if "pause" in row else ""), flush=True)
+        cost = {k: [ctx.cost[k][0] - c0[k][0], ctx.cost[k][1] - c0[k][1]] for k in ctx.cost}
+        rec = {"i": i, "task": s["task"], "demo": s["demo"], "text": s["text"], "requests_sha256": h, "faithful": sc["faithful"],
+               "grasp": sc["grasp"], "fallback": sc["fallback"], "executed": len(rows), "unexecuted": G1_N - len(rows), "common": ncom,
+               "counts": {c: sum(r["category"] == c for r in rows) for c in G1_CATS}, "rows": rows,
+               "timing": {"wall": time.perf_counter() - t_src, "cost": cost}}
+        tmp = spath.with_suffix(".tmp")
+        tmp.write_text(json.dumps(rec, ensure_ascii=False, default=float))
+        tmp.rename(spath)
+        print(f"[G1 {i:03d} {SHORT[s['text']]} {s['demo']}] 执行 {len(rows)}，共同合格 {ncom}，只在绝对模式下合格 {rec['counts'][G1_ABS]}，"
+              f"{rec['timing']['wall']:.0f} 秒", flush=True)
+    ctx.close()
+
+
+G1_BANDS = ("[0,2)", "[2,4)", "[4,5)", "[5,6)", "[6,7]")
+G1_FAIL_ORDER = ("挪动无效", "窗口放不下", "两种都不合法", "终点逾期", "固定步越界", "旋转越界") + G1_PHYS_ORDER + ("增量重放失败",)
+
+
+def g1_band(d):
+    r = 100 * float(np.linalg.norm(d))
+    return 0 if r < 2 else 1 if r < 4 else 2 if r < 5 else 3 if r < 6 else 4
+
+
+def g1_sector(d):
+    th = np.degrees(np.arctan2(d[1], d[0]))
+    return int(((th + 22.5) % 360) // 45)
+
+
+def g1_neff(W):
+    return (sum(W.values()) ** 2 / sum(v * v for v in W.values())) if W else 0.0
+
+
+def g1_report(args):
+    """步 4：G1 的报告、results.json、support.json，以及 g1_common.hdf5、g1_absolute_only.hdf5。"""
+    import h5py
+    import mujoco
+    from cerebel import provenance as Pv
+    from cerebel.config import Config
+    from cerebel.data.libero_goal import split_manifest
+    from cerebel.demogen import design as Dg
+    from cerebel.demogen import stats as S
+    from cerebel.demogen.sources import load_sources
+
+    d = G1_DIR
+    if (d / "report.md").exists():
+        raise SystemExit(f"{d}/report.md 已存在，不覆盖")
+    outs = {"common": DATA_OUT / "g1_common.hdf5", "absolute_only": DATA_OUT / "g1_absolute_only.hdf5"}
+    for o in outs.values():
+        if o.exists():
+            raise SystemExit(f"{o} 已存在，不覆盖")
+    reqs, h = g1_load_requests()
+    srcs = g1_sources()
+    recs = []
+    for i in range(len(srcs)):
+        f = d / "sources" / f"{i:03d}.json"
+        if not f.exists():
+            raise SystemExit(f"来源 {i} 没有完成（{f} 不存在），停下")
+        recs.append(json.load(open(f)))
+        assert recs[-1]["requests_sha256"] == h and (recs[-1]["task"], recs[-1]["demo"]) == (srcs[i]["task"], srcs[i]["demo"])
+    rows = [r for rec in recs for r in rec["rows"]]
+    T_of = {(s["task"], s["demo"]): s["T"] for s in srcs}
+    win = lambda r: T_of[(r["task"], r["demo"])] - 7
+    com = [r for r in rows if r["category"] == G1_COMMON]
+    abs_ = [r for r in rows if r["category"] == G1_ABS]
+    texts = (I1, I7, I2)
+    L = ["# 示教生成 v2 · G1：全量生成（暂停式推进）\n",
+         "设计、筛选、预期与预测见 CLAUDE.md\"G1\"（开跑前提交）。D+G 配置，MuJoCo 3.8.1 默认设置；筛选、标签、暂停规则、实际窗口、诊断续跑全部沿用 P4b。"
+         f"请求表 SHA-256 `{h}`。只描述，不做假设检验；不外推到训练结果。\n"]
+    data = {"requests_sha256": h}
+
+    # ---------------- 1. 验收 ----------------
+    L.append("## 1. 验收（既定的两关，按共同合格计）\n")
+    L.append("| 指令 | N_k | 共同合格 | 来源覆盖（要求） | N_eff,src（要求） | 只在绝对模式下合格：覆盖 / N_eff | 两类合并：覆盖 / N_eff |")
+    L.append("|---|---|---|---|---|---|---|")
+    acc = {}
+    for t in texts:
+        def cov(S_):
+            W = {}
+            for r in S_:
+                if r["text"] == t:
+                    W[r["demo"]] = W.get(r["demo"], 0) + win(r)
+            return len(W), g1_neff(W)
+        c, a, u = cov(com), cov(abs_), cov(com + abs_)
+        ok_c, ok_n = c[0] >= G1_COVER[t], c[1] >= G1_NEFF[t]
+        acc[SHORT[t]] = {"n": sum(r["text"] == t for r in com), "cover": c[0], "neff": c[1], "cover_ok": ok_c, "neff_ok": ok_n,
+                         "abs": {"n": sum(r["text"] == t for r in abs_), "cover": a[0], "neff": a[1]}, "union": {"cover": u[0], "neff": u[1]}}
+        L.append(f"| {SHORT[t]} | {G1_NK[t]} | {acc[SHORT[t]]['n']} | {c[0]}/{G1_NK[t]}（≥ {G1_COVER[t]}）{'通过' if ok_c else '**不通过**'} | "
+                 f"{c[1]:.2f}（≥ {G1_NEFF[t]}）{'通过' if ok_n else '**不通过**'} | {a[0]}/{G1_NK[t]} / {a[1]:.2f}（{acc[SHORT[t]]['abs']['n']} 条） | "
+                 f"{u[0]}/{G1_NK[t]} / {u[1]:.2f} |")
+    data["acceptance"] = acc
+
+    # ---------------- 2. 漏斗 ----------------
+    def funnel(R, nreq):
+        ex = len(R)
+        v = [r for r in R if r["valid"]]
+        fi = [r for r in v if r.get("fit1") and r.get("fit2")]
+        ph = [r for r in fi if r["category"] in (G1_COMMON, G1_ABS)]
+        cm = [r for r in ph if r["category"] == G1_COMMON]
+        ab = [r for r in ph if r["category"] == G1_ABS]
+        return {"requests": nreq, "executed": ex, "unexecuted": nreq - ex if nreq is not None else None, "valid": len(v), "fit": len(fi),
+                "phys": len(ph), "common": len(cm), "common_win": sum(win(r) for r in cm), "abs": len(ab), "abs_win": sum(win(r) for r in ab)}
+    fcols = "| 分组 | 请求 | 已执行 | 未执行 | 落稳有效 | 窗口放得下 | 物理接受 | 共同合格（条 / 窗口） | 只在绝对模式下合格（条 / 窗口） |"
+    fsep = "|---|---|---|---|---|---|---|---|---|"
+    frow = lambda name, f: (f"| {name} | {'' if f['requests'] is None else f['requests']} | {f['executed']} | {'' if f['unexecuted'] is None else f['unexecuted']} | "
+                            f"{f['valid']} | {f['fit']} | {f['phys']} | {f['common']} / {f['common_win']} | {f['abs']} / {f['abs_win']} |")
+    L.append("\n## 2. 漏斗\n")
+    L.append("**按指令**\n")
+    L += [fcols, fsep]
+    fd = {}
+    for t in texts:
+        fd[SHORT[t]] = funnel([r for r in rows if r["text"] == t], G1_N * G1_NK[t])
+        L.append(frow(SHORT[t], fd[SHORT[t]]))
+    fd["合计"] = funnel(rows, G1_N * len(srcs))
+    L.append(frow("合计", fd["合计"]))
+    data["funnel"] = {"instruction": fd}
+    for key, name in (("achieved", "实测偏移 |d_A|"), ("requested", "请求偏移")):
+        L.append(f"\n**按半径带（{name}，厘米）**：每格 = 已执行 → 物理接受 → 共同合格（窗口）\n")
+        L.append("| 指令 | " + " | ".join(G1_BANDS) + (" | 无实测 |" if key == "achieved" else " |"))
+        L.append("|---|" + "---|" * (len(G1_BANDS) + (1 if key == "achieved" else 0)))
+        bd = {}
+        for t in texts:
+            R = [r for r in rows if r["text"] == t]
+            cells = []
+            for b in range(len(G1_BANDS)):
+                g = [r for r in R if r.get(key) is not None and g1_band(r[key]) == b]
+                f = funnel(g, None)
+                bd[f"{SHORT[t]} {G1_BANDS[b]}"] = f
+                cells.append(f"{f['executed']} → {f['phys']} → {f['common']}（{f['common_win']}）")
+            if key == "achieved":
+                cells.append(str(sum(r.get("achieved") is None for r in R)))
+            L.append(f"| {SHORT[t]} | " + " | ".join(cells) + " |")
+        over = sum(1 for r in rows if r.get(key) is not None and 100 * np.linalg.norm(r[key]) > 7)
+        L.append(f"\n- 最后一档里超过 7 厘米的：{over} 个。")
+        data["funnel"][f"band_{key}"] = bd
+        L.append(f"\n**按方向扇区（{name}；扇区 k 以 k·45° 为中心，0 = +x，逆时针）**：每格 = 已执行 → 物理接受 → 共同合格（窗口）\n")
+        L.append("| 指令 | " + " | ".join(f"S{k}（{45 * k}°）" for k in range(8)) + " | 原点（原始示教） |")
+        L.append("|---|" + "---|" * 9)
+        sd = {}
+        orig = {t: [x for x in load_sources()[0] if x["text"] == t] for t in texts}
+        for t in texts:
+            R = [r for r in rows if r["text"] == t]
+            cells = []
+            for k in range(8):
+                g = [r for r in R if r.get(key) is not None and g1_sector(r[key]) == k]
+                f = funnel(g, None)
+                sd[f"{SHORT[t]} S{k}"] = f
+                cells.append(f"{f['executed']} → {f['phys']} → {f['common']}（{f['common_win']}）")
+            cells.append(f"{len(orig[t])}（{sum(x['T'] - 7 for x in orig[t])}）")
+            L.append(f"| {SHORT[t]} | " + " | ".join(cells) + " |")
+        data["funnel"][f"sector_{key}"] = sd
+    L.append("\n**共同合格，半径带 × 扇区（实测偏移；每格 = 条数 / 有效窗口数）**\n")
+    bxs = {}
+    for t in texts:
+        L.append(f"- {SHORT[t]}：\n")
+        L.append("  | 半径带 | " + " | ".join(f"S{k}" for k in range(8)) + " | 合计 |")
+        L.append("  |---|" + "---|" * 9)
+        for b in range(len(G1_BANDS)):
+            cells = []
+            for k in range(8):
+                g = [r for r in com if r["text"] == t and g1_band(r["achieved"]) == b and g1_sector(r["achieved"]) == k]
+                bxs[f"{SHORT[t]} {G1_BANDS[b]} S{k}"] = [len(g), sum(win(r) for r in g)]
+                cells.append(f"{len(g)} / {sum(win(r) for r in g)}")
+            gb = [r for r in com if r["text"] == t and g1_band(r["achieved"]) == b]
+            L.append(f"  | {G1_BANDS[b]} | " + " | ".join(cells) + f" | {len(gb)} / {sum(win(r) for r in gb)} |")
+    data["funnel"]["common_band_sector"] = bxs
+    # 逐来源
+    L.append("\n## 3. 逐来源\n")
+    L.append("| # | 指令 | 来源 | 零偏移忠实 | 零偏移有效抓取 | P95 回退 | 执行 | 未执行 | 挪动无效 | 窗口放不下 | 物理拒绝 | 只在绝对模式下合格 | 共同合格 | 达到 10 条 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for rec in recs:
+        c = rec["counts"]
+        L.append(f"| {rec['i']} | {SHORT[rec['text']]} | {rec['demo']} | {'是' if rec['faithful'] else '**否**'} | {'是' if rec['grasp'] else '否'} | "
+                 f"{'是' if rec['fallback'] else ''} | {rec['executed']} | {rec['unexecuted']} | {c['挪动无效']} | {c['窗口放不下']} | {c['物理拒绝']} | "
+                 f"{c[G1_ABS]} | {c[G1_COMMON]} | {'是' if rec['common'] >= G1_QUOTA else '**否**'} |")
+    reach = {SHORT[t]: [sum(rec["common"] >= G1_QUOTA for rec in recs if rec["text"] == t), G1_NK[t]] for t in texts}
+    L.append("\n- 达到 10 条共同合格的来源：" + "；".join(f"{k} {v[0]}/{v[1]}（{100 * v[0] / v[1]:.0f}%）" for k, v in reach.items())
+             + f"；走了 P95 回退的来源 {sum(rec['fallback'] for rec in recs)} 条（"
+             + "、".join(f"{SHORT[rec['text']]} {rec['demo']}" for rec in recs if rec["fallback"]) + "）。")
+    zf = {SHORT[t]: [sum(rec["common"] >= G1_QUOTA for rec in recs if rec["text"] == t and rec["faithful"] == fa) for fa in (True, False)] for t in texts}
+    L.append("- 零偏移下忠实 / 不忠实的来源里达到 10 条的：" + "；".join(
+        f"{SHORT[t]} {zf[SHORT[t]][0]}/{sum(rec['faithful'] for rec in recs if rec['text'] == t)}、"
+        f"{zf[SHORT[t]][1]}/{sum(not rec['faithful'] for rec in recs if rec['text'] == t)}" for t in texts) + "。")
+    data["sources"] = [{k: rec[k] for k in ("i", "task", "demo", "text", "faithful", "grasp", "fallback", "executed", "unexecuted", "common", "counts")}
+                       for rec in recs]
+    data["reach10"] = reach
+
+    # ---------------- 4. 拒绝原因 ----------------
+    L.append("\n## 4. 拒绝原因（首次 / 全部可判定；顺序：挪动无效 → 窗口放不下 → 补救规则 → 物理重筛 → 增量重放）\n")
+    L.append("| 原因 | 首次 | 全部 | #1 首次 | #7 首次 | #2 首次 |")
+    L.append("|---|---|---|---|---|---|")
+    rej = [r for r in rows if r["category"] != G1_COMMON]
+    rd = {}
+    for why in G1_FAIL_ORDER:
+        first = [r for r in rej if r.get("first_reason") == why]
+        allr = [r for r in rej if why in r.get("all_reasons", [])]
+        if not first and not allr:
+            continue
+        rd[why] = {"first": len(first), "all": len(allr), **{SHORT[t]: sum(r["text"] == t for r in first) for t in texts}}
+        L.append(f"| {why} | {len(first)} | {len(allr)} | " + " | ".join(str(rd[why][SHORT[t]]) for t in texts) + " |")
+    data["reasons"] = rd
+    rf = [r for r in rows if r.get("rescue_fail")]
+    tab = {}
+    for r in rf:
+        f = r["rescue_fail"]
+        k = (f["reason"], {"w1": "窗口 1", "w2": "窗口 2", "fixed": "固定步"}[f["kind"]], f["axis"])
+        tab[k] = tab.get(k, 0) + 1
+    L.append(f"\n- 补救失败 {len(rf)} 次（其中物理拒绝 {sum(r['category'] == '物理拒绝' for r in rf)}、只在绝对模式下合格 {sum(r['category'] == G1_ABS for r in rf)}），"
+             "按原因 × 所在 × 轴：" + "；".join(f"{a}、{b}、{c} {n}" for (a, b, c), n in sorted(tab.items(), key=lambda kv: -kv[1])) + "。")
+    mv = {}
+    for r in rows:
+        if r["category"] == "挪动无效":
+            mv[r["why"]] = mv.get(r["why"], 0) + 1
+    L.append("- 挪动无效的原因（前 8 位）：" + "；".join(f"{k} {v}" for k, v in sorted(mv.items(), key=lambda kv: -kv[1])[:8]) + "。")
+    nf = [r for r in rows if r["category"] == "窗口放不下"]
+    L.append(f"- 窗口放不下 {len(nf)} 次：窗口 1 放不下 {sum(not r['fit1'] for r in nf)}、窗口 2 放不下 {sum(not r['fit2'] for r in nf)}。")
+    data["rescue_fail"] = {f"{a}|{b}|{c}": n for (a, b, c), n in tab.items()}
+
+    # ---------------- 5. R² ----------------
+    L.append("\n## 5. R²（P1 的定义；逐轴带截距回归；毫米）\n")
+    orig_all, _, _ = load_sources()
+    cand = {(s["task"], s["demo"]) for s in srcs}
+    src_of = {(s["task"], s["demo"]): s for s in srcs}
+    gen_x, gen_e, gen_w = {t: [] for t in texts}, {t: [] for t in texts}, {t: [] for t in texts}
+    for r in com:
+        z = np.load(d / "npz" / "common" / f"{r['task']}__{r['demo']}__{r['attempt']:02d}.npz")
+        s = src_of[(r["task"], r["demo"])]
+        gen_x[r["text"]].append(1000 * z["obj0_new"][:2])
+        gen_e[r["text"]].append(1000 * z["eef_target"][s["t_c"], :2])
+        gen_w[r["text"]].append(win(r))
+    L.append("| 指令 | 轴 | (a) 原始训练示教 | (b) P3 筛选后的来源 | (c) G1 共同合格 | (d) 加权（q = 0.5） | 门槛 | (d) 达到 |")
+    L.append("|---|---|---|---|---|---|---|---|")
+    r2 = {}
+    for t in texts:
+        oa = [x for x in orig_all if x["text"] == t]
+        ob = [x for x in oa if (x["task"], x["demo"]) in cand]
+        xa, ea = 1000 * np.array([x["x0"] for x in oa]), 1000 * np.array([x["e_tc"] for x in oa])
+        xb, eb = 1000 * np.array([x["x0"] for x in ob]), 1000 * np.array([x["e_tc"] for x in ob])
+        xc, ec = np.array(gen_x[t]), np.array(gen_e[t])
+        ra, rb, rc = S.axis_regression(xa, ea), S.axis_regression(xb, eb), S.axis_regression(xc, ec)
+        wa = np.array([x["T"] - 7 for x in oa], dtype=np.float64)
+        wc = np.array(gen_w[t], dtype=np.float64)
+        q = 0.5
+        w = np.r_[(1 - q) * wa / wa.sum(), q * wc / wc.sum()]
+        rdw = S.axis_regression_weighted(np.r_[xa, xc], np.r_[ea, ec], w)
+        r2[SHORT[t]] = {"n": [len(oa), len(ob), len(xc)], "a": ra["r2"].tolist(), "b": rb["r2"].tolist(), "c": rc["r2"].tolist(), "d": rdw["r2"].tolist(),
+                        "beta_c": rc["beta"].tolist(), "beta_d": rdw["beta"].tolist(), "V_d": rdw["V"].tolist(), "gate": list(G1_R2_GATE[t]),
+                        "ok": [bool(rdw["r2"][j] >= G1_R2_GATE[t][j]) for j in range(2)]}
+        for j, ax in enumerate("XY"):
+            L.append(f"| {SHORT[t]} | {ax} | {ra['r2'][j]:.3f}（n {len(oa)}） | {rb['r2'][j]:.3f}（n {len(ob)}） | {rc['r2'][j]:.3f}（n {len(xc)}） | "
+                     f"{rdw['r2'][j]:.3f} | {G1_R2_GATE[t][j]} | {'是' if r2[SHORT[t]]['ok'][j] else '**否**'} |")
+    L.append("\n- (a) 与 P1 的 R²x / R²y 相同（#1 0.238 / 0.624，#7 0.339 / 0.493，#2 0.205 / 0.531）时，说明 x、e 的取法一致。"
+             "(d) 不是 G1 的验收关，G3 再按实际采样核实；全局 R² 高也可能缺某一侧，要和第 2 节的方向统计一起看。")
+    data["r2"] = r2
+
+    # ---------------- 6. 训练支撑 ----------------
+    sup = {}
+    for t in texts:
+        pa = [{"xy": [float(v) for v in x["x0"]], "source": f"{x['task']}/{x['demo']}", "attempt": None} for x in orig_all if x["text"] == t]
+        pb = []
+        for r in com:
+            if r["text"] == t:
+                z = np.load(d / "npz" / "common" / f"{r['task']}__{r['demo']}__{r['attempt']:02d}.npz")
+                pb.append({"xy": [float(v) for v in z["obj0_new"][:2]], "source": f"{r['task']}/{r['demo']}", "attempt": r["attempt"]})
+        sup[SHORT[t]] = {"a_original": pa, "b_generated": pb}
+    (d / "support.json").write_text(json.dumps({"frame": "world", "unit": "m", "points": sup}, ensure_ascii=False, indent=1))
+    L.append("\n## 6. 训练支撑（support.json；世界系水平位置）\n")
+    L.append("参照点 = 原始训练示教的被操作物体位置沿 8 个扇区中心方向挪 2 / 5 厘米；距离 = 到最近支撑点的水平距离（毫米），(a) ∪ (b)，括号里是只对 (a)。\n")
+    L.append("| 指令 | 支撑点 (a) / (b) | 挪动 | " + " | ".join(f"S{k} 中位 / P90" for k in range(8)) + " |")
+    L.append("|---|---|---|" + "---|" * 8)
+    sd = {}
+    for t in texts:
+        A = np.array([p_["xy"] for p_ in sup[SHORT[t]]["a_original"]])
+        B = np.array([p_["xy"] for p_ in sup[SHORT[t]]["b_generated"]]).reshape(-1, 2)
+        U = np.r_[A, B]
+        for dist in (0.02, 0.05):
+            cells = []
+            for k in range(8):
+                u = np.array([np.cos(np.radians(45 * k)), np.sin(np.radians(45 * k))])
+                P = A + dist * u
+                du = 1000 * np.min(np.linalg.norm(P[:, None, :] - U[None], axis=2), axis=1)
+                da = 1000 * np.min(np.linalg.norm(P[:, None, :] - A[None], axis=2), axis=1)
+                sd[f"{SHORT[t]} {int(100 * dist)}cm S{k}"] = {"union": [float(np.median(du)), float(np.percentile(du, 90)), float(du.max())],
+                                                             "a_only": [float(np.median(da)), float(np.percentile(da, 90)), float(da.max())]}
+                cells.append(f"{np.median(du):.1f} / {np.percentile(du, 90):.1f}（{np.median(da):.1f}）")
+            L.append(f"| {SHORT[t]} | {len(A)} / {len(B)} | {int(100 * dist)} 厘米 | " + " | ".join(cells) + " |")
+    data["support_dist"] = sd
+
+    # ---------------- 7. 增量重放 ----------------
+    dv = [r["delta_replay"]["tcp_dev_mm_max"] for r in com]
+    L.append("\n## 7. 增量重放（共同合格）\n")
+    L.append(f"- 终态成功 {sum(r['delta_replay']['success'] for r in com)}/{len(com)}；TCP 与绝对模式之差（每条的最大值）中位 {np.median(dv):.2g}、最大 {max(dv):.2g} 毫米（排查线 0.1）。")
+    data["delta_replay"] = {"success": sum(r["delta_replay"]["success"] for r in com), "n": len(com), "median": float(np.median(dv)), "max": float(max(dv))}
+
+    # ---------------- 8. 成本 ----------------
+    tot = {}
+    for rec in recs:
+        for k, (n, t_) in rec["timing"]["cost"].items():
+            c = tot.setdefault(k, [0, 0.0])
+            c[0] += n
+            c[1] += t_
+    walls = [rec["timing"]["wall"] for rec in recs]
+    reg = json.load(open(d / "regression.json"))["summary"] if (d / "regression.json").exists() else None
+    nm = {"zero": "零偏移参照", "p95": "P95 参照", "run": "生成重放（含筛选）", "delta": "增量重放", "setup_only": "只做落稳（挪动无效、窗口放不下）"}
+    L.append("\n## 8. 成本（全量生成；各来源累计）\n")
+    L.append("- " + "；".join(f"{nm[k]} {v[0]} 次、{v[1] / 60:.1f} 分钟" for k, v in tot.items()) + f"；每条来源墙钟中位 {np.median(walls):.0f} 秒、合计 {sum(walls) / 60:.1f} 分钟（并行前）。")
+    if reg:
+        L.append("- 回归（步 2）：" + "；".join(f"{nm[k]} {v[0]} 次、{v[1]:.0f} 秒" for k, v in reg["cost"].items()) + "。")
+    data["cost"] = tot
+
+    # ---------------- 9. 预测对照 ----------------
+    yn = lambda b: "成立" if b else "不成立"
+    allcov = all(acc[SHORT[t]]["cover_ok"] for t in texts)
+    alln = all(acc[SHORT[t]]["neff_ok"] for t in texts)
+    nfail = [SHORT[t] for t in texts if not acc[SHORT[t]]["neff_ok"]]
+    ntot = len(com)
+    frac = {k: v[0] / v[1] for k, v in reach.items()}
+    c7 = [r for r in com if r["text"] == I7]
+    s0 = sum(g1_sector(r["achieved"]) == 0 for r in c7)
+    allr2 = all(all(r2[SHORT[t]]["ok"]) for t in texts)
+    L.append("\n## 9. 预测对照\n")
+    L.append(f"- Claude 1：三条指令的来源覆盖都过线——{yn(allcov)}（" + "、".join(f"{SHORT[t]} {acc[SHORT[t]]['cover']}" for t in texts) + "）。")
+    L.append(f"- Claude 2：三条指令的 N_eff 都过线——{yn(alln)}（" + "、".join(f"{SHORT[t]} {acc[SHORT[t]]['neff']:.2f}" for t in texts) + "）"
+             + (f"；不过的：{'、'.join(nfail)}" if nfail else "") + "。")
+    L.append(f"- Claude 3：共同合格总数落在 950~1200——{yn(950 <= ntot <= 1200)}（{ntot}）。")
+    L.append(f"- Claude 4：#7 达到 10 条的来源比例低于 #1、#2 各自的比例——{yn(frac['#7'] < frac['#1'] and frac['#7'] < frac['#2'])}"
+             f"（#1 {frac['#1']:.2f}、#7 {frac['#7']:.2f}、#2 {frac['#2']:.2f}）。")
+    L.append(f"- Claude 5：#7 共同合格里实测偏移在 +x 扇区的占比 < 1/16——{yn(len(c7) > 0 and s0 / len(c7) < 1 / 16)}（{s0}/{len(c7)}"
+             + (f" = {s0 / len(c7):.3f}" if c7 else "") + "）。")
+    L.append(f"- Claude 6：(d) 层 6 个 R² 全部达到门槛——{yn(allr2)}。")
+    L.append("- Astra：未登记。")
+    data["predictions"] = {"cover_all": allcov, "neff_all": alln, "neff_fail": nfail, "total_common": ntot, "reach_frac": frac,
+                           "c7_sector0": [s0, len(c7)], "r2_all": allr2}
+    L.append("\n口径：只描述；不外推到训练结果；\"未执行\"与\"被拒绝\"分开报。G1 的接受数只针对这张请求表与这套规则。")
+
+    # ---------------- 产出：results.json、HDF5 ----------------
+    keep = ("i", "j", "seed", "task", "demo", "text", "attempt", "r", "theta", "requested", "achieved", "dz", "valid", "why", "L1", "fit1", "fit2",
+            "L1_act", "L2_act", "category", "first_reason", "all_reasons", "reasons", "rescue_fail", "first_violation", "tracking_mm", "tc_rel",
+            "delta_replay", "source_faithful", "source_grasp")
+    data["rows"] = [{k: r.get(k) for k in keep} | ({"n_pause": r["pause"]["n_pause"]} if "pause" in r else {}) for r in rows]
+    data["unexecuted"] = {"total": sum(rec["unexecuted"] for rec in recs), **{SHORT[t]: sum(rec["unexecuted"] for rec in recs if rec["text"] == t) for t in texts}}
+    DATA_OUT.mkdir(parents=True, exist_ok=True)
+    train, val, instructions, cfg = train_split()
+    manifest = split_manifest(cfg, train, val, instructions)
+    tr = {(s["task"], s["demo"]) for s in train}
+    prov = json.dumps(Pv.collect(out_dir=d), ensure_ascii=False)
+    for kind, out in outs.items():
+        S_ = com if kind == "common" else abs_
+        gen_cfg = {"design": {"H1": Dg.H1, "H2": Dg.H2, "M": Dg.M, "V": Dg.V, "LIFT": Dg.LIFT, "z_e": "EefTarget 标签的 z"},
+                   "requests": "runs/demogen/g1/requests.json（136 × 40，70 毫米圆盘内按面积均匀）", "requests_sha256": h,
+                   "progress_rule": "暂停式推进（CLAUDE.md P4b）：本步推进合法就推进；否则只有保持上一偏移也合法、且仍能按时完成时才暂停一个索引；"
+                                    "禁止跳步追赶；两种都不合法 / 终点逾期 / 固定步越界 / 旋转越界判补救失败",
+                   "bound": 1.0, "bound_meaning": "增量标签平移、旋转各分量 |a| ≤ 1（物理边界）", "quota": G1_QUOTA, "max_attempts": G1_N,
+                   "set": "共同合格（物理筛选全部通过、补救成功）" if kind == "common" else "只在绝对模式下合格（物理筛选全部通过、补救失败）",
+                   "config": "D+G：绝对目标、完全同步、G、保持 10 步", "env_seed": 0, "settle_steps": 10, "mujoco": mujoco.__version__,
+                   "filters": "与 P4 相同，窗口换成实际长度", "pen_margin": PEN_MARGIN}
+        with h5py.File(out, "w") as f:
+            f.attrs["generation_config"] = json.dumps(gen_cfg, ensure_ascii=False)
+            f.attrs["split"] = json.dumps({"n_val_demos": 2, "split_seed": 42})
+            f.attrs["extracted_sha256"] = Pv.sha256_file(Config().states_path)
+            f.attrs["split_manifest_sha256"] = Pv.sha256_bytes(manifest.encode("utf-8"))
+            f.attrs["requests_sha256"] = h
+            f.attrs["provenance"] = prov
+            g = f.create_group("demos")
+            for r in S_:
+                if (r["task"], r["demo"]) not in tr:
+                    raise SystemExit(f"来源 {r['task']} {r['demo']} 不是训练示教")
+                z = np.load(d / "npz" / kind / f"{r['task']}__{r['demo']}__{r['attempt']:02d}.npz")
+                T = T_of[(r["task"], r["demo"])]
+                assert len(z["flats"]) == T + 1 and len(z["eef_target"]) == T
+                hh = g.create_group(f"{r['task']}__{r['demo']}__{r['attempt']:02d}")
+                for name, k in (("states", "flats"), ("actions_eef_target", "eef_target"), ("actions_delta", "delta"), ("commands_absolute", "commands"),
+                                ("delta_grade_pos", "grade_pos"), ("delta_grade_rot", "grade_rot"), ("segment_id", "segment_id"),
+                                ("is_interpolated", "is_interpolated"), ("offset", "offset"), ("n1", "n1"), ("n2", "n2"), ("paused", "paused")):
+                    hh.create_dataset(name, data=z[k])
+                hh.create_dataset("source_frame_id", data=np.arange(T))
+                s = src_of[(r["task"], r["demo"])]
+                at = {"source_demo_ids": json.dumps([f"{r['task']}/{r['demo']}"]), "instruction": r["text"], "generation_seed": json.dumps(r["seed"]),
+                      "attempt": r["attempt"], "sampled_offset": r["requested"], "achieved_offset": r["achieved"], "settle_steps": 10,
+                      "env_mode": "absolute", "tracking_error_mm": json.dumps(r["tracking_mm"]), "reference_object_id": s["obj"],
+                      "reference_pose_source": z["obj0_src"], "reference_pose_new": z["obj0_new"],
+                      "applied_transform": json.dumps({"object_translation_xy": r["requested"], "trajectory_offset_xy": r["achieved"]}),
+                      "windows": json.dumps([[0, r["L1_act"]], [s["t_lift"], r["L2_act"]]]), "delta_common_set": kind == "common",
+                      "L1_act": r["L1_act"], "L2_act": r["L2_act"], "L_nominal": r["L1"], "n_pauses": r["pause"]["n_pause"]}
+                if kind == "absolute_only":
+                    at["rescue_fail"] = json.dumps(r["rescue_fail"], ensure_ascii=False)
+                for k, v in at.items():
+                    hh.attrs[k] = v
+        L.append(f"\n生成数据：{out}（{len(S_)} 条）。")
+    write(d, L, data)
+
+
+def cmd_g1(args):
+    step = args.step
+    if step == "requests":
+        return g1_requests(args)
+    if step == "regression":
+        return g1_regression(args)
+    if step == "regression_merge":
+        return g1_regression_merge(args)
+    if step == "run":
+        return g1_run(args)
+    if step == "report":
+        return g1_report(args)
+    raise SystemExit("g1 要给 --step requests|regression|regression_merge|run|report")
+
+
 def cmd_p4(args):
     if args.report:
         return p4_report(args)
@@ -3502,7 +4296,7 @@ def cmd_p25(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4", "p4b"))
+    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4", "p4b", "g1"))
     ap.add_argument("--force", action="store_true")                 # 覆盖已有报告（只在核对代码时用）
     ap.add_argument("--group", default=None)                        # p25：A / B / C / D
     ap.add_argument("--report", action="store_true")                # p25 / p26：合并、出报告
@@ -3515,9 +4309,12 @@ def main():
     ap.add_argument("--seg", action="store_true")                   # p26c：截段重放
     ap.add_argument("--warm", action="store_true")                  # p26c：热启动的单因素对照
     ap.add_argument("--phase", default=None, choices=("equiv", "rescue"))   # p4b：等价性（69 条）/ 补救（44 条）
+    ap.add_argument("--step", default=None)                         # g1：requests / regression / regression_merge / run / report
+    ap.add_argument("--outdir", default=None)                       # g1 --step run：输出目录（默认 runs/demogen/g1；续跑一致性核对用）
+    ap.add_argument("--sources", default=None)                      # g1 --step run：只跑这些来源序号（逗号分隔）
     args = ap.parse_args()
     {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25, "p26": cmd_p26, "p26b": cmd_p26b, "p26c": cmd_p26c, "p4": cmd_p4,
-     "p4b": cmd_p4b}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
+     "p4b": cmd_p4b, "g1": cmd_g1}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
 
 
 if __name__ == "__main__":

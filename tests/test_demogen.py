@@ -305,6 +305,20 @@ def test_pause_all_legal_matches_offset_traj(T, d, L, tl):
     assert np.array_equal(seg, s0) and np.array_equal(interp, i0)
 
 
+def test_axis_regression_weighted():
+    """G1 (d) 层的加权回归：权重相等时与 axis_regression 相同；整数权重等于把样本重复相应次数。"""
+    rng = np.random.default_rng(3)
+    x = rng.normal(size=(40, 2))
+    e = 0.8 * x + 0.3 * rng.normal(size=(40, 2))
+    a = S.axis_regression(x, e)
+    b = S.axis_regression_weighted(x, e, np.full(40, 2.5))
+    assert all(np.allclose(a[k], b[k], rtol=1e-12, atol=1e-12) for k in a)
+    w = rng.integers(1, 4, size=40)
+    c = S.axis_regression_weighted(x, e, w)
+    d = S.axis_regression(np.repeat(x, w, axis=0), np.repeat(e, w, axis=0))
+    assert all(np.allclose(c[k], d[k], rtol=1e-12, atol=1e-12) for k in c)
+
+
 def test_command_at_matches_commands_from_labels():
     """P4b 逐步生成的命令与 P4 整条生成的命令逐位相同。"""
     from cerebel.actions import exp_so3, mat_to_rot6d

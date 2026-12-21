@@ -49,6 +49,18 @@ def axis_regression(x, e):
     return {"beta": beta, "alpha": e.mean(0) - beta * x.mean(0), "r2": C * C / (V * Ve), "V": V, "C": C, "Ve": Ve}
 
 
+def axis_regression_weighted(x, e, w):
+    """加权的逐轴带截距回归（G1 报告 (d) 层：原始与生成两侧按计划采样权重合在一起）。w：[n] 非负权重（内部归一化）。
+    加权均值、加权总体方差与协方差；权重相等时与 axis_regression 相同（数值上到舍入误差）。返回的键同 axis_regression。"""
+    w = np.asarray(w, dtype=np.float64)
+    w = w / w.sum()
+    mx, me = w @ x, w @ e
+    dx, de = x - mx, e - me
+    V, C, Ve = w @ (dx * dx), w @ (dx * de), w @ (de * de)
+    beta = C / V
+    return {"beta": beta, "alpha": me - beta * mx, "r2": C * C / (V * Ve), "V": V, "C": C, "Ve": Ve}
+
+
 def theory(V, C, Ve, D):
     """生成后的理论值（逐轴）：(R′², ΔMSE, ΔMSE′)。单位与输入一致（如 mm²）。"""
     return (C + D) ** 2 / ((V + D) * (Ve + D)), C * C / V, (C + D) ** 2 / (V + D)
@@ -82,5 +94,7 @@ if __name__ == "__main__":                                          # 自检
     assert np.allclose(reg["beta"], 1.5, atol=0.05) and np.all(reg["r2"] > 0.98)
     r2, d0, d1 = theory(1.0, 1.0, 1.0, 0.0)
     assert r2 == 1 and d0 == d1 == 1
+    rw = axis_regression_weighted(x, e, np.ones(len(x)))
+    assert all(np.allclose(rw[k], reg[k], rtol=1e-12, atol=1e-12) for k in reg)
     assert icc_anova([[1, 1], [0, 0], [1, 1], [0, 0]]) == 1.0 and icc_anova([[1, 0], [0, 1]]) < 0
     print("demogen.stats 自检通过")
