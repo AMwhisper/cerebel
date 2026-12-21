@@ -197,6 +197,29 @@ class Replayer:
             out["snaps"] = snaps
         return out
 
+    def run_adaptive(self, T, choose, after=None, t_close=None):
+        """P4b：逐步决定命令的重放（run 的默认路径不变）。choose(t) 在第 t 步执行之前调用、返回这一步的命令（可以读当前状态，
+        如 controller_pose）；after(t, goal_pos, goal_ori)（可选）在执行之后调用。返回值与 run 相同。"""
+        sc, ph = self.scene, self.scene.physics
+        step0 = sc.substeps.step_index + 1
+        flats, gp, go = [self.flat()], [], []
+        for t in range(T):
+            c = choose(t)
+            if t == t_close:
+                sc.substeps.mark("before_first_close")
+            sc.step(c)
+            ctrl = ph.arm_controller()
+            gp.append(np.array(ctrl.goal_pos, dtype=np.float64))
+            go.append(np.array(ctrl.goal_ori, dtype=np.float64))
+            if after is not None:
+                after(t, gp[-1], go[-1])
+            flats.append(self.flat())
+        return {"flats": np.array(flats), "goal_pos": np.array(gp), "goal_ori": np.array(go), "rec": sc.substeps.arrays(), "step0": step0}
+
+    def controller_pose(self):
+        """控制器下一次 set_goal 会读到的 grip site 位姿（先 sim.forward()，不改状态；与记录器第 0 个子步的 tcp_pos / tcp_mat 同一个量）。"""
+        return self.scene.physics.controller_eef_pose()
+
     def check(self, goal):
         return self.scene.check(goal)
 

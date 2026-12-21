@@ -287,5 +287,92 @@ def test_onestep_gripper_and_valid_steps():
     assert valid_steps(b) == [t for t in range(8, T - 1) if t >= 15]
 
 
+
+@pytest.mark.parametrize("T,d,L,tl", [(100, [0.05, 0.0], 15, 60), (80, [-0.013, 0.031], 11, 40), (120, [0.0, -0.07], 21, 70),
+                                      (94, [0.0499999, 0.0], 15, 55)])
+def test_pause_all_legal_matches_offset_traj(T, d, L, tl):
+    """P4b：合法性恒为真时，偏移序列、段、is_interpolated 与 P4 的 offset_traj / segment_ids 逐位相同。"""
+    from cerebel.demogen.pause import pause_segments, simulate
+    o, sch = simulate(T, d, L, tl, L + 2, tl + L + 1, lambda t, x: True)
+    ref, _, _ = Dg.offset_traj(T, d, tl, L, L)
+    assert np.array_equal(o, ref)
+    sm = sch.summary()
+    assert sm["n_pause"] == 0 and sm["failed"] is None and (sm["L1_act"], sm["L2_act"]) == (L, L)
+    assert sch.n1.tolist() == [min(t, L) for t in range(tl)] + [L] * (T - tl)
+    assert sch.n2.tolist() == [0] * tl + [min(t - tl, L) for t in range(tl, T)]
+    seg, interp = pause_segments(T, tl, sch.n1, sch.n2, L, sm["L2_act"])
+    s0, i0 = Dg.segment_ids(T, tl, L, L)
+    assert np.array_equal(seg, s0) and np.array_equal(interp, i0)
+
+
+def test_command_at_matches_commands_from_labels():
+    """P4b 逐步生成的命令与 P4 整条生成的命令逐位相同。"""
+    from cerebel.actions import exp_so3, mat_to_rot6d
+    from cerebel.demogen.labels import command_at, commands_from_labels
+    rng = np.random.default_rng(1)
+    T = 30
+    labels = np.c_[rng.normal(size=(T, 3)) * 0.2, [mat_to_rot6d(exp_so3(rng.normal(size=3))) for _ in range(T)], np.sign(rng.normal(size=T))]
+    o, _, _ = Dg.offset_traj(T, [0.031, -0.047], 18, 8, 8)
+    cmd, lab = commands_from_labels(labels, o)
+    for t in range(T):
+        c1, l1 = command_at(labels[t], o[t])
+        assert np.array_equal(c1, cmd[t]) and np.array_equal(l1, lab[t])
+
+
+def test_pause_decisions():
+    """P4b：给定合法性序列时的进度与决定（推进 / 暂停 / 两种都不合法 / 终点逾期 / 固定步越界 / 旋转越界），失败后续跑不再暂停。"""
+    from cerebel.demogen.pause import FAIL_BOTH, FAIL_FIXED, FAIL_LATE, FAIL_ROT, PauseSchedule, offset_at, pause_segments, simulate
+    T, L, tl, d = 40, 5, 20, np.array([0.03, 0.0])
+    o_of = lambda n, w=1: offset_at(1 if w == 1 else tl + 1, n if w == 1 else L, 0 if w == 1 else n, L, tl, d)
+
+    def only_hold(steps, prev, w=1):                               # 在这些步只有"保持上一偏移"（进度 prev）合法
+        return lambda t, x: t not in steps or np.array_equal(x, o_of(prev, w))
+    # 暂停一次（窗口 1 第 2 步）：n1 = 0,1,1,2,3,4,5，完成晚 1 步
+    o, sch = simulate(T, d, L, tl, 10, 30, only_hold({2}, 1))
+    assert sch.n1[:8].tolist() == [0, 1, 1, 2, 3, 4, 5, 5] and sch.paused.tolist().count(True) == 1 and sch.paused[2]
+    assert sch.summary()["L1_act"] == 6 and sch.failed is None and np.array_equal(o[2], o[1])
+    # 暂停达到满偏移的那条命令（t = L）
+    o, sch = simulate(T, d, L, tl, 10, 30, only_hold({L}, L - 1))
+    assert sch.paused[L] and sch.n1[L] == 4 and sch.completion()[0] == L + 1
+    # 两种都不合法：第 2 步失败，照常推进；之后再遇到不合法也不暂停
+    o, sch = simulate(T, d, L, tl, 10, 30, lambda t, x: t not in (2, 3))
+    assert sch.failed == {"step": 2, "reason": FAIL_BOTH, "kind": "w1"} and not sch.paused.any() and sch.n_out == 2
+    assert sch.n1[:6].tolist() == [0, 1, 2, 3, 4, 5] and np.array_equal(o, Dg.offset_traj(T, d, tl, L, L)[0])
+    # 终点逾期：没有余量（D1 = L）时保持合法也不能暂停
+    o, sch = simulate(T, d, L, tl, L, 30, only_hold({2}, 1))
+    assert sch.failed["reason"] == FAIL_LATE and sch.failed["step"] == 2 and not sch.paused.any()
+    # 余量正好 1 步：第一次暂停可以，第二次逾期
+    sch = PauseSchedule(T, d, L, tl, L + 1, 30)
+    for t in range(T):
+        prev = int(sch.n1[t - 1]) if 0 < t < tl else 0
+        sch.step(t, lambda x, t=t, prev=prev: ((t not in (2, 3)) or np.array_equal(x, o_of(prev)), 0.0))
+    assert sch.paused[2] and sch.failed == {"step": 3, "reason": FAIL_LATE, "kind": "w1"} and sch.completion()[0] == L + 1
+    # 固定步越界：t = t_lift（o = d_A）不合法
+    o, sch = simulate(T, d, L, tl, 10, 30, lambda t, x: t != tl)
+    assert sch.failed == {"step": tl, "reason": FAIL_FIXED, "kind": "fixed"} and sch.kind[0] == "fixed" and sch.kind[L + 1] == "fixed"
+    # 窗口 2 的第一个可调步暂停：n2 仍为 0（o = d_A），这一帧在段 B 里但不算插值；实际窗口 2 长 L + 1
+    o, sch = simulate(T, d, L, tl, 10, 30, only_hold({tl + 1}, 0, w=2))
+    sm = sch.summary()
+    assert sch.paused[tl + 1] and sm["n_pause_w2"] == 1 and sm["L2_act"] == L + 1 and np.array_equal(o[tl + 1], d)
+    seg, interp = pause_segments(T, tl, sch.n1, sch.n2, L, sm["L2_act"])
+    assert seg[tl - 1] == "A" and seg[tl + L] == "B" and seg[tl + L + 1] == "C"
+    assert not interp[tl + 1] and interp[tl + 2] and not interp[tl + L + 1]
+    # 旋转越界：执行之后标记；从下一步起不再暂停；同一步平移已失败时保留平移的原因
+    sch = PauseSchedule(T, d, L, tl, 10, 30)
+    for t in range(T):
+        sch.step(t, lambda x, t=t: (t != 3, 0.0) if t != 2 else (True, 0.0))
+        if t == 2:
+            sch.mark_rotation(2)
+    assert sch.failed == {"step": 2, "reason": FAIL_ROT, "kind": "w1"} and not sch.paused.any()
+    sch = PauseSchedule(T, d, L, tl, 10, 30)
+    for t in range(T):
+        sch.step(t, lambda x, t=t: (t != 2, 0.0))
+        if t == 2:
+            sch.mark_rotation(2)
+    assert sch.failed["reason"] == FAIL_BOTH
+    with pytest.raises(ValueError):                                 # 窗口放不下
+        PauseSchedule(T, d, L, tl, L - 1, 30)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))

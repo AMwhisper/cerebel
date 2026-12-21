@@ -16,7 +16,7 @@
   cerebel.evaluation 的 chains / metrics / contacts / failures  不载入 LIBERO，可以离线分析已有结果
   cerebel.evaluation.follow  位置扰动下的指标，只读 results.json：只用 numpy（不载入 torch、scipy、h5py、训练数据、环境）
   cerebel.envs.libero.substeps  子步接触记录器：不载入 LIBERO、torch、训练数据
-  cerebel.demogen.design / stats / labels  示教生成的冻结设计、P1 统计、标签：只用 numpy；demogen.replay 导入时不载入 LIBERO
+  cerebel.demogen.design / stats / labels / pause  示教生成的冻结设计、P1 统计、标签、P4b 的暂停式推进：只用 numpy；demogen.replay 导入时不载入 LIBERO
 """
 import json
 import subprocess
@@ -52,6 +52,7 @@ RULES = {
     "cerebel.demogen.design": ENV_AND_DATA + ("torch", "scipy"),
     "cerebel.demogen.stats": ENV_AND_DATA + ("torch", "scipy"),
     "cerebel.demogen.labels": ENV_AND_DATA + ("torch", "scipy"),
+    "cerebel.demogen.pause": ENV_AND_DATA + ("torch", "scipy"),
     "cerebel.demogen.fidelity": SIM + ("h5py", "rclpy", "cerebel.data", "torch", "scipy"),
     "cerebel.demogen.replay": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),   # 重放器只在构造时载入 LIBERO
 }

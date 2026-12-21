@@ -28,6 +28,13 @@ def commands_from_labels(labels, offset):
     return cmd, lab
 
 
+def command_at(label, offset):
+    """单步版本的 commands_from_labels（P4b 逐步决定偏移时用，运算与之逐位相同）：label [10]、offset [2] → (命令 [7]，EefTarget 标签 [10])。"""
+    lab = np.array(label, dtype=np.float64)
+    lab[:2] += np.asarray(offset, dtype=np.float64)
+    return np.r_[lab[:3], log_so3(rot6d_to_mat(lab[3:9])), lab[9]], lab
+
+
 def delta_labels(p_c, R_c, p_goal, R_goal, gripper):
     """增量标签 [T, 7]：p_c [T, 3]、R_c [T, 3, 3]（控制器 set_goal 时读到的 grip site 位姿），p_goal、R_goal（读回的目标），夹爪 [T]。"""
     T = len(p_c)

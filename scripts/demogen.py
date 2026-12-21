@@ -17,6 +17,9 @@
     python -u scripts/demogen.py p26c --report         # P2.6 最后一轮的报告（含出口核对）
     python -u scripts/demogen.py p4 --part k --nparts 3   # P4 有限规模试生成（300 次尝试，只作诊断），按指令分 3 份并行
     python -u scripts/demogen.py p4 --report             # P4 的报告 → runs/demogen/p4/，生成数据 → data/cerebel/demogen/pilot_p4.hdf5
+    python -u scripts/demogen.py p4b --phase equiv --part k --nparts 3    # P4b 第 3 步：69 条共同示教用带暂停的代码路径重跑（等价性）
+    python -u scripts/demogen.py p4b --phase rescue --part k --nparts 3   # P4b 第 4、5 步：44 条增量越界的示教各补救重放一次、完整重筛
+    python -u scripts/demogen.py p4b --report                              # P4b 的报告 → runs/demogen/p4b/，恢复的 → pilot_p4b.hdf5
 """
 import argparse
 import json
@@ -2420,14 +2423,124 @@ def p4_p95(refs, phase, k, L1, L2):
     return float(np.percentile([p4_phase_value(r, phase, k, r["t_lift"], L1, L2) for r in refs], 95))
 
 
+def p4_judge(cx, row, run, cmds, lab, o, L1, L2, R_prev0):
+    """重放之后的全部筛选与标签（P4 与 P4b 共用；P4 用 L1 = L2 = L，P4b 用实际窗口长度）。row 原地更新（P4 的字段）。
+    cx：来源级的上下文 {"rp", "s", "goal", "z"（D+G 零偏移重放）, "refs"（P95 参照）, "unmoved", "dlo", "dhi", "esc", "eof", "po", "Ro"}。
+    R_prev0：第 0 步之前的目标朝向（保持结束时控制器的目标朝向）。→ {"a_d", "g_pos", "g_rot", "tcp0"}。"""
+    from cerebel.actions import rot_angle
+    from cerebel.demogen import fidelity as Fd
+    from cerebel.demogen.labels import delta_labels, forward_reconstruct, grade, reconstruction_error
+    from cerebel.demogen.replay import contact_violations, grasp_frames, step_rows, support_classes, unmoved_displacement
+    rp, s, goal, z, refs = cx["rp"], cx["s"], cx["goal"], cx["z"], cx["refs"]
+    dlo, dhi, esc, eof, po, Ro = cx["dlo"], cx["dhi"], cx["esc"], cx["eof"], cx["po"], cx["Ro"]
+    T, obj = s["T"], s["obj"]
+    success = bool(rp.check(goal))
+    rec = run["rec"]
+    rows, step = step_rows(rec, run["step0"], T)
+    tcp0, Rc = rec["tcp_pos"][rows], rec["tcp_mat"][rows]
+    p_eo, R_eo = grasp_frames(rec, rows, obj)
+    support = support_classes(rec, rows[0], obj)
+    cmap, _ = p4_cmap(rec, s, goal)
+    # 标签：读回核对、增量标签、正向重建、分级、EefTarget 归一化范围
+    tw = np.array([rp.scene.target_to_world(c)[0] for c in cmds])
+    a_d = delta_labels(tcp0, Rc, run["goal_pos"], run["goal_ori"], cmds[:, 6])
+    P_, R_, nz = forward_reconstruct(tcp0, Rc, a_d, R_prev0=np.array(R_prev0))
+    pe, re_ = reconstruction_error(P_, R_, run["goal_pos"], run["goal_ori"])
+    g_pos, g_rot = grade(a_d, dlo, dhi)
+    e_out = int(np.any(np.abs(lab * esc + eof) > 1, axis=1).sum())
+    row.update(readback=float(np.abs(tw - run["goal_pos"]).max()), recon_pos=pe, recon_rot=re_, zero_rot=int(nz),
+               grade_pos=[int((g_pos == g).sum()) for g in (0, 1, 2)], grade_rot=[int((g_rot == g).sum()) for g in (0, 1, 2)],
+               eeft_out_frames=e_out)
+    # 跟踪：实际 TCP 与平移后的源末端路径；t_c 时刻末端相对物体的位姿与源示教之差
+    trk = np.linalg.norm(tcp0 - (s["eef"][:T] + np.c_[o, np.zeros(T)]), axis=1)
+    row["tracking_mm"] = {"median": float(1000 * np.median(trk)), "p95": float(1000 * np.percentile(trk, 95)), "max": float(1000 * trk.max())}
+    tc = s["t_c"]
+    row["tc_rel"] = {"dp_mm": float(1000 * np.linalg.norm(p_eo[tc] - po[tc])), "dR_deg": float(np.degrees(rot_angle(R_eo[tc], Ro[tc])))}
+    # 筛选 1：终态、非目标物体
+    um = unmoved_displacement(rec, step, cx["unmoved"])
+    row.update(success=success, unmoved_max=max(um.values()) if um else 0.0, unmoved=um)
+    if not success:
+        row["reasons"].append("终态失败")
+    if um and max(um.values()) >= 0.01:
+        row["reasons"].append("非目标物体位移")
+    # 筛选 2：接触规则（继承 / 新增）
+    win = [(1, 0, L1), (2, s["t_lift"], L2)]
+    viol = contact_violations(rec, step, win, obj, support, bodies=True)
+    zv = contact_violations(z["rec"], z["step"], win, obj, z["support"], bodies=True)
+    zkeys = {(w, bp) for _, _, w, _, bp in zv}
+    bn = rp.scene.physics.model.body_id2name
+    uniq = {}
+    for sr, stp, w, why, bp in viol:
+        uniq.setdefault((w, bp), {"window": w, "bodies": [bn(i) for i in bp], "reason": why, "inherited": (w, bp) in zkeys,
+                                  "first_step": stp, "rows": 0})
+        uniq[(w, bp)]["rows"] += 1
+    row["violations"] = list(uniq.values())
+    if viol:
+        sr, stp, w, why, _ = viol[0]
+        sb = int(rec["meta"][sr, 1])
+        row["first_violation"] = {"step": stp, "substep": sb, "rel_t_lift": stp - s["t_lift"] + sb / 25, "window": w, "reason": why}
+        row["reasons"].append("接触违规")
+    # 筛选 3：双窗口忠实度
+    row["drift"] = []
+    bad = False
+    for Lw in sorted({15, max(15, L2)}):
+        Dg, Do = Fd.drift(p_eo, R_eo, s["t_lift"], Lw), Fd.drift(po, Ro, s["t_lift"], Lw)
+        ok = bool(Dg[0] <= Do[0] + Fd.DELTA_P and Dg[1] <= Do[1] + Fd.DELTA_R)
+        row["drift"].append({"L": Lw, "D": list(Dg), "D_orig": list(Do), "ok": ok})
+        bad |= not ok
+    if bad:
+        row["reasons"].append("抓取漂移")
+    # 筛选 4：穿透（五类 × 四个阶段，500 Hz 筛选；20 Hz 只报告）
+    pen = Fd.penetration_table(rec, cmap, Fd.phase_masks(rec, step, s["t_lift"], {"W1": (0, L1), "W2": (s["t_lift"], L2)}))
+    checks, cl_fail, pen_fail = [], [], []
+    for ph in P4_PHASES:
+        for kc, c in enumerate(Fd.CATS):
+            src = p4_phase_value(z, ph, kc, s["t_lift"], L1, L2)
+            fallback = not z["grasp"][0]                # 来源零偏移下没有建立有效抓取
+            p95 = p4_p95(refs, ph, kc, L1, L2) if fallback and c in ("grasped", "target") else None
+            thr, rule = (p95, "P95") if fallback and c == "grasped" else (src + PEN_MARGIN, "源+1")
+            thr_c = p95 if fallback and c in ("grasped", "target") else src + PEN_MARGIN    # 并行统计：放置目标也回退
+            g500 = pen[ph][c]["500"]
+            checks.append({"phase": ph, "cat": c, "gen": g500, "gen20": pen[ph][c]["20"], "src": src, "thr": thr, "rule": rule,
+                           "thr_claude": thr_c, "ok": g500 <= thr, "ok_claude": g500 <= thr_c})
+            if g500 > thr:
+                pen_fail.append(f"{c}/{ph}")
+            if g500 > thr_c:
+                cl_fail.append(f"{c}/{ph}")
+    row["pen_checks"] = checks
+    row["pen_fail"], row["pen_fail_claude"] = pen_fail, cl_fail
+    if pen_fail:
+        row["reasons"].append("穿透")
+    row["deep"] = Fd.deep_penetrations(rec, step, cmap, PEN_CAP)
+    row["grasp"] = Fd.valid_grasp(rec, step, obj, support)
+    others = [rr for rr in row["reasons"] if rr != "穿透"]
+    row["accepted"] = not row["reasons"]
+    row["accepted_claude"] = not others and not cl_fail
+    row["accepted_cap5"] = row["accepted"] and max(ck["gen"] for ck in checks) <= PEN_CAP
+    return {"a_d": a_d, "g_pos": g_pos, "g_rot": g_rot, "tcp0": tcp0}
+
+
+def p4_delta_replay(rp_d, run, fixtures, a_d, tcp0, goal, T, pose7):
+    """在增量模式环境里用增量标签重放一次（从生成示教的 s_0 出发：setup_mid、G、qacc_warmstart = 0，再 reset_goal）。"""
+    from cerebel.demogen.replay import GRIPPER_OPEN, step_rows
+    rp_d.setup_mid(run["flats"][0], fixtures, GRIPPER_OPEN)
+    rp_d.sync()
+    rd = rp_d.run(a_d)
+    rrec = rd["rec"]
+    rrows, _ = step_rows(rrec, rd["step0"], T)
+    dev = np.linalg.norm(rrec["tcp_pos"][rrows] - tcp0, axis=1)
+    return {"success": bool(rp_d.check(goal)), "tcp_dev_mm_median": float(1000 * np.median(dev)),
+            "tcp_dev_mm_max": float(1000 * dev.max()),
+            "obj_end_dev_mm": float(1000 * np.linalg.norm(pose7(rd["flats"][-1])[:3] - pose7(run["flats"][-1])[:3]))}
+
+
 def p4_part(args):
     """P4 的一份（按来源下标分份）：每条来源先重跑 D+G 零偏移（与 group_DG.json 核对），再做 20 次尝试。"""
-    from cerebel.actions import quat_to_mat, rot_angle
+    from cerebel.actions import quat_to_mat
     from cerebel.demogen import fidelity as Fd
     from cerebel.demogen.design import offset_traj, segment_ids, window1_fits, window2_fits, window_len
-    from cerebel.demogen.labels import commands_from_labels, delta_labels, forward_reconstruct, grade, reconstruction_error
-    from cerebel.demogen.replay import (GRIPPER_OPEN, Replayer, contact_violations, grasp_frames, step_rows, support_classes,
-                                        unmoved_displacement)
+    from cerebel.demogen.labels import commands_from_labels
+    from cerebel.demogen.replay import Replayer
     from cerebel.envs.libero import instruction_specs, task_id_by_name
     from cerebel.envs.libero.specs import OBJECTS, TCP_OFFSET_QUAT
     from cerebel.evaluation.diagnostics import unmoved_objects
@@ -2508,100 +2621,13 @@ def p4_part(args):
                 o, _, _ = offset_traj(T, d_A, s["t_lift"], L, L)
                 cmds, lab = commands_from_labels(s["labels"], o)
                 run = rp.run(cmds, t_close=s["t_c"])
-                success = bool(rp.check(goal))
-                rec = run["rec"]
-                rows, step = step_rows(rec, run["step0"], T)
-                tcp0, Rc = rec["tcp_pos"][rows], rec["tcp_mat"][rows]
-                p_eo, R_eo = grasp_frames(rec, rows, obj)
-                support = support_classes(rec, rows[0], obj)
-                cmap, _ = p4_cmap(rec, s, goal)
-                # 标签：读回核对、增量标签、正向重建、分级、EefTarget 归一化范围
-                tw = np.array([rp.scene.target_to_world(c)[0] for c in cmds])
-                a_d = delta_labels(tcp0, Rc, run["goal_pos"], run["goal_ori"], cmds[:, 6])
-                P_, R_, nz = forward_reconstruct(tcp0, Rc, a_d, R_prev0=np.array(st["poses"]["after_hold"]["goal_R"]))
-                pe, re_ = reconstruction_error(P_, R_, run["goal_pos"], run["goal_ori"])
-                g_pos, g_rot = grade(a_d, dlo, dhi)
-                e_out = int(np.any(np.abs(lab * esc + eof) > 1, axis=1).sum())
-                row.update(readback=float(np.abs(tw - run["goal_pos"]).max()), recon_pos=pe, recon_rot=re_, zero_rot=int(nz),
-                           grade_pos=[int((g_pos == g).sum()) for g in (0, 1, 2)], grade_rot=[int((g_rot == g).sum()) for g in (0, 1, 2)],
-                           eeft_out_frames=e_out)
-                # 跟踪：实际 TCP 与平移后的源末端路径；t_c 时刻末端相对物体的位姿与源示教之差
-                trk = np.linalg.norm(tcp0 - (s["eef"][:T] + np.c_[o, np.zeros(T)]), axis=1)
-                row["tracking_mm"] = {"median": float(1000 * np.median(trk)), "p95": float(1000 * np.percentile(trk, 95)), "max": float(1000 * trk.max())}
-                tc = s["t_c"]
-                row["tc_rel"] = {"dp_mm": float(1000 * np.linalg.norm(p_eo[tc] - po[tc])), "dR_deg": float(np.degrees(rot_angle(R_eo[tc], Ro[tc])))}
-                # 筛选 1：终态、非目标物体
-                um = unmoved_displacement(rec, step, unmoved[text])
-                row.update(success=success, unmoved_max=max(um.values()) if um else 0.0, unmoved=um)
-                if not success:
-                    row["reasons"].append("终态失败")
-                if um and max(um.values()) >= 0.01:
-                    row["reasons"].append("非目标物体位移")
-                # 筛选 2：接触规则（继承 / 新增）
-                win = [(1, 0, L), (2, s["t_lift"], L)]
-                viol = contact_violations(rec, step, win, obj, support, bodies=True)
-                zv = contact_violations(z["rec"], z["step"], win, obj, z["support"], bodies=True)
-                zkeys = {(w, bp) for _, _, w, _, bp in zv}
-                bn = rp.scene.physics.model.body_id2name
-                uniq = {}
-                for sr, stp, w, why, bp in viol:
-                    uniq.setdefault((w, bp), {"window": w, "bodies": [bn(i) for i in bp], "reason": why, "inherited": (w, bp) in zkeys,
-                                              "first_step": stp, "rows": 0})
-                    uniq[(w, bp)]["rows"] += 1
-                row["violations"] = list(uniq.values())
-                if viol:
-                    sr, stp, w, why, _ = viol[0]
-                    sb = int(rec["meta"][sr, 1])
-                    row["first_violation"] = {"step": stp, "substep": sb, "rel_t_lift": stp - s["t_lift"] + sb / 25, "window": w, "reason": why}
-                    row["reasons"].append("接触违规")
-                # 筛选 3：双窗口忠实度
-                row["drift"] = []
-                bad = False
-                for Lw in sorted({15, max(15, L)}):
-                    Dg, Do = Fd.drift(p_eo, R_eo, s["t_lift"], Lw), Fd.drift(po, Ro, s["t_lift"], Lw)
-                    ok = bool(Dg[0] <= Do[0] + Fd.DELTA_P and Dg[1] <= Do[1] + Fd.DELTA_R)
-                    row["drift"].append({"L": Lw, "D": list(Dg), "D_orig": list(Do), "ok": ok})
-                    bad |= not ok
-                if bad:
-                    row["reasons"].append("抓取漂移")
-                # 筛选 4：穿透（五类 × 四个阶段，500 Hz 筛选；20 Hz 只报告）
-                pen = Fd.penetration_table(rec, cmap, Fd.phase_masks(rec, step, s["t_lift"], {"W1": (0, L), "W2": (s["t_lift"], L)}))
-                checks, cl_fail, pen_fail = [], [], []
-                for ph in P4_PHASES:
-                    for kc, c in enumerate(Fd.CATS):
-                        src = p4_phase_value(z, ph, kc, s["t_lift"], L, L)
-                        fallback = not z["grasp"][0]                # 来源零偏移下没有建立有效抓取
-                        p95 = p4_p95(refs, ph, kc, L, L) if fallback and c in ("grasped", "target") else None
-                        thr, rule = (p95, "P95") if fallback and c == "grasped" else (src + PEN_MARGIN, "源+1")
-                        thr_c = p95 if fallback and c in ("grasped", "target") else src + PEN_MARGIN    # 并行统计：放置目标也回退
-                        g500 = pen[ph][c]["500"]
-                        checks.append({"phase": ph, "cat": c, "gen": g500, "gen20": pen[ph][c]["20"], "src": src, "thr": thr, "rule": rule,
-                                       "thr_claude": thr_c, "ok": g500 <= thr, "ok_claude": g500 <= thr_c})
-                        if g500 > thr:
-                            pen_fail.append(f"{c}/{ph}")
-                        if g500 > thr_c:
-                            cl_fail.append(f"{c}/{ph}")
-                row["pen_checks"] = checks
-                row["pen_fail"], row["pen_fail_claude"] = pen_fail, cl_fail
-                if pen_fail:
-                    row["reasons"].append("穿透")
-                row["deep"] = Fd.deep_penetrations(rec, step, cmap, PEN_CAP)
-                row["grasp"] = Fd.valid_grasp(rec, step, obj, support)
-                others = [rr for rr in row["reasons"] if rr != "穿透"]
-                row["accepted"] = not row["reasons"]
-                row["accepted_claude"] = not others and not cl_fail
-                row["accepted_cap5"] = row["accepted"] and max(ck["gen"] for ck in checks) <= PEN_CAP
+                cx = {"rp": rp, "s": s, "goal": goal, "z": z, "refs": refs, "unmoved": unmoved[text], "dlo": dlo, "dhi": dhi,
+                      "esc": esc, "eof": eof, "po": po, "Ro": Ro}
+                ev = p4_judge(cx, row, run, cmds, lab, o, L, L, st["poses"]["after_hold"]["goal_R"])
+                a_d, g_pos, g_rot, tcp0 = ev["a_d"], ev["g_pos"], ev["g_rot"], ev["tcp0"]
                 # 已接受的：存轨迹，并在增量模式环境里用增量标签重放一次
                 if row["accepted"]:
-                    rp_d.setup_mid(run["flats"][0], fixtures, GRIPPER_OPEN)
-                    rp_d.sync()
-                    rd = rp_d.run(a_d)
-                    rrec = rd["rec"]
-                    rrows, _ = step_rows(rrec, rd["step0"], T)
-                    dev = np.linalg.norm(rrec["tcp_pos"][rrows] - tcp0, axis=1)
-                    row["delta_replay"] = {"success": bool(rp_d.check(goal)), "tcp_dev_mm_median": float(1000 * np.median(dev)),
-                                           "tcp_dev_mm_max": float(1000 * dev.max()),
-                                           "obj_end_dev_mm": float(1000 * np.linalg.norm(pose7(rd["flats"][-1])[:3] - pose7(run["flats"][-1])[:3]))}
+                    row["delta_replay"] = p4_delta_replay(rp_d, run, fixtures, a_d, tcp0, goal, T, pose7)
                     seg, interp = segment_ids(T, s["t_lift"], L, L)
                     np.savez_compressed(d / "accepted" / f"{s['task']}__{s['demo']}__{k_att:02d}.npz", flats=run["flats"], eef_target=lab,
                                         delta=a_d, commands=cmds, grade_pos=g_pos, grade_rot=g_rot, offset=o, segment_id=seg.astype("S1"),
@@ -2851,10 +2877,620 @@ def p4_report(args):
     write(d, L, data)
 
 
+# ======================================================================
+# P4b：暂停式推进的补救重放（设计见 CLAUDE.md"P4b"）
+# ======================================================================
+P4B_FIELDS = ("accepted", "reasons", "success", "unmoved", "violations", "drift", "pen_checks", "deep", "grasp", "tracking_mm", "tc_rel",
+              "delta_replay")
+P4B_ARRAYS = ("flats", "eef_target", "delta", "commands", "offset", "tcp", "grade_pos", "grade_rot", "segment_id", "is_interpolated",
+              "obj0_src", "obj0_new")
+# 附表（Agents/tasks/P4b_expected_44.md，开跑前与 P4 的记录逐条核对过）：(指令, 来源, 尝试号) → (L, 首次越界步 t_f, 所在)
+P4B_EXPECT = {
+    **{(I1, "demo_12", a): (L, t, "W2") for a, L, t in ((7, 13, 68), (11, 16, 69), (15, 19, 69), (19, 22, 69))},
+    **{(I1, "demo_14", a): (L, t, "W2") for a, L, t in ((7, 13, 74), (11, 16, 74), (15, 19, 74), (19, 22, 75))},
+    (I1, "demo_24", 0): (7, 7, "W1*"), (I1, "demo_24", 15): (19, 68, "W2"), (I1, "demo_24", 19): (22, 68, "W2"),
+    (I1, "demo_38", 11): (16, 62, "W2"),
+    **{(I7, "demo_28", a): (L, t, w) for a, L, t, w in ((0, 7, 5, "W1"), (2, 7, 60, "W2"), (4, 13, 5, "W1"), (6, 13, 60, "W2"),
+                                                       (8, 16, 6, "W1"), (10, 16, 60, "W2"))},
+    **{(I7, "demo_34", a): (L, t, w) for a, L, t, w in ((4, 13, 7, "W1"), (6, 13, 69, "W2"), (8, 16, 8, "W1"), (10, 16, 68, "W2"),
+                                                       (12, 19, 8, "W1"), (14, 19, 69, "W2"))},
+    **{(I7, "demo_43", a): (L, t, w) for a, L, t, w in ((0, 7, 6, "W1"), (4, 13, 6, "W1"), (6, 13, 67, "W2"), (8, 16, 6, "W1"),
+                                                       (10, 16, 67, "W2"), (12, 19, 6, "W1"), (14, 19, 68, "W2"))},
+    **{(I2, "demo_25", a): (L, t, "W2") for a, L, t in ((9, 16, 52), (13, 19, 52))},
+    **{(I2, "demo_35", a): (L, t, "W2") for a, L, t in ((5, 13, 51), (9, 16, 52), (13, 19, 53), (17, 22, 54))},
+    **{(I2, "demo_40", a): (L, t, "W2") for a, L, t in ((5, 13, 59), (9, 16, 60), (13, 19, 60), (17, 22, 61))},
+    **{(I2, "demo_44", a): (L, t, "W2") for a, L, t in ((1, 7, 42), (5, 13, 43), (9, 16, 43))},
+}
+P4B_HOLD_FAIL = {(I1, "demo_24", 0): 1.073465236038606, (I7, "demo_43", 0): 1.0026716861430436}   # 首次越界步上"保持"也不合法
+
+
+def p4b_targets():
+    """P4 的物理接受里：共同集合（平移、旋转分级 2 的步数都为 0）69 条、平移越界 44 条（与附表相同）。"""
+    rows = json.load(open(OUT / "p4/results.json"))["rows"]
+    acc = [r for r in rows if r["accepted"]]
+    common = {(r["text"], r["demo"], r["attempt"]): r for r in acc if r["grade_pos"][2] == 0 and r["grade_rot"][2] == 0}
+    rescue = {(r["text"], r["demo"], r["attempt"]): r for r in acc if r["grade_pos"][2] > 0}
+    if len(common) != 69 or len(rescue) != 44 or set(rescue) != set(P4B_EXPECT) or any(r["grade_rot"][2] for r in acc):
+        raise SystemExit(f"P4 的目标集合与预期不同（共同 {len(common)}、越界 {len(rescue)}），停下")
+    return common, rescue
+
+
+def p4b_same(a, b):
+    """逐位相同（dtype、形状、字节）。"""
+    a, b = np.asarray(a), np.asarray(b)
+    return a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes()
+
+
+def p4b_part(args):
+    """P4b 的一份（按指令分份）：--phase equiv（69 条共同示教的等价性）或 rescue（44 条补救）。每条来源先重跑 D+G 零偏移（与 group_DG.json 核对）。"""
+    import time
+    from cerebel.actions import POS_SCALE, ROT_SCALE, log_so3, quat_to_mat
+    from cerebel.demogen import design as Dsg
+    from cerebel.demogen import fidelity as Fd
+    from cerebel.demogen.labels import command_at
+    from cerebel.demogen.pause import FAIL_BOTH, PauseSchedule, pause_segments
+    from cerebel.demogen.replay import Replayer
+    from cerebel.envs.libero import instruction_specs, task_id_by_name
+    from cerebel.envs.libero.specs import OBJECTS, TCP_OFFSET_QUAT
+    from cerebel.evaluation.diagnostics import unmoved_objects
+
+    phase = args.phase
+    assert phase in ("equiv", "rescue"), "p4b 要给 --phase equiv|rescue 或 --report"
+    d = OUT / "p4b"
+    for sub in ("accepted", "diagnostic"):
+        (d / sub).mkdir(parents=True, exist_ok=True)
+    path = d / f"{phase}_part{args.part}of{args.nparts}.json"
+    if path.exists() and not args.force:
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    common, rescue = p4b_targets()
+    targets = common if phase == "equiv" else rescue
+    srcs = p4_sources()
+    _, _, _, cfg = train_split()
+    unmoved = {t: [v["object"] for v in tab.values()] for t, tab in unmoved_objects(cfg, 2, 42).items()}
+    goal_of = {x["text"]: x["goal"] for x in instruction_specs()}
+    dlo, dhi, _, _ = p4_norm_range("runs/libero/names_aug_objaug/ep0100.pt")
+    _, _, esc, eof = p4_norm_range("runs/libero/names_aug_objaug_eeft/ep0100.pt")
+    dgrows = {(x["text"], x["demo"]): x for x in json.load(open(OUT / "p26c/group_DG.json"))["sources"]}
+    C = quat_to_mat(TCP_OFFSET_QUAT)
+    cost = {"zero": [0, 0.0], "p95": [0, 0.0], "run": [0, 0.0], "delta": [0, 0.0]}
+    refs_cache, rows_out = {}, []
+    rp = rp_d = cur = None
+    t_start = time.perf_counter()
+
+    def stop(msg):
+        path.with_suffix(".partial.json").write_text(json.dumps({"rows": rows_out, "stopped": msg}, ensure_ascii=False, default=float))
+        raise SystemExit(msg + "，停下")
+
+    for si, s in enumerate(srcs):
+        if si * args.nparts // len(srcs) != args.part:
+            continue
+        text, T, obj = s["text"], s["T"], s["obj"]
+        mine = sorted(k[2] for k in targets if k[:2] == (text, s["demo"]))
+        goal = goal_of[text]
+        if s["task"] != cur:
+            for r in (rp, rp_d):
+                if r:
+                    r.close()
+            rp = Replayer(task_id_by_name(s["task"]), control="absolute")
+            rp_d = Replayer(task_id_by_name(s["task"]), control="delta")
+            rp.scene.substeps.forces = True
+            cur = s["task"]
+        states, mf = source_raw(s["task"], s["demo"])
+        fixtures = rp.scene.demo_fixture_placement(mf)
+        ext = source_extracted(s["task"], s["demo"])
+        i_obj = OBJECTS.index(obj)
+        po, Ro = Fd.orig_grasp_frames(ext["eef_pos"][:T], ext["eef_quat"][:T], ext["obj_pos"][:T, i_obj], ext["obj_quat"][:T, i_obj], C)
+        # ---- 第 2 步：该来源的 D+G 零偏移重跑（每条来源都跑，与 group_DG.json 核对）；P95 参照只在零偏移下没有有效抓取时 ----
+        t0 = time.perf_counter()
+        z = p4_run_zero(rp, s, goal)
+        cost["zero"][0] += 1
+        cost["zero"][1] += time.perf_counter() - t0
+        x = dgrows[(text, s["demo"])]
+        if not (z["success"] == x["success"] and list(z["D15"]) == x["D"]["15"]):
+            stop(f"{SHORT[text]} {s['demo']} 的 D+G 零偏移重跑与 group_DG.json 不同")
+        z_faithful = faithful_row(x)
+        t0 = time.perf_counter()
+        n_before = len(refs_cache.get(text, []))
+        refs = p4_refs(text, s["task"], goal, refs_cache) if not z["grasp"][0] else None
+        if refs is not None and not n_before:
+            cost["p95"][0] += len(refs)
+            cost["p95"][1] += time.perf_counter() - t0
+        print(f"[P4b {phase} {SHORT[text]} {s['demo']}] 零偏移与 group_DG.json 相同（成功 {z['success']}、忠实 {z_faithful}、有效抓取 {z['grasp']}）；"
+              f"目标尝试 {mine}", flush=True)
+        if not mine:
+            continue
+        nq = rp.scene.physics.mj_model.nq
+        qa, va = rp.scene.physics._free_joint(obj)
+        vo = states[0, 1 + nq + va:1 + nq + va + 6]
+        obj_v0 = {"lin": float(np.linalg.norm(vo[:3])), "ang": float(np.linalg.norm(vo[3:]))}
+        pose7 = lambda flat: np.asarray(flat[1 + qa:1 + qa + 7], dtype=np.float64)
+        cx = {"rp": rp, "s": s, "goal": goal, "z": z, "refs": refs, "unmoved": unmoved[text], "dlo": dlo, "dhi": dhi,
+              "esc": esc, "eof": eof, "po": po, "Ro": Ro}
+        D1, D2 = s["t_near"] - 1, min(s["t_far"], s["t_r"] - Dsg.M)
+        tl = s["t_lift"]
+        for k_att in mine:
+            key = (text, s["demo"], k_att)
+            p4r = targets[key]
+            ri, di = divmod(k_att, len(P4_DIRS))
+            r, (dname, u) = P4_RADII[ri], P4_DIRS[di]
+            req = (r * u[0], r * u[1])
+            assert (dname, abs(r - p4r["radius"]) < 1e-12, req) == (p4r["direction"], True, tuple(p4r["requested"]))
+            row = {"task": s["task"], "demo": s["demo"], "text": text, "attempt": k_att, "radius": r, "direction": dname,
+                   "requested": list(req), "source_faithful": z_faithful, "source_grasp": z["grasp"][0], "obj_v0": obj_v0,
+                   "reasons": [], "accepted": False, "accepted_claude": False, "accepted_cap5": False, "p4b": phase}
+            st = setup_source(rp, s, goal, req, seed=0, sync=True, settle=10, gripper_open=True)
+            row["valid"], row["why"] = bool(st["valid"]), st["why"]
+            row["achieved"] = [float(v) for v in st["d_A"]]
+            row["dz"] = st["dz"]
+            d_A = np.asarray(st["d_A"], dtype=np.float64)
+            L = Dsg.window_len(d_A)
+            if not st["valid"] or row["achieved"] != p4r["achieved"] or L != p4r["L1"]:
+                stop(f"{SHORT[text]} {s['demo']} 尝试 {k_att} 的落稳结果与 P4 不同（有效 {st['valid']}、L {L}/{p4r['L1']}）")
+            row.update(L1=L, L2=L, fit1=True, fit2=True)
+            sch = PauseSchedule(T, d_A, L, tl, D1, D2)
+            cmds, labs, offs, a_pre, Rcs = np.zeros((T, 7)), np.zeros((T, 10)), np.zeros((T, 2)), np.zeros((T, 3)), np.zeros((T, 3, 3))
+            cvec = {}
+
+            def choose(t):
+                p_c, R_c = rp.controller_pose()
+                Rcs[t] = R_c
+                cvec[t] = []
+
+                def legal(o):
+                    c, _ = command_at(s["labels"][t], o)
+                    a = (rp.scene.target_to_world(c)[0] - p_c) / POS_SCALE
+                    cvec[t].append(a)
+                    m = float(np.abs(a).max())
+                    return m <= 1.0, m
+                o = sch.step(t, legal)
+                c, lb = command_at(s["labels"][t], o)
+                cmds[t], labs[t], offs[t] = c, lb, o
+                a_pre[t] = (rp.scene.target_to_world(c)[0] - p_c) / POS_SCALE
+                return c
+
+            def after(t, gp, go):
+                if np.abs(log_so3(np.asarray(go) @ np.asarray(Rcs[t]).T) / ROT_SCALE).max() > 1.0:
+                    sch.mark_rotation(t)
+
+            t0 = time.perf_counter()
+            run = rp.run_adaptive(T, choose, after=after, t_close=s["t_c"])
+            cost["run"][0] += 1
+            cost["run"][1] += time.perf_counter() - t0
+            sm = sch.summary()
+            L1a, L2a = sm["L1_act"], sm["L2_act"]
+            if L1a is None or L2a is None or L1a > D1 or tl + L2a > D2:
+                stop(f"{SHORT[text]} {s['demo']} 尝试 {k_att} 的窗口没有按时完成（{sm}）")
+            ev = p4_judge(cx, row, run, cmds, labs, offs, L1a, L2a, st["poses"]["after_hold"]["goal_R"])
+            a_d, g_pos, g_rot, tcp0 = ev["a_d"], ev["g_pos"], ev["g_rot"], ev["tcp0"]
+            seg, interp = pause_segments(T, tl, sch.n1, sch.n2, L, L2a)
+            arr = {"flats": run["flats"], "eef_target": labs, "delta": a_d, "commands": cmds, "offset": offs, "tcp": tcp0,
+                   "grade_pos": g_pos, "grade_rot": g_rot, "segment_id": seg.astype("S1"), "is_interpolated": interp,
+                   "obj0_src": pose7(states[0]), "obj0_new": pose7(run["flats"][0])}
+            pre_ok = p4b_same(a_pre, a_d[:, :3])
+            if not pre_ok:
+                bad = np.where(~(a_pre == a_d[:, :3]).all(axis=1))[0]
+                stop(f"{SHORT[text]} {s['demo']} 尝试 {k_att}：发命令前算的平移候选标签与事后的 delta_labels 不同（第 {bad[:5].tolist()} 步）")
+            row["L1_act"], row["L2_act"] = L1a, L2a
+            row["pause"] = {**sm, "pause_steps": np.where(sch.paused)[0].tolist(),
+                            "cand": {str(t): sch.cand[t] for t in sorted(sch.cand) if sch.paused[t] or "hold" in sch.cand[t]
+                                     or (sm["failed"] and t == sm["failed"]["step"])},
+                            "out_pos": int((np.abs(a_d[:, :3]) > 1).any(axis=1).sum()), "out_rot": int((np.abs(a_d[:, 3:6]) > 1).any(axis=1).sum()),
+                            "out_z": int((np.abs(a_d[:, 2]) > 1).sum()), "deadline": [D1, D2],
+                            "slack_used": [L1a - L, L2a - L], "slack": [D1 - L, D2 - (tl + L)]}
+            row["rescue_ok"] = sm["failed"] is None
+            row["common"] = bool(row["rescue_ok"] and row["accepted"] and g_pos.max() < 2 and g_rot.max() < 2)
+            p4z = np.load(OUT / "p4/accepted" / f"{s['task']}__{s['demo']}__{k_att:02d}.npz")
+            if phase == "equiv":
+                eq = {"n_pause": sm["n_pause"] == 0, "failed": sm["failed"] is None, "L_act": (L1a, L2a) == (L, L), "pre": pre_ok}
+                eq.update({f"arr:{k}": p4b_same(arr[k], p4z[k]) for k in P4B_ARRAYS})
+            else:
+                tf = int(np.where(p4z["grade_pos"] == 2)[0][0])
+                eL, etf, eloc = P4B_EXPECT[key]
+                kind = sch.kind[tf]
+                loc = ("W1" if kind == "w1" else "W2" if kind == "w2" else "out") + ("*" if tf in (L, tl + L) and kind != "fixed" else "")
+                adv = cvec[tf][0]
+                oprev = p4z["offset"][tf - 1] if tf > 0 else np.zeros(2)
+                hold_ref = p4z["delta"][tf, 0:3] - np.r_[(p4z["offset"][tf] - oprev) / 0.05, 0.0]
+                hold_max = sch.cand[tf].get("hold")
+                first = "pause" if sch.paused[tf] else (sm["failed"]["reason"] if sm["failed"] and sm["failed"]["step"] == tf else "other")
+                want = FAIL_BOTH if key in P4B_HOLD_FAIL else "pause"
+                eq = {"t_f": tf == etf, "L": L == eL, "loc": loc == eloc,
+                      "prefix_flats": p4b_same(run["flats"][:tf + 1], p4z["flats"][:tf + 1]), "prefix_tcp": p4b_same(tcp0[:tf + 1], p4z["tcp"][:tf + 1]),
+                      **{f"prefix_{k}": p4b_same(arr[k][:tf], p4z[k][:tf]) for k in ("commands", "delta", "offset")},
+                      "no_pause_before": not sch.paused[:tf].any() and (sm["failed"] is None or sm["failed"]["step"] >= tf),
+                      "adv_label": p4b_same(adv, p4z["delta"][tf, 0:3]),
+                      "adv_max": abs(sch.cand[tf]["advance"] - float(np.abs(p4z["delta"][tf, 0:3]).max())) <= 1e-12,
+                      "hold_max": hold_max is not None and abs(hold_max - float(np.abs(hold_ref).max())) <= 1e-12,
+                      "first_decision": first == want, "pre": pre_ok}
+                if key in P4B_HOLD_FAIL:
+                    eq["hold_value"] = hold_max is not None and abs(hold_max - P4B_HOLD_FAIL[key]) <= 1e-12
+                row["t_f"], row["first_decision"], row["hold_max_tf"], row["adv_max_tf"] = tf, first, hold_max, sch.cand[tf]["advance"]
+            # 第 5 步：共同合格的做增量重放
+            if row["common"]:
+                t0 = time.perf_counter()
+                row["delta_replay"] = p4_delta_replay(rp_d, run, fixtures, a_d, tcp0, goal, T, pose7)
+                cost["delta"][0] += 1
+                cost["delta"][1] += time.perf_counter() - t0
+            if phase == "equiv":
+                new = json.loads(json.dumps({k: row.get(k) for k in P4B_FIELDS}, default=float))
+                eq.update({f"row:{k}": new[k] == p4r.get(k) for k in P4B_FIELDS})
+            row["checks"] = eq
+            rows_out.append(row)
+            bad = [k for k, v in eq.items() if not v]
+            tag = f"{SHORT[text]} {s['demo']} {int(100 * r)} 厘米 {dname}（尝试 {k_att}）"
+            if bad:
+                stop(f"{tag}：{'等价性' if phase == 'equiv' else '前缀 / 首个决定'}核对不符：{bad}")
+            if row["common"] and phase == "rescue":
+                dr = row["delta_replay"]
+                if not dr["success"] or dr["tcp_dev_mm_max"] > 0.1:
+                    stop(f"{tag}：补救成功的共同示教增量重放不符（成功 {dr['success']}，TCP 差最大 {dr['tcp_dev_mm_max']:.4f} 毫米）")
+            if phase == "rescue":
+                extra = {"n1": sch.n1, "n2": sch.n2, "paused": sch.paused,
+                         "cand_adv": np.array([sch.cand.get(t, {}).get("advance", np.nan) for t in range(T)]),
+                         "cand_hold": np.array([sch.cand.get(t, {}).get("hold", np.nan) for t in range(T)]),
+                         "goal_pos": run["goal_pos"], "goal_ori": run["goal_ori"]}
+                sub = "accepted" if row["common"] else "diagnostic"
+                np.savez_compressed(d / sub / f"{s['task']}__{s['demo']}__{k_att:02d}.npz", **arr, **extra)
+                row["same_as_p4"] = all(p4b_same(arr[k], p4z[k]) for k in P4B_ARRAYS)
+            dd = row["drift"][-1]
+            fl = sm["failed"]
+            print(f"  [{tag}] 暂停 {sm['n_pause']}（W1 {sm['n_pause_w1']}、W2 {sm['n_pause_w2']}），L_act {L1a}/{L2a}（L {L}）；"
+                  + (f"补救失败：第 {fl['step']} 步 {fl['reason']}；" if fl else "")
+                  + ("物理接受" if row["accepted"] else "物理拒绝：" + "、".join(row["reasons"]))
+                  + f"；{'共同合格' if row['common'] else '不合格'}（越界 平移 {row['pause']['out_pos']} 步、旋转 {row['pause']['out_rot']} 步；"
+                  f"D_p {1000 * dd['D'][0]:.1f}/{1000 * (dd['D_orig'][0] + Fd.DELTA_P):.1f} 毫米）"
+                  + (f"；增量重放 {'成功' if row['delta_replay']['success'] else '失败'}，TCP 差最大 {row['delta_replay']['tcp_dev_mm_max']:.4f} 毫米"
+                     if row["common"] else "") + f"；核对 {len(eq)} 项全部相同", flush=True)
+    for r in (rp, rp_d):
+        if r:
+            r.close()
+    path.write_text(json.dumps({"rows": rows_out, "cost": cost, "wall": time.perf_counter() - t_start}, ensure_ascii=False, default=float))
+    print(f"写入 {path}")
+
+
+def p4b_report(args):
+    """P4b 的报告：合并两个阶段的各份，汇总（CLAUDE.md"P4b"的统计口径），对照预测；写 equivalence.json、common_manifest.json、
+    data/cerebel/demogen/pilot_p4b.hdf5（只放 44 条中恢复的）。"""
+    import h5py
+    import mujoco
+    from cerebel import provenance as Pv
+    from cerebel.config import Config
+    from cerebel.data.libero_goal import split_manifest
+    from cerebel.demogen import design as Dg
+    from cerebel.demogen.pause import FAIL_ORDER
+
+    d = out_dir("p4b", args.force)
+    common, rescue = p4b_targets()
+    eqr, rsr, cost, wall = [], [], {}, {}
+    for phase, lst in (("equiv", eqr), ("rescue", rsr)):
+        parts = sorted(d.glob(f"{phase}_part*of*.json"))
+        if list(d.glob(f"{phase}_part*.partial.json")):
+            raise SystemExit(f"{phase} 有中途停下的份，停下")
+        wall[phase] = 0.0
+        for f in parts:
+            j = json.load(open(f))
+            lst += j["rows"]
+            wall[phase] = max(wall[phase], j["wall"])
+            for k, (n, t) in j["cost"].items():
+                c = cost.setdefault((phase, k), [0, 0.0])
+                c[0] += n
+                c[1] += t
+    ek = {(r["text"], r["demo"], r["attempt"]) for r in eqr}
+    rk = {(r["text"], r["demo"], r["attempt"]) for r in rsr}
+    if ek != set(common) or rk != set(rescue) or len(eqr) != 69 or len(rsr) != 44:
+        raise SystemExit(f"行数与目标不符（等价 {len(eqr)}、补救 {len(rsr)}），停下")
+    srcs = p4_sources()
+    order = [(s["text"], s["demo"]) for s in srcs]
+    T_of = {(s["text"], s["demo"]): s["T"] for s in srcs}
+    src_of = {(s["text"], s["demo"]): s for s in srcs}
+    key = lambda r: (order.index((r["text"], r["demo"])), r["attempt"])
+    eqr.sort(key=key)
+    rsr.sort(key=key)
+    p4rows = {(r["text"], r["demo"], r["attempt"]): r for r in json.load(open(OUT / "p4/results.json"))["rows"]}
+    rec_ = [r for r in rsr if r["common"]]
+    nrec = len(rec_)
+    cm = lambda r: f"{int(round(100 * r['radius']))}"
+    grp = lambda r: f"{SHORT[r['text']]} {r['direction']}"
+    L = ["# 示教生成 v2 · P4b：暂停式推进的补救重放\n",
+         "设计、规则、预期与预测见 CLAUDE.md\"P4b\"（开跑前提交）。配置 D+G（绝对目标、完全同步、G、保持 10 步），MuJoCo 3.8.1 默认设置；"
+         "筛选全部沿用 P4，只把窗口换成实际长度。\n"]
+    data = {"equiv": eqr, "rescue": rsr}
+
+    # ---------------- 0. 核对 ----------------
+    L.append("## 0. 核对\n")
+    L.append("- 第 2 步：每个阶段、每条来源的 D+G 零偏移重跑都与 group_DG.json 相同（终态、D(15)）；#2 demo_35 的 P95 参照（36 条来源）与 group_DG.json 相同"
+             "（终态、D(15)、落稳与正式重放五类穿透）。不同时程序会停下。")
+    n_chk = sum(len(r["checks"]) for r in eqr)
+    L.append(f"- 第 3 步（等价性）：69 条共同示教用带暂停的代码路径重跑，{sum(all(r['checks'].values()) for r in eqr)}/69 条的全部核对相同"
+             f"（每条 {len(eqr[0]['checks'])} 项、共 {n_chk} 项：暂停 0、补救失败 0、L_act = L、发命令前算的平移候选标签与事后的 delta_labels 逐位相同、"
+             f"NPZ 的 12 个数组逐位相同、results 行的 12 个筛选字段相同）。")
+    L.append(f"- 第 4 步（前缀与首个决定）：44 条 {sum(all(r['checks'].values()) for r in rsr)}/44 与附表相同（t_f、L、所在、首次越界步之前的轨迹逐位相同、"
+             "t_f 上推进候选的平移标签逐位相同、两个候选的 max|a_pos| 与全精度重算相差 ≤ 1e-12、首个决定）；"
+             f"首个决定：暂停 {sum(r['first_decision'] == 'pause' for r in rsr)}，两种都不合法 {sum(r['first_decision'] == '两种都不合法' for r in rsr)}。")
+    hv = {f"{SHORT[r['text']]} {r['demo']} 尝试 {r['attempt']}": r["hold_max_tf"] for r in rsr if r["first_decision"] != "pause"}
+    L.append("  - 首个决定即失败的两条，保持候选的 max|a_pos|：" + "；".join(f"{k} {v!r}" for k, v in hv.items()) + "。")
+    L.append(f"- 发命令前算的平移候选标签与事后的 delta_labels 逐位相同：等价 {sum(r['checks']['pre'] for r in eqr)}/69，补救 {sum(r['checks']['pre'] for r in rsr)}/44。")
+    same = [r for r in rsr if r["same_as_p4"]]
+    L.append(f"- 补救重放里与 P4 的轨迹逐位相同（12 个数组）的：{len(same)} 条（" + "、".join(f"{SHORT[r['text']]} {r['demo']} 尝试 {r['attempt']}" for r in same) + "）。")
+    rp_ = [r for r in rsr if r["common"]]
+    if rp_:
+        L.append(f"- 第 5 步：恢复的 {len(rp_)} 条增量重放全部终态成功，TCP 与绝对模式之差每条最大值的最大 "
+                 f"{max(r['delta_replay']['tcp_dev_mm_max'] for r in rp_):.4f} 毫米（排查线 0.1）。")
+
+    # ---------------- 1. 主结果 ----------------
+    L.append("\n## 1. 主结果\n")
+    L.append(f"- 恢复（共同合格）{nrec}/44；合并后的共同集合 69 + {nrec} = {69 + nrec}（物理接受 113 的 {100 * (69 + nrec) / 113:.1f}%）。"
+             "工程目标 ≥ 33/44 是提议，不是验收线。")
+    L.append("\n| 分组 | 补救对象 | 恢复 |")
+    L.append("|---|---|---|")
+    gtab = {}
+    for name, f in ([(SHORT[t], lambda r, t=t: r["text"] == t) for t in (I1, I7, I2)]
+                    + [(f"{x} 厘米", lambda r, x=x: cm(r) == x) for x in ("2", "4", "5", "6", "7")]
+                    + [(g, lambda r, g=g: grp(r) == g) for g in ("#1 -y", "#1 +x", "#7 +x", "#7 +y", "#2 -x")]
+                    + [(f"{SHORT[t]} {dm}", lambda r, t=t, dm=dm: (r["text"], r["demo"]) == (t, dm)) for t, dm in order]):
+        g = [r for r in rsr if f(r)]
+        if not g:
+            continue
+        gtab[name] = [sum(r["common"] for r in g), len(g)]
+        L.append(f"| {name} | {len(g)} | {gtab[name][0]} |")
+    data["groups"] = gtab
+    radii = ("2", "4", "5", "6", "7")
+    p4c = [sum(cm(r) == x for r in common.values()) for x in radii]
+    mg = [p4c[i] + sum(cm(r) == x for r in rec_) for i, x in enumerate(radii)]
+    phys = [sum(cm(r) == x for r in list(common.values()) + list(rescue.values())) for x in radii]
+    L.append("\n**合并后的共同集合，按半径**（2 / 4 / 5 / 6 / 7 厘米）\n")
+    L.append(f"- 物理接受 {' / '.join(map(str, phys))}；P4 共同 {' / '.join(map(str, p4c))}；P4 + P4b {' / '.join(map(str, mg))}。")
+    L.append(f"- 5 厘米档共同数 {mg[2]}/60（P4：{p4c[2]}/60）。")
+    n7 = lambda S: sum(1 for r in S if r["text"] == I7 and cm(r) == "5" and r["direction"] in ("+x", "+y"))
+    L.append(f"- #7 的 5 厘米 +x、+y：物理接受 {n7(rescue.values()) + n7(common.values())}，P4 共同 {n7(common.values())}，P4 + P4b {n7(common.values()) + n7(rec_)}。")
+    L.append("\n**按指令 × 方向**（物理接受 → P4 共同 → P4 + P4b 共同）\n")
+    L.append("| 指令 | +x | −x | +y | −y |")
+    L.append("|---|---|---|---|---|")
+    dirs = [n for n, _ in P4_DIRS]
+    tab = {}
+    for t in (I1, I7, I2):
+        cells = []
+        for dn in dirs:
+            a = sum(r["text"] == t and r["direction"] == dn for r in list(common.values()) + list(rescue.values()))
+            b = sum(r["text"] == t and r["direction"] == dn for r in common.values())
+            c = b + sum(r["text"] == t and r["direction"] == dn for r in rec_)
+            cells.append(f"{a} → {b} → {c}")
+            tab[f"{SHORT[t]} {dn}"] = [a, b, c]
+        L.append(f"| {SHORT[t]} | " + " | ".join(cells) + " |")
+    data["merged"] = {"by_radius": {"phys": phys, "p4": p4c, "p4b": mg}, "by_dir": tab}
+
+    # ---------------- 2. 失败拆分 ----------------
+    def first_fail(r):
+        if r["pause"]["failed"]:
+            return r["pause"]["failed"]["reason"]
+        if r["reasons"]:
+            return r["reasons"][0]
+        if not r["common"]:
+            return "标签越界"
+        if not r["delta_replay"]["success"]:
+            return "增量重放失败"
+        return None
+    for r in rsr:
+        r["first_fail"] = first_fail(r)
+    L.append("\n## 2. 失败拆分（首次失败环节：补救规则 → 物理重筛 → 增量重放）\n")
+    order_f = list(FAIL_ORDER) + ["终态失败", "非目标物体位移", "接触违规", "抓取漂移", "穿透", "标签越界", "增量重放失败"]
+    L.append("| 原因 | 首次 | 全部可判定 | " + " | ".join(("#1 -y", "#1 +x", "#7 +x", "#7 +y", "#2 -x")) + "（首次） |")
+    L.append("|---|---|---|---|---|---|---|---|")
+    ff = {}
+    for why in order_f:
+        first = [r for r in rsr if r["first_fail"] == why]
+        allr = [r for r in rsr if why == (r["pause"]["failed"] or {}).get("reason") or why in r["reasons"]]
+        if not first and not allr:
+            continue
+        ff[why] = {"first": len(first), "all": len(allr), **{g: sum(grp(r) == g for r in first) for g in ("#1 -y", "#1 +x", "#7 +x", "#7 +y", "#2 -x")}}
+        L.append(f"| {why} | {len(first)} | {len(allr)} | " + " | ".join(str(ff[why][g]) for g in ("#1 -y", "#1 +x", "#7 +x", "#7 +y", "#2 -x")) + " |")
+    L.append(f"| 恢复 | {nrec} | | " + " | ".join(str(sum(grp(r) == g for r in rec_)) for g in ("#1 -y", "#1 +x", "#7 +x", "#7 +y", "#2 -x")) + " |")
+    data["fail"] = ff
+    L.append("\n- 全部可判定：一条可计入多组；补救失败的诊断续跑轨迹也做了物理筛选，其物理原因计入。")
+
+    # ---------------- 3. 暂停统计 ----------------
+    L.append("\n## 3. 暂停统计（逐条；余量 = 附表的时限余量，用掉的 = L_act − L）\n")
+    L.append("| 指令 | 来源 | 半径 | 方向 | L | t_f | 暂停 W1 / W2 | L1_act / L2_act | 用掉 / 余量（W1；W2） | 补救 | 首次失败步（所在） | P4 越界 W1 / W2 / 窗口外、z 轴 | 物理 | 共同 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    risk = {}
+    for r in rsr:
+        z4 = np.load(OUT / "p4/accepted" / f"{r['task']}__{r['demo']}__{r['attempt']:02d}.npz")
+        s = src_of[(r["text"], r["demo"])]
+        bad = np.where((np.abs(z4["delta"][:, :3]) > 1).any(axis=1))[0]
+        Lr, tl = r["L1"], s["t_lift"]
+        w1 = int(sum(1 <= t <= Lr for t in bad))
+        w2 = int(sum(tl + 1 <= t <= tl + Lr for t in bad))
+        nz = int((np.abs(z4["delta"][:, 2]) > 1).sum())
+        risk[(r["text"], r["demo"], r["attempt"])] = (w1, w2, len(bad) - w1 - w2, nz)
+        pz = r["pause"]
+        fl = pz["failed"]
+        L.append(f"| {SHORT[r['text']]} | {r['demo']} | {cm(r)} | {r['direction']} | {Lr} | {r['t_f']} | {pz['n_pause_w1']} / {pz['n_pause_w2']} | "
+                 f"{pz['L1_act']} / {pz['L2_act']} | {pz['slack_used'][0]}/{pz['slack'][0]}；{pz['slack_used'][1]}/{pz['slack'][1]} | "
+                 f"{'成功' if not fl else fl['reason']} | {'' if not fl else str(fl['step']) + '（' + fl['kind'] + '）'} | "
+                 f"{w1} / {w2} / {len(bad) - w1 - w2}，z {nz} | {'接受' if r['accepted'] else '、'.join(r['reasons'])} | {'是' if r['common'] else '否'} |")
+    npz = [r["pause"]["n_pause"] for r in rsr]
+    L.append(f"\n- 暂停次数：合计 {sum(npz)}，每条中位 {np.median(npz):.0f}、最大 {max(npz)}；恢复的 {nrec} 条中位 "
+             f"{np.median([r['pause']['n_pause'] for r in rec_]) if rec_ else float('nan'):.0f}。")
+    for g in ("#1 -y", "#1 +x", "#7 +x", "#7 +y", "#2 -x"):
+        gg = [r for r in rsr if grp(r) == g]
+        L.append(f"  - {g}：暂停 W1 {sum(r['pause']['n_pause_w1'] for r in gg)}、W2 {sum(r['pause']['n_pause_w2'] for r in gg)}；"
+                 f"补救失败 {sum(bool(r['pause']['failed']) for r in gg)}/{len(gg)}（"
+                 + "、".join(f"{k} {v}" for k, v in sorted({x: sum((r['pause']['failed'] or {}).get('reason') == x for r in gg) for x in FAIL_ORDER}.items()) if v)
+                 + "）。")
+    # 补救失败与附表风险列
+    fl_rows = [r for r in rsr if r["pause"]["failed"]]
+    fixed = [r for r in fl_rows if r["pause"]["failed"]["reason"] == "固定步越界"]
+    late = [r for r in fl_rows if r["pause"]["failed"]["reason"] == "终点逾期"]
+    L.append(f"- 补救失败与附表风险列：固定步越界 {len(fixed)} 条，其中 P4 有窗口外越界的 {sum(risk[(r['text'], r['demo'], r['attempt'])][2] > 0 for r in fixed)}、"
+             f"有 z 轴越界的 {sum(risk[(r['text'], r['demo'], r['attempt'])][3] > 0 for r in fixed)}；"
+             f"P4 有窗口外越界的 {sum(v[2] > 0 for v in risk.values())} 条里补救失败 {sum(risk[(r['text'], r['demo'], r['attempt'])][2] > 0 for r in fl_rows)}；"
+             f"终点逾期 {len(late)} 条，其所在窗口的余量 " + "、".join(
+                 f"{r['pause']['slack'][0 if r['pause']['failed']['kind'] == 'w1' else 1]}" for r in late) + "。")
+    data["risk"] = {f"{k[1]}:{k[2]}:{SHORT[k[0]]}": v for k, v in risk.items()}
+
+    # ---------------- 4. 配对对照 ----------------
+    L.append("\n## 4. 配对对照（44 条，P4 轨迹 → P4b 轨迹；只描述）\n")
+    pr = [(p4rows[(r["text"], r["demo"], r["attempt"])], r) for r in rsr]
+    dD = lambda x, i, j: 1000 * x["drift"][i]["D"][j] if j == 0 else np.degrees(x["drift"][i]["D"][j])
+    for nm, i in (("L = 15", 0), ("L = max(15, L2)", -1)):
+        a = [dD(p, i, 0) for p, _ in pr]
+        b = [dD(q, i, 0) for _, q in pr]
+        a2 = [dD(p, i, 1) for p, _ in pr]
+        b2 = [dD(q, i, 1) for _, q in pr]
+        L.append(f"- D_p（{nm}）中位 {np.median(a):.2f} → {np.median(b):.2f} 毫米，最大 {max(a):.2f} → {max(b):.2f}；"
+                 f"D_R 中位 {np.median(a2):.2f} → {np.median(b2):.2f}°，最大 {max(a2):.2f} → {max(b2):.2f}°。")
+    for k in ("median", "max"):
+        a = [p["tracking_mm"][k] for p, _ in pr]
+        b = [q["tracking_mm"][k] for _, q in pr]
+        L.append(f"- 跟踪误差（每条的{'中位' if k == 'median' else '最大'}）：中位 {np.median(a):.2f} → {np.median(b):.2f} 毫米，最大 {max(a):.2f} → {max(b):.2f}。")
+    a = [p["tc_rel"]["dp_mm"] for p, _ in pr]
+    b = [q["tc_rel"]["dp_mm"] for _, q in pr]
+    a2 = [p["tc_rel"]["dR_deg"] for p, _ in pr]
+    b2 = [q["tc_rel"]["dR_deg"] for _, q in pr]
+    L.append(f"- t_c 时刻物体在 TCP 系下的位姿差：位置中位 {np.median(a):.2f} → {np.median(b):.2f} 毫米（最大 {max(a):.2f} → {max(b):.2f}），"
+             f"朝向中位 {np.median(a2):.2f} → {np.median(b2):.2f}°。")
+    cats = sorted({c["cat"] for p, _ in pr for c in p["pen_checks"]}, key=lambda c: ("grasped", "target", "other_obj", "fixture", "table").index(c)
+                  if c in ("grasped", "target", "other_obj", "fixture", "table") else 9)
+    pen = lambda x, c: 1000 * max(ck["gen"] for ck in x["pen_checks"] if ck["cat"] == c and ck["phase"] == "replay")
+    L.append("- 正式重放的手指最大穿透（每条，中位 / 最大，毫米，P4 → P4b）：" + "；".join(
+        f"{c} {np.median([pen(p, c) for p, _ in pr]):.2f}/{max(pen(p, c) for p, _ in pr):.2f} → {np.median([pen(q, c) for _, q in pr]):.2f}/{max(pen(q, c) for _, q in pr):.2f}"
+        for c in cats) + "。")
+    vi = lambda x: (sum(v["inherited"] for v in x["violations"]), sum(not v["inherited"] for v in x["violations"]))
+    L.append(f"- 接触违规（去重条数，继承 / 新增）：P4 {sum(vi(p)[0] for p, _ in pr)} / {sum(vi(p)[1] for p, _ in pr)} → "
+             f"P4b {sum(vi(q)[0] for _, q in pr)} / {sum(vi(q)[1] for _, q in pr)}；物理接受 44 → {sum(q['accepted'] for _, q in pr)}。")
+    data["paired"] = [{"key": [q["text"], q["demo"], q["attempt"]], "p4": {k: p[k] for k in ("drift", "tracking_mm", "tc_rel", "violations")},
+                       "p4b": {k: q[k] for k in ("drift", "tracking_mm", "tc_rel", "violations")}} for p, q in pr]
+
+    # ---------------- 5. 诊断样本 ----------------
+    diag = [r for r in rsr if r["pause"]["failed"] and r["accepted"]]
+    L.append("\n## 5. 诊断样本\n")
+    L.append(f"- 绝对合格、补救失败（补救失败但物理筛选全部通过）：{len(diag)} 条；按失败原因："
+             + ("、".join(f"{x} {sum(r['pause']['failed']['reason'] == x for r in diag)}" for x in FAIL_ORDER if any(r['pause']['failed']['reason'] == x for r in diag)) or "无") + "。")
+    L.append(f"- 补救失败 {len(fl_rows)} 条里，物理重筛不通过的 {len(fl_rows) - len(diag)} 条。诊断轨迹在 runs/demogen/p4b/diagnostic/（共 {44 - nrec} 条：补救失败或物理拒绝）。")
+
+    # ---------------- 6. 来源覆盖与有效来源数 ----------------
+    L.append("\n## 6. 来源覆盖与有效来源数（共同集合；P4 → P4 + P4b）\n")
+    cov = {}
+    for t in (I1, I7, I2):
+        out = []
+        for S in (list(common.values()), list(common.values()) + rec_):
+            W = {}
+            for r in S:
+                if r["text"] == t:
+                    W[r["demo"]] = W.get(r["demo"], 0) + T_of[(t, r["demo"])] - 7
+            out.append((len(W), (sum(W.values()) ** 2 / sum(v * v for v in W.values())) if W else 0.0))
+        cov[SHORT[t]] = out
+        L.append(f"- {SHORT[t]}：被覆盖的抽样来源 {out[0][0]}/5 → {out[1][0]}/5；N_eff,src {out[0][1]:.2f} → {out[1][1]:.2f}。")
+    data["coverage"] = cov
+
+    # ---------------- 7. 增量重放 ----------------
+    L.append("\n## 7. 增量重放（恢复的示教）\n")
+    if rec_:
+        dv = [r["delta_replay"]["tcp_dev_mm_max"] for r in rec_]
+        L.append(f"- 终态成功 {sum(r['delta_replay']['success'] for r in rec_)}/{nrec}；TCP 与绝对模式之差（每条的最大值）中位 {np.median(dv):.4f}、最大 {max(dv):.4f} 毫米。")
+    else:
+        L.append("- 没有恢复的示教。")
+
+    # ---------------- 8. 仿真成本 ----------------
+    L.append("\n## 8. 仿真成本（重放次数，各份累计的墙钟秒数；两个阶段各 3 份并行）\n")
+    nm = {"zero": "零偏移参照", "p95": "P95 参照", "run": "生成重放", "delta": "增量重放"}
+    for phase in ("equiv", "rescue"):
+        L.append(f"- {'等价性（69）' if phase == 'equiv' else '补救（44）'}：" + "；".join(
+            f"{nm[k]} {cost[(phase, k)][0]} 次、{cost[(phase, k)][1]:.0f} 秒" for k in ("run", "delta", "zero", "p95")) + f"；最慢一份的墙钟 {wall[phase]:.0f} 秒。")
+    data["cost"] = {f"{a}:{b}": v for (a, b), v in cost.items()}
+    data["wall"] = wall
+
+    # ---------------- 9. 预测对照 ----------------
+    yn = lambda b: "成立" if b else "不成立"
+    r5 = mg[2]
+    g24 = sum(r["common"] for r in rsr if grp(r) in ("#1 -y", "#2 -x"))
+    f7 = {}
+    for r in rsr:
+        if grp(r) == "#7 +x" and r["first_fail"]:
+            f7[r["first_fail"]] = f7.get(r["first_fail"], 0) + 1
+    top = max(f7.values()) if f7 else 0
+    fixed_most = f7.get("固定步越界", 0) == top and top > 0 and sum(v == top for v in f7.values()) == 1
+    L.append("\n## 9. 预测对照\n")
+    L.append(f"- Claude（讨论中登记）：44 条里恢复 ≥ 33 条——{yn(nrec >= 33)}（{nrec}）；5 厘米档共同合格从 12/60 升到 ≥ 20/60——{yn(r5 >= 20)}（{r5}/60）。")
+    L.append(f"- Claude（开跑前补登记）：恢复 ≥ 33/44——{yn(nrec >= 33)}；恢复数落在 24~32——{yn(24 <= nrec <= 32)}（{nrec}）；"
+             f"#1 −y 与 #2 −x 共 24 条恢复 ≥ 20 条——{yn(g24 >= 20)}（{g24}/24）；#7 +x 的 10 条里最常见的首次失败原因是\"固定步越界\"（严格最多）——"
+             f"{yn(fixed_most)}（" + ("、".join(f"{k} {v}" for k, v in sorted(f7.items(), key=lambda kv: -kv[1])) or "无失败")
+             + f"；恢复 {sum(r['common'] for r in rsr if grp(r) == '#7 +x')}）。")
+    pre7 = [r for r in rsr if grp(r) == "#7 +x" and r["pause"]["failed"] and r["pause"]["failed"]["reason"] == "两种都不合法"]
+    L.append(f"- Astra（任务文件审阅 1/2）：恢复 ≥ 33/44——{yn(nrec >= 33)}；5 厘米档共同合格 ≥ 20/60——{yn(r5 >= 20)}（{r5}/60）；"
+             f"#7 +x 在进入固定段之前就两种候选都不合法的（描述，不是预测）：{len(pre7)} 条" + ("（" + "、".join(
+                 f"{r['demo']} 尝试 {r['attempt']} 第 {r['pause']['failed']['step']} 步" for r in pre7) + "）" if pre7 else "") + "。")
+    data["predictions"] = {"recovered": nrec, "r5": r5, "g24": g24, "f7": f7, "fixed_most": fixed_most}
+
+    # ---------------- 10. 口径说明 ----------------
+    L.append("\n## 10. 口径说明\n")
+    L.append(f"- 69 + {nrec} = {69 + nrec} 是\"统一规则\"在 P4 固定网格上接受数的下界：187 条物理拒绝没有在新规则下重跑。")
+    L.append("- P4 每条指令只有 5 条来源、偏移是四个轴向的固定网格，不外推 G1 的圆盘抽样。")
+
+    # ---------------- 产出：equivalence.json、common_manifest.json、pilot_p4b.hdf5 ----------------
+    (d / "equivalence.json").write_text(json.dumps([{"task": r["task"], "demo": r["demo"], "attempt": r["attempt"], "checks": r["checks"]} for r in eqr],
+                                                   ensure_ascii=False, indent=1))
+    both = sorted([(r, "P4") for r in common.values()] + [(r, "P4b") for r in rec_], key=lambda x: key(x[0]))
+    man = [{"task": r["task"], "demo": r["demo"], "attempt": r["attempt"], "from": fr}
+           | ({"rescue_of": {"task": r["task"], "demo": r["demo"], "attempt": r["attempt"]}} if fr == "P4b" else {}) for r, fr in both]
+    if len({(m["task"], m["demo"], m["attempt"]) for m in man}) != len(man):
+        raise SystemExit("合并清单里有重复的请求，停下")
+    (d / "common_manifest.json").write_text(json.dumps(man, ensure_ascii=False, indent=1))
+    out = DATA_OUT / "pilot_p4b.hdf5"
+    if out.exists() and not args.force:
+        raise SystemExit(f"{out} 已存在，不覆盖")
+    train, val, instructions, cfg = train_split()
+    manifest = split_manifest(cfg, train, val, instructions)
+    tr = {(s["task"], s["demo"]) for s in train}
+    gen_cfg = {"design": {"H1": Dg.H1, "H2": Dg.H2, "M": Dg.M, "V": Dg.V, "LIFT": Dg.LIFT, "z_e": "EefTarget 标签的 z"},
+               "progress_rule": "暂停式推进（CLAUDE.md P4b）：本步推进合法就推进；否则只有保持上一偏移也合法、且仍能按时完成时才暂停一个索引；"
+                                "禁止跳步追赶；两种都不合法 / 终点逾期 / 固定步越界 / 旋转越界判补救失败",
+               "bound": 1.0, "bound_meaning": "增量标签平移、旋转各分量 |a| ≤ 1（物理边界）", "rescue_of": "P4 的物理接受、增量平移越界的 44 个请求",
+               "config": "D+G：绝对目标、完全同步、G、保持 10 步", "env_seed": 0, "settle_steps": 10, "mujoco": mujoco.__version__,
+               "filters": "与 P4 相同，窗口换成实际长度", "pen_margin": PEN_MARGIN}
+    with h5py.File(out, "w") as f:
+        f.attrs["generation_config"] = json.dumps(gen_cfg, ensure_ascii=False)
+        f.attrs["split"] = json.dumps({"n_val_demos": 2, "split_seed": 42})
+        f.attrs["extracted_sha256"] = Pv.sha256_file(Config().states_path)
+        f.attrs["split_manifest_sha256"] = Pv.sha256_bytes(manifest.encode("utf-8"))
+        f.attrs["provenance"] = json.dumps(Pv.collect(out_dir=d), ensure_ascii=False)
+        g = f.create_group("demos")
+        for r in rec_:
+            if (r["task"], r["demo"]) not in tr:
+                raise SystemExit(f"来源 {r['task']} {r['demo']} 不是训练示教")
+            z = np.load(d / "accepted" / f"{r['task']}__{r['demo']}__{r['attempt']:02d}.npz")
+            T = T_of[(r["text"], r["demo"])]
+            assert len(z["flats"]) == T + 1 and len(z["eef_target"]) == T
+            h = g.create_group(f"{r['task']}__{r['demo']}__{r['attempt']:02d}")
+            for name, k in (("states", "flats"), ("actions_eef_target", "eef_target"), ("actions_delta", "delta"), ("commands_absolute", "commands"),
+                            ("delta_grade_pos", "grade_pos"), ("delta_grade_rot", "grade_rot"), ("segment_id", "segment_id"),
+                            ("is_interpolated", "is_interpolated"), ("offset", "offset"), ("n1", "n1"), ("n2", "n2"), ("paused", "paused")):
+                h.create_dataset(name, data=z[k])
+            h.create_dataset("source_frame_id", data=np.arange(T))
+            src = src_of[(r["text"], r["demo"])]
+            for k, v in {"source_demo_ids": json.dumps([f"{r['task']}/{r['demo']}"]), "instruction": r["text"], "generation_seed": 0,
+                         "attempt": r["attempt"], "sampled_offset": r["requested"], "achieved_offset": r["achieved"], "settle_steps": 10,
+                         "env_mode": "absolute", "tracking_error_mm": json.dumps(r["tracking_mm"]), "reference_object_id": src["obj"],
+                         "reference_pose_source": z["obj0_src"], "reference_pose_new": z["obj0_new"],
+                         "applied_transform": json.dumps({"object_translation_xy": r["requested"], "trajectory_offset_xy": r["achieved"]}),
+                         "windows": json.dumps([[0, r["L1_act"]], [src["t_lift"], r["L2_act"]]]), "delta_common_set": True,
+                         "rescue_of": json.dumps({"task": r["task"], "demo": r["demo"], "attempt": r["attempt"]}),
+                         "L1_act": r["L1_act"], "L2_act": r["L2_act"], "L_nominal": r["L1"], "n_pauses": r["pause"]["n_pause"]}.items():
+                h.attrs[k] = v
+    L.append(f"\n生成数据：{out}（44 条中恢复的 {nrec} 条）；合并清单 {d}/common_manifest.json（P4 的 69 条 + P4b 的 {nrec} 条）。")
+    write(d, L, data)
+
+
 def cmd_p4(args):
     if args.report:
         return p4_report(args)
     return p4_part(args)
+
+
+def cmd_p4b(args):
+    if args.report:
+        return p4b_report(args)
+    return p4b_part(args)
 
 
 def cmd_p25(args):
@@ -2866,7 +3502,7 @@ def cmd_p25(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4"))
+    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4", "p4b"))
     ap.add_argument("--force", action="store_true")                 # 覆盖已有报告（只在核对代码时用）
     ap.add_argument("--group", default=None)                        # p25：A / B / C / D
     ap.add_argument("--report", action="store_true")                # p25 / p26：合并、出报告
@@ -2878,8 +3514,10 @@ def main():
     ap.add_argument("--onestep", default=None)                      # p26b：单步检验（orig / self:<轨迹目录>）
     ap.add_argument("--seg", action="store_true")                   # p26c：截段重放
     ap.add_argument("--warm", action="store_true")                  # p26c：热启动的单因素对照
+    ap.add_argument("--phase", default=None, choices=("equiv", "rescue"))   # p4b：等价性（69 条）/ 补救（44 条）
     args = ap.parse_args()
-    {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25, "p26": cmd_p26, "p26b": cmd_p26b, "p26c": cmd_p26c, "p4": cmd_p4}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
+    {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25, "p26": cmd_p26, "p26b": cmd_p26b, "p26c": cmd_p26c, "p4": cmd_p4,
+     "p4b": cmd_p4b}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
 
 
 if __name__ == "__main__":
