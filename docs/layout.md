@@ -12,7 +12,7 @@ cerebel/
 │   ├── protocols.py         # 接口（只依赖 numpy）：State / StateSpec / ControlSpec、动作命令 PolicyAction / EefDelta / EefTarget、Event / Command、MiddleStatus；Scene / Planner / MiddleLayer 协议（见"分层与接口"）
 │   ├── control.py           # 控制适配层 ControlAdapter：中间层的动作命令 → 环境的控制命令；LIBERO_OSC_ACTIONS（增量动作）、EEF_TARGET_ACTIONS（基座系目标）
 │   ├── actions.py           # 动作表示的换算（只依赖 numpy）：增量 → 控制器目标（OSC_POSE 的公式）、世界系 ↔ 基座系、四元数 / 轴角 / 6D、10 维目标标签
-│   ├── demogen/             # 示教生成 v2（见"示教生成 v2"）：design.py（冻结的设计：事件、过渡窗口、偏移轨迹）、stats.py（P1 的统计）、sources.py（来源示教，P3）、labels.py（命令与两种标签）、replay.py（闭环重放与筛选，P2、P4；P2.6-C 的截段起点与完整快照；P4b 的逐步决定命令的重放；G1 的接触边界 k）、fidelity.py（P2.5 忠实度对照）、onestep.py（P2.6 第二轮的单步检验）、pause.py（P4b 的暂停式推进）、fixaug.py（反事实设施增强 A′ 的核心，augment_fixtures.py 与 G2 的设施增强 F 共用）、objaug.py（物体状态增强的核心，augment_objects.py 与 G2 的物体增强 B 共用）、exposure.py（理论采样下的期望暴露，G3a 审计与 G3b 共用，只依赖 numpy）
+│   ├── demogen/             # 示教生成 v2（见"示教生成 v2"）：design.py（冻结的设计：事件、过渡窗口、偏移轨迹）、stats.py（P1 的统计）、sources.py（来源示教，P3）、labels.py（命令与两种标签）、replay.py（闭环重放与筛选，P2、P4；P2.6-C 的截段起点与完整快照；P4b 的逐步决定命令的重放；G1 的接触边界 k）、fidelity.py（P2.5 忠实度对照）、onestep.py（P2.6 第二轮的单步检验）、pause.py（P4b 的暂停式推进）、fixaug.py（反事实设施增强 A′ 的核心，augment_fixtures.py 与 G2 的设施增强 F 共用）、objaug.py（物体状态增强的核心，augment_objects.py 与 G2 的物体增强 B 共用）、exposure.py（理论采样下的期望暴露，G3a 审计与 G3b 共用，只依赖 numpy）、sampler.py（G3b 的抽签规则：配置表、共同随机数、样本键，训练入口 --mix 与 g3b 核对共用，只依赖 numpy）
 │   ├── provenance.py        # 训练产物的来源信息（只用标准库）：git 提交号、未提交改动的 diff 与哈希、environment.yml 的哈希、命令行；数据文件的哈希、划分清单的哈希
 │   ├── runtime/             # 运行时：中间层与运行循环（不依赖上层）；公开名字都从 cerebel.runtime 导入；python -m cerebel.runtime 自检
 │   │   ├── middle.py        # 中间层 Cerebel（满足 MiddleLayer：act → 动作命令、observe → 事件、status() 快照、check_first）
@@ -27,6 +27,7 @@ cerebel/
 │   ├── policies/
 │   │   ├── loading.py       # build_policy（训练与评估共用，结构一致）、load_policy（按 checkpoint 重建并载入 EMA 权重）
 │   │   ├── normalizer.py    # 按键 MinMax 到 [-1, 1]（按特征维，set 元素共享），常数维度居中，可选 min_range，随 state_dict 保存（策略自带的归一化器）
+│   │   ├── schedule.py      # 学习率：cosine_lr 与 LambdaLR 的构造（train_libero.py 的两条路径与 g3b 的学习率核对共用）
 │   │   └── diffusion/       # 导出 TransformerDiffusionPolicy、EMA
 │   │       ├── policy.py    # TransformerDiffusionPolicy（compute_loss / predict_action）、EMA、AdamW 分组
 │   │       ├── transformer.py   # 去噪器 ε_θ：编码器（观测自注意力）+ 解码器（动作自注意力、对观测交叉注意力）
@@ -34,6 +35,7 @@ cerebel/
 │   │       └── unet.py      # 1D 条件 U-Net（从 mini_dp 复制，条件维度是参数；Push-T 遗留，见"Push-T 基线"）
 │   ├── data/
 │   │   ├── libero_goal.py   # 训练数据：任务 3 切分、窗口切分、LiberoGoalTokenDataset（token 接口）、反事实变体的读取；观测函数取自 cerebel.obs，任务常量取自 envs.libero.specs
+│   │   ├── demogen_mix.py   # G3b 新采样路径（train_libero.py --mix）：采样表、按样本键取数的 MixTrainDataset、主进程的 MixSampler、DataLoader 构造、按规则的归一化统计量与记录项
 │   │   └── pusht.py         # Push-T zarr 数据集（回合边缘重复首/末帧填充；Push-T 遗留）
 │   ├── evaluation/          # 评估：可以依赖训练数据和环境的对象表；中间层和上层不依赖它
 │   │   ├── chains.py        # CHAINS（任务 3、C1~C4）、RESTORE、episode_key、stage_stats、intervened
@@ -60,7 +62,7 @@ cerebel/
 │   ├── encode_instructions.py   # 预计算 CLIP 指令编码 + 同义改写 + 元素名字编码 → instruction_embeddings.pt
 │   ├── render_demo.py       # 回放示教并录视频，叠加指令、抽屉拉开量、谓词状态（切分点优先用 split_frame）
 │   ├── analyze_states.py    # 数据统计（回合长度、物体位移、倾斜角、设施关节）
-│   ├── train_libero.py      # LIBERO-Goal 训练（token 接口；按指令统计验证 loss；不做环境评估）
+│   ├── train_libero.py      # LIBERO-Goal 训练（token 接口；按指令统计验证 loss；不做环境评估）；--mix C1…C6 开启 G3b 的新采样路径（不给时旧路径逐位不变）
 │   ├── eval_libero.py       # 在 LIBERO 环境中逐条指令评估 checkpoint：成功率、平均步数、11×11 混淆矩阵、视频、JSON
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
@@ -76,7 +78,7 @@ cerebel/
 │   ├── augment_object_states.py  # 物体增强的第一版（开环重放原动作，输出 LIBERO 格式），只作参考；流水线用 augment_objects.py（开环重放会累积误差）
 │   ├── filter_object_variants.py  # 从物体变体文件里删掉一类变体（留一法），其余原样复制并逐个核对
 │   ├── train_pusht.py       # Push-T 训练（warm-up + 余弦学习率、EMA、梯度裁剪、可选环境评估；Push-T 遗留）
-│   ├── demogen.py           # 示教生成 v2 的各阶段（p1 / p3 / p2 / p25 / p26 / p26b / p26c / p4 / p4b / g1 / g2a / g2b / g0c / g2d / g2f / g2o / g3a）→ runs/demogen/<阶段>/（g2a → g2_audit/，g2b → g2_bowl/，g0c → g2_proxy/，g2d → g2_dual/，g2f → g2_fix/，g2o → g2_obj/，g3a → g3a/）
+│   ├── demogen.py           # 示教生成 v2 的各阶段（p1 / p3 / p2 / p25 / p26 / p26b / p26c / p4 / p4b / g1 / g2a / g2b / g0c / g2d / g2f / g2o / g3a / g3b）→ runs/demogen/<阶段>/（g2a → g2_audit/，g2b → g2_bowl/，g0c → g2_proxy/，g2d → g2_dual/，g2f → g2_fix/，g2o → g2_obj/，g3a → g3a/，g3b → g3b/）
 │   ├── eval_ckpt.py         # 用更多回合单独评估 Push-T checkpoint（从同目录导入 train_pusht，脚本之间仅剩的一处导入；Push-T 遗留）
 │   └── refactor/            # 结构重构的核对工具（见"重构核对工具"）：run_golden.sh、check_golden.sh、trace_diff.py、train_smoke.sh、train_trace_diff.py
 ├── tests/                   # 单元测试：python tests/<文件>.py 或 pytest tests/
@@ -94,6 +96,7 @@ cerebel/
 │   ├── test_follow.py               # 位置扰动下的指标：G / S / E 的计算、无关物体、保持率、McNemar 与符号翻转、配对聚类自助法、确定性检查
 │   ├── test_substeps.py             # 按控制模式保持（scene.hold）、子步记录器：开关不改变轨迹、记录的步号与类别（需要 LIBERO）
 │   ├── test_demogen.py              # 示教生成 v2：窗口长度、偏移轨迹、事件与过渡窗口、P1 统计；真实数据上的 β 与 P3 计数
+│   ├── test_mix_sampler.py          # G3b 第 1 关：采样器的合成小例（回退不对称、B 关、丢尾跨 epoch、长度与变体数不等；手写键、闭式期望、Bernstein 模拟）
 │   ├── test_config.py               # config.ROOT：默认是项目根目录，CEREBEL_ROOT 可以覆盖
 │   └── reference/ddpm_minidp.py     # mini_dp 的 DDPM 调度器，仅作对照，不改
 ├── test/                    # 探索与验证脚本（不是单元测试）
