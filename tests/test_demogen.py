@@ -390,3 +390,61 @@ def test_pause_decisions():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))
+
+
+def _rec(contacts, T=5, settle=3, classes=("arm", "palm", "finger_l", "finger_r", "akita_black_bowl_1", "cream_cheese_1", "table", "world")):
+    """合成的记录器数组：落稳 settle 步 + 正式重放 T 步，每步 25 个子步；contacts = [(策略步号（含落稳）, 子步, 类别 a, 类别 b, 深度)]。"""
+    from cerebel.demogen.replay import SUBSTEPS
+    meta = np.array([[s, u, 0] for s in range(settle + T) for u in range(SUBSTEPS)], dtype=np.int64)
+    cl = list(classes)
+    sub = np.array([s * SUBSTEPS + u for s, u, *_ in contacts], dtype=np.int64)
+    cc = np.array([[cl.index(a), cl.index(b)] for _, _, a, b, _ in contacts], dtype=np.int64).reshape(-1, 2)
+    dep = np.array([d for *_, d in contacts], dtype=np.float64)
+    return {"meta": meta, "contact_sub": sub, "contact_class": cc, "contact_depth": dep, "classes": cl}, settle
+
+
+def test_contact_boundary():
+    import math
+    from cerebel.demogen.replay import (contact_boundary, early_divergence, first_robot_contact, replay_contact_rows,
+                                        robot_contact_summary)
+    T = 5
+    # 无接触 → k = ∞；机器人自碰、物体与桌面都不算
+    rec, st0 = _rec([(4, 3, "palm", "finger_l", 0.0), (5, 0, "cream_cheese_1", "table", 1e-5), (6, 2, "akita_black_bowl_1", "world", 0.0)])
+    assert contact_boundary(rec, st0, T) == math.inf and first_robot_contact(rec, st0, T) is None
+    # 落稳段的机器人接触不算；两指与被操作物体算（重放第 2 步 = 记录第 5 步）
+    rec, st0 = _rec([(1, 5, "palm", "table", 2e-3), (5, 7, "cream_cheese_1", "finger_l", 1e-3), (6, 0, "finger_r", "cream_cheese_1", 2e-3)])
+    assert contact_boundary(rec, st0, T) == 2
+    fc = first_robot_contact(rec, st0, T)
+    assert fc == {"step": 2, "substep": 7, "robot": "finger_l", "other": "cream_cheese_1", "depth": 1e-3}
+    sm = robot_contact_summary(rec, st0, T, upto=4)
+    assert [(x["robot"], x["other"], x["first_step"], x["rows"]) for x in sm] == [("finger_l", "cream_cheese_1", 2, 1), ("finger_r", "cream_cheese_1", 3, 1)]
+    assert robot_contact_summary(rec, st0, T, upto=3)[0]["rows"] == 1 and len(robot_contact_summary(rec, st0, T, upto=2)) == 0
+    # 按时间排序：记录里的先后不影响（后记录的行若时间更早，以时间为准）
+    rec2, _ = _rec([(6, 0, "palm", "table", 0.0), (5, 3, "arm", "akita_black_bowl_1", 0.0)])
+    assert contact_boundary(rec2, st0, T) == 2 and first_robot_contact(rec2, st0, T)["other"] == "akita_black_bowl_1"
+    # t = k 与 t = k + 1 的判定（k = 2）
+    t_lift, line = 4, 1e-4
+    dev = np.zeros(T)
+    dev[2] = 2e-4
+    assert early_divergence(dev, t_lift, 2, line) == ("无接触段的早期分叉", 2)
+    dev = np.zeros(T)
+    dev[3] = 2e-4
+    assert early_divergence(dev, t_lift, 2, line) == ("接触后早期分叉", 3)
+    # 无接触：整个 t < t_lift 段都查；t ≥ t_lift 不查
+    assert early_divergence(dev, t_lift, math.inf, line) == ("无接触段的早期分叉", 3)
+    dev = np.zeros(T)
+    dev[4] = 2e-4
+    assert early_divergence(dev, t_lift, math.inf, line) is None
+    # 接触记录缺失、步号对不齐、接触行越界 → 报错
+    bad = dict(rec)
+    del bad["contact_class"]
+    with pytest.raises(ValueError):
+        contact_boundary(bad, st0, T)
+    with pytest.raises(ValueError):
+        contact_boundary(rec, st0, T + 1)                           # 记录里只有 T 步
+    bad = dict(rec, meta=rec["meta"][:-1])                          # 最后一步少一个子步
+    with pytest.raises(ValueError):
+        replay_contact_rows(bad, st0, T)
+    bad = dict(rec, contact_sub=rec["contact_sub"] + len(rec["meta"]))
+    with pytest.raises(ValueError):
+        contact_boundary(bad, st0, T)

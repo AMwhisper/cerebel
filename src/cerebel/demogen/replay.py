@@ -256,6 +256,86 @@ def class_ids(rec, names):
     return [rec["classes"].index(n) for n in names if n in rec["classes"]]
 
 
+SUBSTEPS = 25           # 每个策略步的仿真子步数（20 Hz 控制、500 Hz 仿真）
+
+
+def replay_contact_rows(rec, step0, T, robot=ROBOT):
+    """正式重放（重放步 0…T − 1，不含落稳段）里"两端恰有一端属于机器人集合、另一端是任何非机器人刚体"的接触行
+    → (接触行下标 [K]（按时间升序）, 重放步号 [K], 子步号 [K])。机器人自碰、环境与环境之间的接触不算。
+    校验（不符就 ValueError）：记录里有 meta、contact_sub、contact_class、classes；正式重放的策略步恰好是 0…T − 1，
+    每一步的子步恰好是 0…SUBSTEPS − 1（按记录顺序）；接触行指向存在的子步。"""
+    for key in ("meta", "contact_sub", "contact_class", "classes"):
+        if key not in rec:
+            raise ValueError(f"接触记录缺失：没有 {key}")
+    meta, sub, cc = np.asarray(rec["meta"]), np.asarray(rec["contact_sub"]), np.asarray(rec["contact_class"])
+    if meta.ndim != 2 or meta.shape[1] < 2 or len(sub) != len(cc) or (len(cc) and (cc.ndim != 2 or cc.shape[1] != 2)):
+        raise ValueError("接触记录的形状不对")
+    if len(sub) and (sub.min() < 0 or sub.max() >= len(meta)):
+        raise ValueError("接触行指向不存在的子步")
+    st = meta[:, 0] - step0
+    rows = np.where(st >= 0)[0]
+    exp_step = np.repeat(np.arange(T), SUBSTEPS)
+    exp_sub = np.tile(np.arange(SUBSTEPS), T)
+    if len(rows) != T * SUBSTEPS or not (np.array_equal(st[rows], exp_step) and np.array_equal(meta[rows, 1], exp_sub)):
+        raise ValueError(f"正式重放的步号对不齐（期望 {T} 步 × {SUBSTEPS} 个子步，从 step0 = {step0} 起）")
+    rob = np.isin(cc, class_ids(rec, robot)) if len(cc) else np.zeros((0, 2), bool)
+    ext = (rob[:, 0] ^ rob[:, 1]) & (st[sub] >= 0) if len(cc) else np.zeros(0, bool)
+    j = np.where(ext)[0]
+    j = j[np.argsort(sub[j], kind="stable")]
+    return j, st[sub[j]].astype(int), meta[sub[j], 1].astype(int)
+
+
+def contact_boundary(rec, step0, T, robot=ROBOT):
+    """接触边界 k（G1 续跑离桌前分叉的审阅）：正式重放里第一个机器人–外界接触所在的策略步（零基，相对 step0）；没有时为 math.inf。
+    TCP[t] 是第 t 步执行前的值，所以 t ≤ k 的 TCP[t] 还在第一次接触之前。校验见 replay_contact_rows。"""
+    import math
+    _, steps, _ = replay_contact_rows(rec, step0, T, robot)
+    return int(steps[0]) if len(steps) else math.inf
+
+
+def first_robot_contact(rec, step0, T, robot=ROBOT):
+    """第一个机器人–外界接触 → {"step", "substep", "robot", "other", "bodies", "depth"}；没有时为 None。"""
+    j, steps, subs = replay_contact_rows(rec, step0, T, robot)
+    if not len(j):
+        return None
+    names, rid = rec["classes"], set(class_ids(rec, robot))
+    a, b = (int(x) for x in rec["contact_class"][j[0]])
+    r_, o_ = (a, b) if a in rid else (b, a)
+    out = {"step": int(steps[0]), "substep": int(subs[0]), "robot": names[r_], "other": names[o_], "depth": float(rec["contact_depth"][j[0]])}
+    if "contact_body" in rec:
+        out["bodies"] = [int(x) for x in rec["contact_body"][j[0]]]
+    return out
+
+
+def robot_contact_summary(rec, step0, T, upto, robot=ROBOT):
+    """重放步 < upto 的机器人–外界接触，按（机器人类别, 外界类别）汇总 → [{"robot", "other", "first_step", "first_substep", "last_step",
+    "rows", "max_depth"}]，按第一次出现的先后排序。"""
+    j, steps, subs = replay_contact_rows(rec, step0, T, robot)
+    names, rid = rec["classes"], set(class_ids(rec, robot))
+    out = {}
+    for jj, s_, u_ in zip(j, steps, subs):
+        if s_ >= upto:
+            break
+        a, b = (int(x) for x in rec["contact_class"][jj])
+        r_, o_ = (a, b) if a in rid else (b, a)
+        x = out.setdefault((names[r_], names[o_]), {"robot": names[r_], "other": names[o_], "first_step": int(s_), "first_substep": int(u_),
+                                                   "last_step": int(s_), "rows": 0, "max_depth": 0.0})
+        x["last_step"] = int(s_)
+        x["rows"] += 1
+        x["max_depth"] = max(x["max_depth"], float(rec["contact_depth"][jj]))
+    return list(out.values())
+
+
+def early_divergence(dev, t_lift, k, line):
+    """离桌前的早期分叉（第二次修订）：dev = 逐步 TCP 差（下标 t = 第 t 步执行前），只看 t < t_lift。
+    → None（没有超过 line）或 (种类, 第一次超线的步 t1)：t1 ≤ k → "无接触段的早期分叉"（硬停）；t1 > k → "接触后早期分叉"（联合标记）。"""
+    ex = np.where(np.asarray(dev)[:t_lift] > line)[0]
+    if not len(ex):
+        return None
+    t1 = int(ex[0])
+    return ("无接触段的早期分叉" if t1 <= k else "接触后早期分叉"), t1
+
+
 def finger_penetration(rec, mask=None):
     """手指与非机器人的接触里最大的穿透深度 → (深度（米）, 所在子步的行号或 None)。mask：只看这些子步行。"""
     cc, sub = rec["contact_class"], rec["contact_sub"]

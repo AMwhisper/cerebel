@@ -28,6 +28,7 @@
 """
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -3650,7 +3651,7 @@ G1_TOL_POS, G1_TOL_ROT = 1e-12, 1e-6            # 局部检查的容差（米、
 G1_FIRST = (1e-12, 1e-9, 1e-7, 1e-6, 1e-4)      # "第一次超过"的门槛（米；含 diag_delta.py 的 1e-7）
 G1_CASES7 = ((I1, "demo_0", 2), (I1, "demo_19", 6), (I7, "demo_32", 7), (I2, "demo_5", 13), (I2, "demo_17", 38), (I2, "demo_24", 10),
              (I2, "demo_44", 3))                # 上次超出 0.1 毫米排查线的 7 例
-G1_FLAG_WHY = ("A 终态失败", "TCP 差 > 0.1 毫米", "物体差 > 0.1 毫米")
+G1_FLAG_WHY = ("A 终态失败", "TCP 差 > 0.1 毫米", "物体差 > 0.1 毫米", "接触后早期分叉")
 
 
 def g1_local_check(p_c, R_c, a, gp, go, grip, R_prev0):
@@ -3731,13 +3732,22 @@ def g1_sha(x):
     return hashlib.sha256(np.ascontiguousarray(x, dtype=np.float64).tobytes()).hexdigest()[:16]
 
 
-def g1_delta_eval(cost, s, goal, fixtures, pose7, rp_d, flats, a_d, cmds, tcp_O, Rc_O, gp_O, go_O, R0_O, succ_O, tag):
-    """修订后的增量重放判据（共同合格的示教）。O = 生成轨迹本身；A = 增量模式、增量标签、从 s_0 开环重放；B = 同样的绝对命令从 s_0 重新起步。
-    硬停（写 hardstops/ 后 SystemExit）：O、A 的逐帧局部检查；离桌前（t < t_lift）A 对 O 的 TCP 差 > 0.1 毫米；补核时 forward 读出的 p_c 与存档的 TCP 不同。
-    联合标记（不停、不改变分类）：A 终态失败，或全程 A 对 O 的 TCP 差 > 0.1 毫米，或被操作物体位置差 > 0.1 毫米；被标记的补做 B。
-    Rc_O = None（补核）：A 重放之后由存档的 s_t forward 读出。→ {"old"（与 p4_delta_replay 相同的四项）, 局部检查, 联合标记, 对比}。"""
+G1_KEEP = None                                  # 步 2（固化个例的子步证据）用：设成 dict 时，g1_delta_eval 把 O、A、B 的数组与记录留在里面（默认 None，不留）
+
+
+def g1_delta_eval(cost, s, goal, fixtures, pose7, rp_d, flats, a_d, cmds, tcp_O, Rc_O, gp_O, go_O, R0_O, succ_O, tag, k_O=math.inf, rec_O=None,
+                  step0_O=None):
+    """修订后的增量重放判据（共同合格的示教；第二次修订之后冻结）。O = 生成轨迹本身；A = 增量模式、增量标签、从 s_0 开环重放；
+    B = 同样的绝对命令从 s_0 重新起步。
+    硬停（写 hardstops_rev2/ 后 SystemExit）：O、A 的逐帧局部检查（含非有限值）；补核时 forward 读出的 p_c 与存档的 TCP 不同；
+    无接触段的早期分叉——存在 t ≤ k 且 t < t_lift，使 A 对 O 的 TCP 差 > 0.1 毫米（k = O 正式重放里第一个机器人–外界接触所在的步，见
+    replay.contact_boundary；补核时没有 k，按 k = ∞）。
+    联合标记（不停、不改变分类）：A 终态失败；全程 A 对 O 的 TCP 差 > 0.1 毫米；被操作物体位置差 > 0.1 毫米；接触后早期分叉
+    （t < t_lift 的第一次超线发生在 t > k）。被标记的、以及任何 t < t_lift 超线的都补做 B；t < t_lift 超线的另做专项诊断（O、A、B 各自第一次外界接触、
+    超线之前的接触与穿透）。Rc_O = None（补核）：A 重放之后由存档的 s_t forward 读出。
+    → {"old"（与 p4_delta_replay 相同的四项）, 局部检查, k, 早期分叉, 联合标记, 对比}。"""
     import time
-    from cerebel.demogen.replay import Replayer
+    from cerebel.demogen.replay import Replayer, early_divergence, first_robot_contact, robot_contact_summary
     from cerebel.envs.libero import task_id_by_name
     T, tl = s["T"], s["t_lift"]
     t0 = time.perf_counter()
@@ -3761,7 +3771,11 @@ def g1_delta_eval(cost, s, goal, fixtures, pose7, rp_d, flats, a_d, cmds, tcp_O,
     objA = np.array([pose7(f)[:3] for f in rdA["flats"][1:]])
     oA = np.linalg.norm(objA - objO, axis=1)
     ev["early_tcp_mm"] = float(1000 * dA[:tl].max())
-    reasons = [w for w, c in zip(G1_FLAG_WHY, (not succA, dA.max() > G1_LINE, oA.max() > G1_LINE)) if c]
+    ev["k"] = None if k_O == math.inf else int(k_O)
+    ed = early_divergence(dA, tl, k_O, G1_LINE)
+    ev["early"] = None if ed is None else {"kind": ed[0], "t_first": ed[1], "k": ev["k"], "tcp_mm_at_first": float(1000 * dA[ed[1]])}
+    after = ed is not None and ed[0] == "接触后早期分叉"
+    reasons = [w for w, c in zip(G1_FLAG_WHY, (not succA, dA.max() > G1_LINE, oA.max() > G1_LINE, after)) if c]
     ev.update(flag=bool(reasons), flag_reasons=reasons, success={"O": bool(succ_O), "A": succA, "B": None}, cmp={"A/O": g1_cmp(dA, oA, s)})
     cost["delta"][0] += 1
     cost["delta"][1] += time.perf_counter() - t0
@@ -3769,14 +3783,10 @@ def g1_delta_eval(cost, s, goal, fixtures, pose7, rp_d, flats, a_d, cmds, tcp_O,
         hard.append("O 的逐帧局部检查")
     if not ev["local_A"]["ok"]:
         hard.append("A 的逐帧局部检查")
-    if dA[:tl].max() > G1_LINE:
-        hard.append("离桌前早期分叉")
-    if hard:
-        hp = G1_DIR / "hardstops"
-        hp.mkdir(parents=True, exist_ok=True)
-        (hp / f"{s['task']}__{s['demo']}__{tag:02d}.json").write_text(json.dumps({"hard": hard, **ev}, ensure_ascii=False, default=float))
-        raise SystemExit(f"{SHORT[s['text']]} {s['demo']} 尝试 {tag}：硬停（{'、'.join(hard)}），停下")
-    if reasons:
+    if ed is not None and ed[0] == "无接触段的早期分叉":
+        hard.append("无接触段的早期分叉")
+    rdB = None
+    if reasons or ed is not None:
         t0 = time.perf_counter()
         rpB = Replayer(task_id_by_name(s["task"]), control="absolute")
         rdB, tB, _, _ = g1_replay(rpB, flats[0], fixtures, cmds)
@@ -3788,12 +3798,35 @@ def g1_delta_eval(cost, s, goal, fixtures, pose7, rp_d, flats, a_d, cmds, tcp_O,
         ev["cmp"]["A/B"] = g1_cmp(np.linalg.norm(tA - tB, axis=1), np.linalg.norm(objA - objB, axis=1), s)
         cost["B"][0] += 1
         cost["B"][1] += time.perf_counter() - t0
+    if ed is not None:                      # 专项诊断：O、A、B 各自第一次外界接触，超线之前（重放步 < t1）的机器人–外界接触与穿透
+        t1, dg = ed[1], {}
+        for who, rec_, st0_ in (("O", rec_O, step0_O), ("A", rdA["rec"], rdA["step0"]), ("B", rdB["rec"], rdB["step0"])):
+            dg[who] = None if rec_ is None else {"first": first_robot_contact(rec_, st0_, T), "before_first_exceed": robot_contact_summary(rec_, st0_, T, t1)}
+        key = lambda f: None if f is None else (f["step"], f["substep"])
+        fo = dg["O"]["first"] if dg["O"] else None
+        for who in ("A", "B"):
+            fw = dg[who]["first"]
+            dg[f"{who}_earlier_than_O"] = None if fo is None or fw is None else key(fw) < key(fo)
+            dg[f"{who}_other_differs"] = None if fo is None or fw is None else (fw["robot"], fw["other"]) != (fo["robot"], fo["other"])
+        ev["early"]["contacts"] = dg
+    if G1_KEEP is not None:
+        G1_KEEP.update(flats_O=flats, flats_A=rdA["flats"], flats_B=None if rdB is None else rdB["flats"], tcp_O=tcp_O, tcp_A=tA,
+                       tcp_B=None if rdB is None else tB, rec_O=rec_O, rec_A=rdA["rec"], rec_B=None if rdB is None else rdB["rec"],
+                       step0=(step0_O, rdA["step0"], None if rdB is None else rdB["step0"]), Rc_O=Rc_O, gp_O=gp_O, go_O=go_O, R0_O=R0_O,
+                       a_d=a_d, cmds=cmds, A_goal=(rdA["goal_pos"], rdA["goal_ori"], RA, R0A))
+    if hard:
+        hp = G1_DIR / "hardstops_rev2"
+        hp.mkdir(parents=True, exist_ok=True)
+        with open(hp / f"{s['task']}__{s['demo']}__{tag:02d}.json", "x") as f:
+            f.write(json.dumps({"hard": hard, **ev}, ensure_ascii=False, default=float))
+        raise SystemExit(f"{SHORT[s['text']]} {s['demo']} 尝试 {tag}：硬停（{'、'.join(hard)}），停下（判据已冻结：查代码、状态恢复与观测对齐）")
     return ev
 
 
 def g1_attempt(ctx, sc, req, k_att, meta):
     """一个请求（G1 的代码路径）：落稳有效性 → 名义窗口 → 暂停式推进重放（补救失败则诊断续跑）→ 全部筛选（实际窗口）→ 两类标签与分级
-    → 归类；共同合格的做增量重放（修订后的判据：逐帧局部检查与离桌前早期分叉硬停，联合标记不停、不改变分类；见 g1_delta_eval）。
+    → 归类；共同合格的做增量重放（修订后的判据：逐帧局部检查与无接触段的早期分叉硬停，联合标记不停、不改变分类；见 g1_delta_eval）。
+    每个执行了重放的请求都记接触边界 k（contact_k，null = ∞）与第一次机器人–外界接触。
     → (row, arr 或 None)。meta：写进 row 的请求信息。"""
     import time
     from cerebel.actions import POS_SCALE, ROT_SCALE, log_so3
@@ -3848,6 +3881,10 @@ def g1_attempt(ctx, sc, req, k_att, meta):
             sch.mark_rotation(t)
 
     run = rp.run_adaptive(T, choose, after=after, t_close=s["t_c"])
+    from cerebel.demogen.replay import contact_boundary, first_robot_contact
+    k_O = contact_boundary(run["rec"], run["step0"], T)        # 接触边界（第二次修订）；记录缺失或步号对不齐就报错
+    row["contact_k"] = None if k_O == math.inf else int(k_O)
+    row["first_contact"] = first_robot_contact(run["rec"], run["step0"], T)
     sm = sch.summary()
     L1a, L2a = sm["L1_act"], sm["L2_act"]
     if L1a is None or L2a is None or L1a > sc["D1"] or tl + L2a > sc["D2"]:
@@ -3885,7 +3922,8 @@ def g1_attempt(ctx, sc, req, k_att, meta):
         from cerebel.demogen.replay import step_rows
         rows_, _ = step_rows(run["rec"], run["step0"], T)
         ev = g1_delta_eval(ctx.cost, s, goal, sc["fixtures"], pose7, rp_d, run["flats"], a_d, cmds, tcp0, run["rec"]["tcp_mat"][rows_],
-                           run["goal_pos"], run["goal_ori"], st["poses"]["after_hold"]["goal_R"], row["success"], k_att)
+                           run["goal_pos"], run["goal_ori"], st["poses"]["after_hold"]["goal_R"], row["success"], k_att,
+                           k_O=k_O, rec_O=run["rec"], step0_O=run["step0"])
         row["delta_replay"] = ev.pop("old")
         row["delta_check"] = ev
     return row, arr
@@ -3975,6 +4013,10 @@ def g1_regression_merge(args):
                                "O_pos_max_m": max(x["local_O"]["pos_max_m"] for x in dcs), "O_rot_max_rad": max(x["local_O"]["rot_max_rad"] for x in dcs),
                                "A_pos_max_m": max(x["local_A"]["pos_max_m"] for x in dcs), "A_rot_max_rad": max(x["local_A"]["rot_max_rad"] for x in dcs),
                                "early_tcp_mm_max": max(x["early_tcp_mm"] for x in dcs), "flagged": sum(x["flag"] for x in dcs),
+                               "early_divergence": sum(x.get("early") is not None for x in dcs),
+                               "k_none": sum("k" in x and x["k"] is None for x in dcs),
+                               "k_range": [min((x["k"] for x in dcs if x.get("k") is not None), default=None),
+                                           max((x["k"] for x in dcs if x.get("k") is not None), default=None)],
                                "flagged_cases": [f"{SHORT[r['text']]} {r['demo']} 尝试 {r['attempt']}：{'、'.join(r['delta_check']['flag_reasons'])}"
                                                  for r in rows if r.get("delta_check") and r["delta_check"]["flag"]]}
     path.write_text(json.dumps({"summary": summ, "rows": rows}, ensure_ascii=False, indent=1, default=float))
@@ -4025,7 +4067,7 @@ def g1_run(args):
                   + (f"（{row['first_reason']}）" if row["category"] != G1_COMMON and row.get("first_reason") else "")
                   + (f"，暂停 {row['pause']['n_pause']}" if "pause" in row else ""), flush=True)
         cost = {k: [ctx.cost[k][0] - c0[k][0], ctx.cost[k][1] - c0[k][1]] for k in ctx.cost}
-        rec = {"i": i, "task": s["task"], "demo": s["demo"], "text": s["text"], "requests_sha256": h, "faithful": sc["faithful"],
+        rec = {"i": i, "task": s["task"], "demo": s["demo"], "text": s["text"], "requests_sha256": h, "criterion": "rev2", "faithful": sc["faithful"],
                "grasp": sc["grasp"], "fallback": sc["fallback"], "executed": len(rows), "unexecuted": G1_N - len(rows), "common": ncom,
                "counts": {c: sum(r["category"] == c for r in rows) for c in G1_CATS}, "rows": rows,
                "timing": {"wall": time.perf_counter() - t_src, "cost": cost}}
@@ -4129,6 +4171,109 @@ def g1_check16(args):
     print(json.dumps(summ, ensure_ascii=False, default=float))
 
 
+G1_CASE58 = ("put_the_cream_cheese_in_the_bowl", "demo_10", 13)      # 第二次修订的触发个例（#7 demo_10 尝试 13）
+
+
+def g1_case_demo10(args):
+    """第二次修订的步 2：固化 #7 demo_10 尝试 13 的子步证据（只读，不入库；输出 case_demo10_j13/）。用 G1 的代码路径重新生成 O、A、B（记录器开着），
+    从原始子步核验 k 与 O、A、B 各自第一次外界接触、第 k 步的接触行数；核对这次碰撞是否符合现有筛选；按 diag_hardstop.py 的算法重算各项，
+    与 diag/hardstop_demo10_j13.json 逐位比较；按新规则判定（k < 47 才是接触后早期分叉）。"""
+    global G1_KEEP
+    from cerebel.demogen.replay import contact_boundary, first_robot_contact, replay_contact_rows, robot_contact_summary
+    out = G1_DIR / "case_demo10_j13"
+    if out.exists():
+        raise SystemExit(f"{out} 已存在，不覆盖")
+    ref = json.load(open(G1_DIR / "diag" / "hardstop_demo10_j13.json"))
+    old_hs = json.load(open(G1_DIR / "hardstops" / f"{G1_CASE58[0]}__{G1_CASE58[1]}__{G1_CASE58[2]:02d}.json"))
+    reqs, _ = g1_load_requests()
+    srcs = g1_sources()
+    i = next(k for k, s in enumerate(srcs) if (s["task"], s["demo"]) == G1_CASE58[:2])
+    s, j = srcs[i], G1_CASE58[2]
+    q = next(x for x in reqs["requests"] if x["i"] == i and x["j"] == j)
+    ctx = G1Ctx()
+    sc = g1_source_ctx(ctx, s)
+    G1_KEEP = {}
+    try:
+        row, arr = g1_attempt(ctx, sc, q["offset"], j, {"i": i, "j": j, "seed": q["seed"], "r": q["r"], "theta": q["theta"]})
+        K = G1_KEEP
+    finally:
+        G1_KEEP = None
+    T, tc, tl, tr = s["T"], s["t_c"], s["t_lift"], s["t_r"]
+    dc = row["delta_check"]
+    p7 = sc["pose7"]
+    obj = {w: np.array([p7(f)[:3] for f in K[f"flats_{w}"][1:]]) for w in "OAB"}
+    fing = {w: np.array([f[1 + 7] - f[1 + 8] for f in K[f"flats_{w}"][1:]]) for w in "OAB"}
+    tcp = {w: K[f"tcp_{w}"] for w in "OAB"}
+
+    def stats(dv, ov):                      # 与 diag_hardstop.py 的 stats 相同
+        mx = lambda v: float(1000 * v.max()) if len(v) else None
+        return {"phases": {k: {"tcp_max_mm": mx(dv[a:b]), "obj_max_mm": mx(ov[a:b])}
+                           for k, a, b in (("[0,t_c)", 0, tc), ("[t_c,t_lift)", tc, tl), ("[t_lift,t_r)", tl, tr), ("[t_r,T)", tr, len(dv)))},
+                "first_tcp_gt": {f"{t:g}": g1_first_over(dv, t) for t in G1_FIRST}, "first_obj_gt": {f"{t:g}": g1_first_over(ov, t) for t in G1_FIRST}}
+    gpA, goA, RA, R0A = K["A_goal"]
+    locO = g1_local_check(K["tcp_O"], K["Rc_O"], K["a_d"], K["gp_O"], K["go_O"], K["cmds"][:, 6], K["R0_O"])
+    locA = g1_local_check(K["tcp_A"], RA, K["a_d"], gpA, goA, K["cmds"][:, 6], R0A)
+    new = {"case": f"#7 {s['demo']} j{j}", "i": i, "T": T, "t_c": tc, "t_lift": tl, "t_r": tr, "requested": q["offset"], "achieved": row["achieved"],
+           "n_pause": row["pause"]["n_pause"], "L1_act": row["L1_act"], "L2_act": row["L2_act"],
+           "success": {"O": row["success"], "A": dc["success"]["A"], "B": dc["success"]["B"]},
+           "local": {k: {kk: v[kk] for kk in ("ok", "pos_max_m", "rot_max_rad")} for k, v in (("O", locO), ("A", locA))},
+           "obj_z0_mm": float(1000 * obj["O"][0, 2])}
+    for a, b in (("A", "O"), ("B", "O"), ("A", "B")):
+        new[f"{a}/{b}"] = stats(np.linalg.norm(tcp[a] - tcp[b], axis=1), np.linalg.norm(obj[a] - obj[b], axis=1))
+        new[f"{a}/{b}"]["finger_gap_max_mm"] = float(1000 * np.abs(fing[a] - fing[b]).max())
+    new["O_trace"] = [{"t": t, "obj_dz_mm": float(1000 * (obj["O"][t, 2] - obj["O"][0, 2])), "finger_gap_mm": float(1000 * fing["O"][t]),
+                       "A_tcp_um": float(1e6 * np.linalg.norm(tcp["A"][t] - tcp["O"][t])), "B_tcp_um": float(1e6 * np.linalg.norm(tcp["B"][t] - tcp["O"][t])),
+                       "A_obj_um": float(1e6 * np.linalg.norm(obj["A"][t] - obj["O"][t])), "B_obj_um": float(1e6 * np.linalg.norm(obj["B"][t] - obj["O"][t]))}
+                      for t in range(tc - 2, tl + 3)]
+    rt = lambda x: json.loads(json.dumps(x))
+    diff = [k for k in ref if rt(new.get(k)) != ref[k]]
+    diff_old = [k for k in ("Rc_O_sha256", "local_O", "local_A", "early_tcp_mm", "success") if rt(dc[k]) != {**old_hs, "success": {**old_hs["success"], "B": dc["success"]["B"]}}[k]]
+    diff_old += [] if rt(dc["cmp"]["A/O"]) == old_hs["cmp"]["A/O"] else ["cmp:A/O"]
+    # 子步证据：k、O / A / B 各自第一次外界接触、第 k 步各接触对的行数、超线之前的接触与穿透
+    st0 = dict(zip("OAB", K["step0"]))
+    recs = {w: K[f"rec_{w}"] for w in "OAB"}
+    k = contact_boundary(recs["O"], st0["O"], T)
+    ev = {"k": None if k == math.inf else int(k), "first_contact": {w: first_robot_contact(recs[w], st0[w], T) for w in "OAB"}}
+    t1 = dc["early"]["t_first"] if dc.get("early") else None
+    ev["before_first_exceed"] = {w: robot_contact_summary(recs[w], st0[w], T, t1 if t1 is not None else T) for w in "OAB"}
+    names = recs["O"]["classes"]
+    for w in "OAB":                         # 第 k 步里每个接触对（含环境之间的）的行数与最大穿透
+        r_ = recs[w]
+        meta, sub = r_["meta"], r_["contact_sub"]
+        rows_k = np.where(meta[:, 0] - st0[w] == ev["k"])[0] if ev["k"] is not None else np.zeros(0, int)
+        cnt = {}
+        for jj in np.where(np.isin(sub, rows_k))[0]:
+            a_, b_ = sorted((names[int(r_["contact_class"][jj, 0])], names[int(r_["contact_class"][jj, 1])]))
+            x = cnt.setdefault(f"{a_}–{b_}", {"rows": 0, "max_depth_mm": 0.0, "first_substep": int(meta[sub[jj], 1])})
+            x["rows"] += 1
+            x["max_depth_mm"] = max(x["max_depth_mm"], 1000 * float(r_["contact_depth"][jj]))
+        ev.setdefault("rows_at_k", {})[w] = cnt
+        jx, _, _ = replay_contact_rows(r_, st0[w], T)
+        ev.setdefault("robot_external_rows_total", {})[w] = int(len(jx))
+    # 现有筛选：碰撞是否在过渡窗口之外；放置目标的穿透是否 ≤ 来源值 + 1 毫米
+    L1a, L2a = row["L1_act"], row["L2_act"]
+    ev["filters"] = {"accepted": row["accepted"], "category": row["category"], "windows": [[0, L1a], [tl, L2a]],
+                     "k_in_W1": ev["k"] is not None and ev["k"] < L1a, "k_in_W2": ev["k"] is not None and tl <= ev["k"] < tl + L2a,
+                     "violations": row["violations"],
+                     "target_pen": [{kk: c_[kk] for kk in ("phase", "gen", "src", "thr", "rule", "ok")} for c_ in row["pen_checks"] if c_["cat"] == "target"]}
+    judge = {"k_lt_47": ev["k"] is not None and ev["k"] < 47, "kind": dc["early"]["kind"] if dc.get("early") else None,
+             "t_first": t1, "expected_kind": "接触后早期分叉" if (ev["k"] is not None and ev["k"] < 47) else "无接触段的早期分叉"}
+    judge["consistent"] = judge["kind"] == judge["expected_kind"] and t1 == 47
+    out.mkdir(parents=True)
+    np.savez_compressed(out / "attempt.npz", **arr)
+    np.savez_compressed(out / "replays.npz", **{f"flats_{w}": K[f"flats_{w}"] for w in "OAB"}, **{f"tcp_{w}": tcp[w] for w in "OAB"})
+    (out / "row.json").write_text(json.dumps(row, ensure_ascii=False, default=float))
+    res = {"diff_vs_hardstop_demo10_j13": diff, "diff_vs_first_revision_hardstop": diff_old, "evidence": ev, "judge": judge, "recomputed": new,
+           "cost": ctx.cost}
+    (out / "case.json").write_text(json.dumps(res, ensure_ascii=False, indent=1, default=float))
+    ctx.close()
+    print(json.dumps({"diff": diff, "diff_old": diff_old, "k": ev["k"], "first_contact": ev["first_contact"], "rows_at_k": ev["rows_at_k"],
+                      "filters": {kk: ev["filters"][kk] for kk in ("accepted", "category", "windows", "k_in_W1", "k_in_W2")},
+                      "target_pen": ev["filters"]["target_pen"], "judge": judge}, ensure_ascii=False, default=float))
+    if diff or diff_old or not judge["consistent"] or not row["accepted"]:
+        raise SystemExit("步 2：数值或判定与预期不同，停下")
+
+
 def g1_recheck(args):
     """修订后的步 3：补核停下前已完成的来源里的共同合格示教（没有 delta_check 的行）。用存档的生成轨迹（npz/common）重跑 A，不重新生成；
     O 的 R_c 由存档的 s_t forward 读出。核对旧指标（A 终态、TCP 差、物体末帧差）逐位复现；局部检查、早期分叉检查不通过就硬停；
@@ -4209,24 +4354,30 @@ def g1_recheck_merge(args):
 
 
 def g1_resume_check(args):
-    """续跑之后的确定性核对：(1) 上次中断留下的孤立轨迹（npz_orphans/）与续跑重新生成的同名轨迹逐数组相同；(2) 7 例重新生成后与 diag 逐位相同；
-    (3) 原设计的续跑核对：rerun_check/ 里从头重跑的 2 条来源，与 sources/、npz/ 逐位相同（来源文件去掉耗时）。"""
+    """续跑之后的确定性核对（不同就停）：
+    (1) 孤立轨迹：npz_orphans/（停在 0.1 毫米排查线时留下的）、npz_orphans2/（第一次续跑被停掉时留下的，含来源 130 的部分），与重新生成的同名轨迹逐数组相同；
+    (2) 7 例重新生成后与 diag/delta_replay_cases.jsonl 逐位相同；
+    (3) 原设计的续跑核对：rerun_check/ 里从头重跑的 2 条来源（77、130），与 sources/、npz/ 逐位相同（来源文件去掉耗时；
+        第二次修订新增的字段 criterion、contact_k、first_contact、delta_check 里的 k 与 early 也去掉，rerun_check 是第一次修订的代码跑的）；
+    (4) 来源 58 尝试 13 与第二次修订步 2 的结果（case_demo10_j13/ 的 row.json、attempt.npz）逐位相同。"""
     path = G1_DIR / "resume_check.json"
     if path.exists():
         raise SystemExit(f"{path} 已存在，不覆盖")
     srcs = g1_sources()
     done = g1_done_records()
-    res = {"orphans": [], "cases7": [], "rerun": []}
-    for sub in ("common", "absolute_only"):
-        for f in sorted((G1_DIR / "npz_orphans" / sub).glob("*.npz")):
-            g = G1_DIR / "npz" / sub / f.name
-            a = np.load(f)
-            if not g.exists():
-                res["orphans"].append({"file": f"{sub}/{f.name}", "same": False, "why": "续跑没有生成同名文件"})
-                continue
-            b = np.load(g)
-            bad = [k for k in a.files if k not in b.files or not p4b_same(a[k], b[k])] + [k for k in b.files if k not in a.files]
-            res["orphans"].append({"file": f"{sub}/{f.name}", "same": not bad, "diff": bad})
+    res = {"orphans": [], "cases7": [], "rerun": [], "case58": []}
+
+    def npz_diff(a, b):
+        return [k for k in a.files if k not in b.files or not p4b_same(a[k], b[k])] + [k for k in b.files if k not in a.files]
+    for od in ("npz_orphans", "npz_orphans2"):
+        for sub in ("common", "absolute_only"):
+            for f in sorted((G1_DIR / od / sub).glob("*.npz")):
+                g = G1_DIR / "npz" / sub / f.name
+                if not g.exists():
+                    res["orphans"].append({"dir": od, "file": f"{sub}/{f.name}", "same": False, "why": "续跑没有生成同名文件"})
+                    continue
+                bad = npz_diff(np.load(f), np.load(g))
+                res["orphans"].append({"dir": od, "file": f"{sub}/{f.name}", "same": not bad, "diff": bad})
     diag = {json.loads(line)["case"]: json.loads(line) for line in open(G1_DIR / "diag" / "delta_replay_cases.jsonl")}
     idx = {(s["text"], s["demo"]): i for i, s in enumerate(srcs)}
     for t, d_, j in G1_CASES7:
@@ -4235,25 +4386,48 @@ def g1_resume_check(args):
         r = next(x for x in done[i]["rows"] if x["j"] == j)
         z = np.load(G1_DIR / "npz" / "common" / f"{s['task']}__{s['demo']}__{j:02d}.npz")
         bad = g1_diag_same(r["delta_check"], r, z, s, diag[f"{SHORT[t]} {d_} j{j}"])
-        res["cases7"].append({"case": f"{SHORT[t]} {d_} j{j}", "flag": r["delta_check"]["flag"], "same": not bad, "diff": bad})
+        res["cases7"].append({"case": f"{SHORT[t]} {d_} j{j}", "i": i, "criterion": done[i].get("criterion", "rev1"), "flag": r["delta_check"]["flag"],
+                              "same": not bad, "diff": bad})
+
+    def strip(rec):
+        rec = json.loads(json.dumps(rec))
+        rec.pop("timing", None)
+        rec.pop("criterion", None)
+        for r in rec["rows"]:
+            r.pop("contact_k", None)
+            r.pop("first_contact", None)
+            if r.get("delta_check"):
+                r["delta_check"].pop("k", None)
+                r["delta_check"].pop("early", None)
+        return rec
     rd = G1_DIR / "rerun_check"
     for f in sorted((rd / "sources").glob("*.json")):
-        a, b = json.load(open(f)), json.load(open(G1_DIR / "sources" / f.name))
-        a.pop("timing"), b.pop("timing")
+        a, b = strip(json.load(open(f))), strip(json.load(open(G1_DIR / "sources" / f.name)))
         bad = [] if a == b else ["source_json"]
+        nf = 0
         for sub in ("common", "absolute_only"):
             for g in sorted((rd / "npz" / sub).glob(f"{a['task']}__{a['demo']}__*.npz")):
-                x, y = np.load(g), np.load(G1_DIR / "npz" / sub / g.name)
-                bad += [f"{sub}/{g.name}:{k}" for k in x.files if k not in y.files or not p4b_same(x[k], y[k])]
-        res["rerun"].append({"i": a["i"], "source": f"{SHORT[a['text']]} {a['demo']}", "same": not bad, "diff": bad,
-                             "files": sum(len(list((rd / "npz" / sub).glob(f"{a['task']}__{a['demo']}__*.npz"))) for sub in ("common", "absolute_only"))})
+                nf += 1
+                bad += [f"{sub}/{g.name}:{k}" for k in npz_diff(np.load(g), np.load(G1_DIR / "npz" / sub / g.name))]
+        res["rerun"].append({"i": a["i"], "source": f"{SHORT[a['text']]} {a['demo']}", "criterion_main": done[a["i"]].get("criterion", "rev1"),
+                             "same": not bad, "diff": bad, "files": nf})
+    cd = G1_DIR / "case_demo10_j13"
+    i = idx[(I7, G1_CASE58[1])]
+    s = srcs[i]
+    r = next(x for x in done[i]["rows"] if x["j"] == G1_CASE58[2])
+    ref = json.load(open(cd / "row.json"))
+    bad = [] if json.loads(json.dumps(r)) == ref else [k for k in set(ref) | set(r) if json.loads(json.dumps(r.get(k))) != ref.get(k)]
+    bad += [f"arr:{k}" for k in npz_diff(np.load(cd / "attempt.npz"), np.load(G1_DIR / "npz" / "common" / f"{s['task']}__{s['demo']}__{G1_CASE58[2]:02d}.npz"))]
+    res["case58"].append({"case": f"#7 {G1_CASE58[1]} j{G1_CASE58[2]}", "same": not bad, "diff": bad,
+                          "early": r["delta_check"].get("early", {}) and {k: r["delta_check"]["early"][k] for k in ("kind", "t_first", "k")}})
     summ = {k: [sum(x["same"] for x in v), len(v)] for k, v in res.items()}
     path.write_text(json.dumps({"summary": summ, **res}, ensure_ascii=False, indent=1))
     print(json.dumps(summ, ensure_ascii=False))
-    for k, v in res.items():
-        for x in v:
-            if not x["same"]:
-                print(f"  不同：{k} {x}")
+    bad_all = [(k, x) for k, v in res.items() for x in v if not x["same"]]
+    for k, x in bad_all:
+        print(f"  不同：{k} {x}")
+    if bad_all:
+        raise SystemExit("确定性核对有不同，停下")
 
 
 G1_BANDS = ("[0,2)", "[2,4)", "[4,5)", "[5,6)", "[6,7]")
@@ -4318,7 +4492,7 @@ def g1_report(args):
                 continue
             if rec["i"] in resumed:
                 assert "delta_check" in r
-                r["dc_from"] = "续跑"
+                r["dc_from"] = "第二次续跑" if rec.get("criterion") == "rev2" else "续跑"
             else:
                 x = rcx.pop((r["task"], r["demo"], r["attempt"]))
                 assert "delta_check" not in r and x["old_equal"] and x["old"] == r["delta_replay"]
@@ -4328,9 +4502,13 @@ def g1_report(args):
     L = ["# 示教生成 v2 · G1：全量生成（暂停式推进）\n",
          "设计、筛选、预期与预测见 CLAUDE.md\"G1\"（开跑前提交）。D+G 配置，MuJoCo 3.8.1 默认设置；筛选、标签、暂停规则、实际窗口、诊断续跑全部沿用 P4b。"
          f"请求表 SHA-256 `{h}`。只描述，不做假设检验；不外推到训练结果。\n",
-         "**增量重放的判据是看过 7 例之后修订的**（CLAUDE.md\"G1 停下点的审阅\"，开跑前提交）：原来的\"全程 TCP 差 ≤ 0.1 毫米\"排查线触发后停下；"
-         "修订后逐帧局部检查与离桌前早期分叉是硬停，联合标记不停、不剔除、不改变分类。修订后的判据不声称满足原线，原线下的结果见第 8 节的敏感性。"
-         f"停下前已完成的 {len(recs) - len(resumed)} 条来源的联合标记取自补核（用存档的轨迹重跑 A），其余 {len(resumed)} 条来源是续跑产生的。\n"]
+         "**增量重放的判据修订过两次，都在看过个案之后**（CLAUDE.md\"G1 停下点的审阅\"\"G1 续跑离桌前分叉的审阅\"，都在开跑前提交；第二次之后冻结）："
+         "原来的\"全程 TCP 差 ≤ 0.1 毫米\"排查线触发后停下；第一次修订后逐帧局部检查与离桌前早期分叉是硬停，联合标记不停、不剔除、不改变分类；"
+         "第二次修订把早期分叉的硬停限在 O 第一次机器人–外界接触之前（t ≤ k），接触之后的离桌前超线记为\"接触后早期分叉\"（联合标记）。"
+         "修订后的判据不声称满足原线，原线下的结果见第 8 节的敏感性；修订的经过见第 10 节。"
+         f"停下前已完成的 {len(recs) - len(resumed)} 条来源的联合标记取自补核（用存档的轨迹重跑 A），"
+         f"第一次续跑完成 {sum(1 for rec in recs if rec['i'] in resumed and rec.get('criterion') != 'rev2')} 条，"
+         f"第二次续跑完成 {sum(1 for rec in recs if rec.get('criterion') == 'rev2')} 条。\n"]
     data = {"requests_sha256": h, "resumed_sources": sorted(resumed)}
 
     # ---------------- 1. 验收 ----------------
@@ -4586,23 +4764,26 @@ def g1_report(args):
                             "p_c_forward_equal": sum(x["p_c_forward_equal"] for x in nfw)}
     L.append("\n**7.2 联合标记**（不停、不剔除、不改变分类与 10 / 40 的计数；分母 = 该指令的全部共同合格。每条来源的停止只看共同合格数、与标记无关，"
              "所以这是不被停止规则截断的比率；上次停下时的 7 / (410 + 7) 不作为比率）\n")
-    L.append("| 指令 | 共同合格 | 联合标记 | 占比 | A 终态失败 | TCP 差 > 0.1 毫米 | 物体差 > 0.1 毫米 | 其中补核 / 续跑 | 事后复审 |")
-    L.append("|---|---|---|---|---|---|---|---|---|")
+    L.append("| 指令 | 共同合格 | 联合标记 | 占比 | A 终态失败 | TCP 差 > 0.1 毫米 | 物体差 > 0.1 毫米 | 接触后早期分叉 | 其中补核 / 续跑 / 第二次续跑 | 事后复审 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|")
     fl = {}
     for t in texts:
         C = [r for r in com if r["text"] == t]
         F = [r for r in C if r["delta_check"]["flag"]]
         why = {w: sum(w in r["delta_check"]["flag_reasons"] for r in F) for w in G1_FLAG_WHY}
-        rev_why = (["> 5%"] if len(F) > 0.05 * len(C) else []) + (["有 A 终态失败"] if why["A 终态失败"] else [])
+        rev_why = ((["> 5%"] if len(F) > 0.05 * len(C) else []) + (["有 A 终态失败"] if why["A 终态失败"] else [])
+                   + (["有接触后早期分叉"] if why["接触后早期分叉"] else []))
         rev = bool(rev_why)
         rev_txt = f"**是**（{'、'.join(rev_why)}）" if rev else "否"
-        fl[SHORT[t]] = {"common": len(C), "flagged": len(F), "rate": len(F) / len(C) if C else None, **why, "review": rev,
-                        "recheck": sum(r["dc_from"] == "补核" for r in F), "resumed": sum(r["dc_from"] == "续跑" for r in F)}
+        fl[SHORT[t]] = {"common": len(C), "flagged": len(F), "rate": len(F) / len(C) if C else None, **why, "review": rev, "review_why": rev_why,
+                        "recheck": sum(r["dc_from"] == "补核" for r in F), "resumed": sum(r["dc_from"] == "续跑" for r in F),
+                        "resumed2": sum(r["dc_from"] == "第二次续跑" for r in F)}
         L.append(f"| {SHORT[t]} | {len(C)} | {len(F)} | {100 * len(F) / len(C):.1f}% | {why['A 终态失败']} | {why['TCP 差 > 0.1 毫米']} | {why['物体差 > 0.1 毫米']} | "
-                 f"{fl[SHORT[t]]['recheck']} / {fl[SHORT[t]]['resumed']} | {rev_txt} |")
+                 f"{why['接触后早期分叉']} | {fl[SHORT[t]]['recheck']} / {fl[SHORT[t]]['resumed']} / {fl[SHORT[t]]['resumed2']} | {rev_txt} |")
     Fall = [r for r in com if r["delta_check"]["flag"]]
     L.append(f"\n- 合计 {len(Fall)}/{len(com)}（{100 * len(Fall) / len(com):.1f}%）；触发事后复审的指令："
-             + ("、".join(k for k, v in fl.items() if v["review"]) or "无") + "（> 5% 或有 A 终态失败；5% 是看过 7 例后定的复审触发器，不是验收线）。")
+             + ("、".join(f"{k}（{'、'.join(v['review_why'])}）" for k, v in fl.items() if v["review"]) or "无")
+             + "。复审的规则：联合标记 > 5%、有 A 终态失败、或有接触后早期分叉；5% 是看过 7 例后定的复审触发器，不是验收线；接触后早期分叉每一例都要在 G2 前逐例复审。")
     data["joint_flag"] = fl
     if Fall:
         L.append("\n**被标记的逐条（最大差，毫米；三个阶段 = 离桌前 / 搬运 / 释放后，即 t < t_lift、[t_lift, t_r)、t ≥ t_r）**\n")
@@ -4630,6 +4811,76 @@ def g1_report(args):
                                  "success": r["delta_check"]["success"], "cmp": r["delta_check"]["cmp"]} for r in Fall]
     data["delta_replay"] = {"A_success": nA, "n": len(com), "tcp_max_median": float(np.median(dv)), "tcp_max_p99": float(np.percentile(dv, 99)),
                             "tcp_max_max": float(dv.max()), "obj_max_median": float(np.median(ovm)), "obj_max_max": float(ovm.max())}
+
+    # ---------------- 7.3 离桌前的早期分叉与接触边界 k；7.4 确定性核对 ----------------
+    rk = [r for r in com if "contact_k" in r]
+    L.append("\n**7.3 接触边界 k 与离桌前的早期分叉**（第二次修订；k = O 正式重放里第一个机器人–外界接触所在的策略步。已完成的 100 条来源没有重算 k）\n")
+    L.append("| 指令 | 有 k 的共同合格 | k 中位 | k 范围 | 无接触（k = ∞） | 离桌前超线：接触后（联合标记） / 无接触段（硬停） |")
+    L.append("|---|---|---|---|---|---|")
+    kd = {}
+    for t in texts:
+        R = [r for r in rk if r["text"] == t]
+        ks = [r["contact_k"] for r in R if r["contact_k"] is not None]
+        ea = sum((r["delta_check"].get("early") or {}).get("kind") == "接触后早期分叉" for r in R)
+        eh = sum((r["delta_check"].get("early") or {}).get("kind") == "无接触段的早期分叉" for r in R)
+        kd[SHORT[t]] = {"n": len(R), "median": float(np.median(ks)) if ks else None, "min": min(ks) if ks else None, "max": max(ks) if ks else None,
+                        "inf": sum(r["contact_k"] is None for r in R), "after_contact": ea, "no_contact": eh}
+        L.append(f"| {SHORT[t]} | {len(R)} | {'' if not ks else f'{np.median(ks):g}'} | {'' if not ks else f'{min(ks)}~{max(ks)}'} | {kd[SHORT[t]]['inf']} | {ea} / {eh} |")
+    ks_all = [r for r in rows if "contact_k" in r]
+    L.append(f"\n- 所有执行了重放、记了 k 的请求 {len(ks_all)} 个（含被拒的），无接触 {sum(r['contact_k'] is None for r in ks_all)} 个。")
+    E = [r for r in com if r["delta_check"].get("early")]
+    data["contact_k"] = kd
+    if E:
+        L.append("\n**离桌前超线的逐条专项诊断**（TCP 下标 t = 第 t 步执行前；接触的步是重放步、零基；时间先后不等于因果；不能用 A 或 B 自己更早的撞击替 O 豁免）\n")
+        L.append("| 示教 | 来自 | 种类 | k | 第一次超线 t（TCP 差，毫米） | 离桌前最大差 A/O / B/O / A/B | 终态 A / B | O 第一次外界接触 | A | B | A / B 比 O 早？对象不同？ |")
+        L.append("|---|---|---|---|---|---|---|---|---|---|---|")
+        fc = lambda f: "—" if f is None else f"第 {f['step']} 步第 {f['substep']} 子步 {f['robot']}–{f['other']}（{1000 * f['depth']:.2f} 毫米）"
+        for r in E:
+            x, e = r["delta_check"], r["delta_check"]["early"]
+            cs = e.get("contacts") or {}
+            cm = x["cmp"]
+            pre = lambda k_: f3(cm[k_]["phases"]["pre_lift"]["tcp_max_mm"]) if k_ in cm else "—"
+            g = lambda w: (cs.get(w) or {}).get("first")
+            L.append(f"| {SHORT[r['text']]} {r['demo']} j{r['attempt']} | {r['dc_from']} | {e['kind']} | {'∞' if e['k'] is None else e['k']} | "
+                     f"{e['t_first']}（{e['tcp_mm_at_first']:.3g}） | {pre('A/O')} / {pre('B/O')} / {pre('A/B')} | "
+                     f"{'成功' if x['success']['A'] else '**失败**'} / {'—' if x['success']['B'] is None else ('成功' if x['success']['B'] else '**失败**')} | "
+                     f"{fc(g('O'))} | {fc(g('A'))} | {fc(g('B'))} | "
+                     f"A {cs.get('A_earlier_than_O')}、{cs.get('A_other_differs')}；B {cs.get('B_earlier_than_O')}、{cs.get('B_other_differs')} |")
+        L.append("\n超线之前（重放步 < 第一次超线的步）O 的机器人–外界接触（类别对：首次步 / 子步，末次步，行数，最大穿透毫米）：\n")
+        for r in E:
+            cs = r["delta_check"]["early"].get("contacts") or {}
+            for w in ("O", "A", "B"):
+                if cs.get(w):
+                    sm = cs[w]["before_first_exceed"]
+                    L.append(f"- {SHORT[r['text']]} {r['demo']} j{r['attempt']} {w}：" + ("；".join(
+                        f"{c_['robot']}–{c_['other']} {c_['first_step']} / {c_['first_substep']}，{c_['last_step']}，{c_['rows']} 行，{1000 * c_['max_depth']:.2f}"
+                        for c_ in sm) or "无") + "。")
+    data["early_divergence"] = [{"case": f"{SHORT[r['text']]} {r['demo']} j{r['attempt']}", "from": r["dc_from"], **r["delta_check"]["early"]} for r in E]
+    L.append("\n**7.4 确定性核对**\n")
+    det = {}
+    for fname, title in (("regression.json", "回归（原判据）"), ("regression_rev.json", "回归（第一次修订）"), ("regression_rev2.json", "回归（第二次修订）")):
+        if (d / fname).exists():
+            sm_ = json.load(open(d / fname))["summary"]
+            det[fname] = {"n": sm_["n"], "all_equal": sm_["all_equal"], "delta_check": sm_.get("delta_check")}
+            L.append(f"- {title}：{sm_['n']} 条{'逐位相同' if sm_['all_equal'] else '**有不同**'}"
+                     + (f"；局部检查 O {sm_['delta_check']['local_O_ok']}、A {sm_['delta_check']['local_A_ok']}，离桌前最大差 {sm_['delta_check']['early_tcp_mm_max']:.2g} 毫米，"
+                        f"早期分叉 {sm_['delta_check'].get('early_divergence', '—')}" if sm_.get("delta_check") else "") + "。")
+    if (d / "check16.json").exists():
+        sm_ = json.load(open(d / "check16.json"))["summary"]
+        det["check16"] = sm_
+        L.append(f"- 7 例与 9 条对照（第一次修订的步 2）：{sm_['n']} 条全部核对通过；7 例被标记 {sm_['flagged_7']}，对照被标记 {sm_['flagged_controls']}。")
+    rcs = json.load(open(d / "recheck" / "recheck.json"))["summary"]
+    det["recheck"] = {k_: rcs[k_] for k_ in ("n", "old_equal", "p_c_forward_equal", "local_O_ok", "local_A_ok", "flagged")}
+    L.append(f"- 补核（第一次修订的步 3）：{rcs['n']} 条旧指标逐位复现 {rcs['old_equal']}，forward 读出的 p_c 与存档相同 {rcs['p_c_forward_equal']}。")
+    cj = json.load(open(d / "case_demo10_j13" / "case.json"))
+    det["case_demo10_j13"] = {"diff": cj["diff_vs_hardstop_demo10_j13"], "judge": cj["judge"], "k": cj["evidence"]["k"]}
+    L.append(f"- #7 demo_10 尝试 13（第二次修订的步 2）：与 hardstop_demo10_j13.json 的不同项 {len(cj['diff_vs_hardstop_demo10_j13'])} 个；k = {cj['evidence']['k']}，"
+             f"第一次超线 t = {cj['judge']['t_first']}，判为{cj['judge']['kind']}。")
+    rsc = json.load(open(d / "resume_check.json"))
+    det["resume_check"] = rsc["summary"]
+    L.append("- 续跑：" + "；".join(f"{ {'orphans': '孤立轨迹（两次中断留下的）', 'cases7': '7 例与 diag', 'rerun': '从头重跑的 2 条来源', 'case58': '来源 58 尝试 13 与步 2'}[k_] } "
+                                   f"{v[0]}/{v[1]} 逐位相同" for k_, v in rsc["summary"].items()) + "。")
+    data["determinism"] = det
 
     # ---------------- 8. 敏感性 ----------------
     def acc_of(C):
@@ -4665,7 +4916,7 @@ def g1_report(args):
     vers = [("全部共同合格", "—", com),
             ("版本一", "原线不符者（A 终态失败，或全程 TCP 差 > 0.1 毫米）",
              [r for r in com if r["delta_replay"]["success"] and r["delta_replay"]["tcp_dev_mm_max"] <= 0.1]),
-            ("版本二", "全部联合标记者（版本一 + 物体差 > 0.1 毫米）", [r for r in com if not r["delta_check"]["flag"]])]
+            ("版本二", "全部联合标记者（版本一 + 物体差 > 0.1 毫米 + 接触后早期分叉）", [r for r in com if not r["delta_check"]["flag"]])]
     sens, flips = {}, []
     for name, why, C in vers:
         sens[name] = {"removed": len(com) - len(C), "n": len(C), "acceptance": acc_of(C), "r2": r2_of(C),
@@ -4720,17 +4971,35 @@ def g1_report(args):
     walls = [rec["timing"]["wall"] for rec in recs]
     nm = {"zero": "零偏移参照", "p95": "P95 参照", "run": "生成重放（含筛选）", "delta": "增量重放 A", "setup_only": "只做落稳（挪动无效、窗口放不下）",
           "B": "B 诊断（被联合标记的）"}
-    L.append("\n## 9. 成本（各来源累计；停下前的 47 条来源是旧代码跑的，没有 B）\n")
+    L.append("\n## 9. 成本（各来源累计；停下前的 47 条来源是旧代码跑的，没有 B；两次中断里被停掉的部分没有计入）\n")
     L.append("- 全量生成：" + "；".join(f"{nm[k]} {v[0]} 次、{v[1] / 60:.1f} 分钟" for k, v in tot.items() if v[0])
              + f"；每条来源墙钟中位 {np.median(walls):.0f} 秒、合计 {sum(walls) / 60:.1f} 分钟（并行前）。")
-    for fname, title in (("regression.json", "回归（步 2，原判据）"), ("regression_rev.json", "回归（修订后的步 1）"), ("check16.json", "7 例与对照（修订后的步 2）"),
-                         ("recheck/recheck.json", "补核（修订后的步 3）")):
+    for fname, title in (("regression.json", "回归（原判据）"), ("regression_rev.json", "回归（第一次修订）"), ("regression_rev2.json", "回归（第二次修订）"),
+                         ("check16.json", "7 例与对照（第一次修订的步 2）"), ("recheck/recheck.json", "补核（第一次修订的步 3）"),
+                         ("case_demo10_j13/case.json", "#7 demo_10 尝试 13 的子步证据（第二次修订的步 2）")):
         if (d / fname).exists():
-            cst = json.load(open(d / fname))["summary"]["cost"]
+            j_ = json.load(open(d / fname))
+            cst = j_["summary"]["cost"] if "summary" in j_ else j_["cost"]
             L.append(f"- {title}：" + "；".join(f"{nm[k]} {v[0]} 次、{v[1]:.0f} 秒" for k, v in cst.items() if v[0]) + "。")
     data["cost"] = tot
 
-    # ---------------- 10. 预测对照 ----------------
+    # ---------------- 10. 协议修订的记录 ----------------
+    n_orig = sum(not r["delta_replay"]["success"] or r["delta_replay"]["tcp_dev_mm_max"] > 0.1 for r in com)
+    n_pre = [r for r in com if r["delta_check"]["early_tcp_mm"] > 1000 * G1_LINE]
+    n_after = [r for r in n_pre if (r["delta_check"].get("early") or {}).get("kind") == "接触后早期分叉"]
+    n_hard = [r for r in n_pre if (r["delta_check"].get("early") or {}).get("kind") == "无接触段的早期分叉"]
+    L.append("\n## 10. 协议修订的记录（增量重放的判据）\n")
+    L.append("| 版本 | 定下的时候 | 规则 | 触发修订的个例 | 在全部共同合格上受影响的条数 |")
+    L.append("|---|---|---|---|---|")
+    L.append(f"| 原线 | P4b（P4 的 69 条最大 0.0146 毫米） | 增量重放终态成功且全程 TCP 差 ≤ 0.1 毫米，否则停下 | 7 例（#1 demo_0 j2、demo_19 j6，#7 demo_32 j7，"
+             f"#2 demo_5 j13、demo_17 j38、demo_24 j10、demo_44 j3）超线，G1 在已完成 47 条来源时停下 | 不符原线 {n_orig} 条（第 8 节版本一去掉的） |")
+    L.append(f"| 第一次修订 | 看过 7 例之后 | 硬停：局部检查、非有限值、离桌前（t < t_lift）TCP 差 > 0.1 毫米；其余超线记联合标记 | #7 demo_10 j13 离桌前 0.145 毫米，"
+             f"续跑在完成 100 条来源时停下 | 原线不符的 {n_orig} 条都不再停；离桌前超线 {len(n_pre)} 条，在第一次修订下都是硬停 |")
+    L.append(f"| 第二次修订（冻结） | 看过 #7 demo_10 j13 之后 | 早期分叉的硬停只在 t ≤ k 且 t < t_lift；t > k 的离桌前超线记\"接触后早期分叉\"（联合标记、逐例复审） | — | "
+             f"离桌前超线 {len(n_pre)} 条里接触后早期分叉 {len(n_after)}、无接触段硬停 {len(n_hard)} |")
+    data["revisions"] = {"orig_line_fail": n_orig, "pre_lift_exceed": len(n_pre), "after_contact": len(n_after), "no_contact_hard": len(n_hard)}
+
+    # ---------------- 11. 预测对照 ----------------
     yn = lambda b: "成立" if b else "不成立"
     allcov = all(acc[SHORT[t]]["cover_ok"] for t in texts)
     alln = all(acc[SHORT[t]]["neff_ok"] for t in texts)
@@ -4741,9 +5010,12 @@ def g1_report(args):
     s0 = sum(g1_sector(r["achieved"]) == 0 for r in c7)
     allr2 = all(all(r2[SHORT[t]]["ok"]) for t in texts)
     le5 = all(fl[SHORT[t]]["flagged"] <= 0.05 * fl[SHORT[t]]["common"] for t in texts)
-    aF_res = sum(not r["delta_check"]["success"]["A"] for r in com if r["dc_from"] == "续跑")
+    aF_res = sum(not r["delta_check"]["success"]["A"] for r in com if r["dc_from"] in ("续跑", "第二次续跑"))
+    ec2 = [r for r in com if r["dc_from"] == "第二次续跑" and (r["delta_check"].get("early") or {}).get("kind") == "接触后早期分叉"
+           and (r["task"], r["demo"], r["attempt"]) != G1_CASE58]
+    cov2 = acc[SHORT[I2]]["cover"]
     aF_all = sum(not r["delta_check"]["success"]["A"] for r in com)
-    L.append("\n## 10. 预测对照\n")
+    L.append("\n## 11. 预测对照\n")
     L.append(f"- Claude 1：三条指令的来源覆盖都过线——{yn(allcov)}（" + "、".join(f"{SHORT[t]} {acc[SHORT[t]]['cover']}" for t in texts) + "）。")
     L.append(f"- Claude 2：三条指令的 N_eff 都过线——{yn(alln)}（" + "、".join(f"{SHORT[t]} {acc[SHORT[t]]['neff']:.2f}" for t in texts) + "）"
              + (f"；不过的：{'、'.join(nfail)}" if nfail else "") + "。")
@@ -4755,17 +5027,21 @@ def g1_report(args):
     L.append(f"- Claude 6：(d) 层 6 个 R² 全部达到门槛——{yn(allr2)}。")
     L.append(f"- Claude 7（停下点的审阅时登记）：三条指令的联合标记都 ≤ 该指令共同合格数的 5%——{yn(le5)}（"
              + "、".join(f"{SHORT[t]} {fl[SHORT[t]]['flagged']}/{fl[SHORT[t]]['common']}" for t in texts) + "）。")
-    L.append(f"- Claude 8（停下点的审阅时登记）：全部续跑中至少出现 1 条 A 终态失败——{yn(aF_res >= 1)}（续跑 {aF_res} 条；连同补核共 {aF_all} 条）。")
+    L.append(f"- Claude 8（停下点的审阅时登记）：全部续跑中至少出现 1 条 A 终态失败——{yn(aF_res >= 1)}（两次续跑 {aF_res} 条；连同补核共 {aF_all} 条）。")
+    L.append(f"- Claude 9（续跑离桌前分叉的审阅时登记）：剩下 36 条来源里至少再出现 1 例接触后早期分叉——{yn(len(ec2) >= 1)}（{len(ec2)} 例"
+             + ("：" + "、".join(f"{SHORT[r['text']]} {r['demo']} j{r['attempt']}" for r in ec2) if ec2 else "") + "；不算 #7 demo_10 尝试 13）。")
+    L.append(f"- Claude 10（续跑离桌前分叉的审阅时登记）：#2 的来源覆盖最终过线（≥ 36/45）——{yn(cov2 >= 36)}（{cov2}/45）。")
     L.append("- Astra：未登记。")
     data["predictions"] = {"cover_all": allcov, "neff_all": alln, "neff_fail": nfail, "total_common": ntot, "reach_frac": frac,
-                           "c7_sector0": [s0, len(c7)], "r2_all": allr2, "flag_le5_all": le5, "A_fail_resumed": aF_res, "A_fail_all": aF_all}
+                           "c7_sector0": [s0, len(c7)], "r2_all": allr2, "flag_le5_all": le5, "A_fail_resumed": aF_res, "A_fail_all": aF_all,
+                           "after_contact_early_new": len(ec2), "cover_2": cov2}
     L.append("\n口径：只描述；不外推到训练结果；\"未执行\"与\"被拒绝\"分开报。G1 的接受数只针对这张请求表与这套规则。"
-             "增量重放的判据是看过 7 例之后修订的。")
+             "增量重放的判据看过个案之后修订过两次（第 10 节），第二次之后冻结。")
 
     # ---------------- 产出：results.json、HDF5 ----------------
     keep = ("i", "j", "seed", "task", "demo", "text", "attempt", "r", "theta", "requested", "achieved", "dz", "valid", "why", "L1", "fit1", "fit2",
             "L1_act", "L2_act", "category", "first_reason", "all_reasons", "reasons", "rescue_fail", "first_violation", "tracking_mm", "tc_rel",
-            "delta_replay", "delta_check", "dc_from", "resumed", "source_faithful", "source_grasp")
+            "delta_replay", "delta_check", "dc_from", "resumed", "contact_k", "first_contact", "source_faithful", "source_grasp")
     data["rows"] = [{k: r.get(k) for k in keep} | ({"n_pause": r["pause"]["n_pause"]} if "pause" in r else {}) for r in rows]
     data["unexecuted"] = {"total": sum(rec["unexecuted"] for rec in recs), **{SHORT[t]: sum(rec["unexecuted"] for rec in recs if rec["text"] == t) for t in texts}}
     DATA_OUT.mkdir(parents=True, exist_ok=True)
@@ -4811,6 +5087,8 @@ def g1_report(args):
                       "applied_transform": json.dumps({"object_translation_xy": r["requested"], "trajectory_offset_xy": r["achieved"]}),
                       "windows": json.dumps([[0, r["L1_act"]], [s["t_lift"], r["L2_act"]]]), "delta_common_set": kind == "common",
                       "L1_act": r["L1_act"], "L2_act": r["L2_act"], "L_nominal": r["L1"], "n_pauses": r["pause"]["n_pause"]}
+                at["contact_boundary"] = json.dumps({"computed": "contact_k" in r, "k": r.get("contact_k"), "k_inf": "contact_k" in r and r["contact_k"] is None,
+                                                     "first_contact": r.get("first_contact")}, ensure_ascii=False)
                 if kind == "absolute_only":
                     at["rescue_fail"] = json.dumps(r["rescue_fail"], ensure_ascii=False)
                 else:                       # 修订后的增量重放判据：联合标记与 A/O 指标（被标记的另有 B/O、A/B）
@@ -4818,6 +5096,7 @@ def g1_report(args):
                     at["joint_flag"] = bool(x["flag"])
                     at["joint_flag_reasons"] = json.dumps(x["flag_reasons"], ensure_ascii=False)
                     at["delta_check_from"] = r["dc_from"]
+                    at["early_divergence"] = json.dumps(x.get("early"), ensure_ascii=False)
                     at["delta_replay"] = json.dumps({"success_A": x["success"]["A"], "early_tcp_mm": x["early_tcp_mm"], **r["delta_replay"],
                                                      "A_vs_O": x["cmp"]["A/O"]}, ensure_ascii=False)
                     if x["flag"]:
@@ -4841,6 +5120,8 @@ def cmd_g1(args):
         return g1_run(args)
     if step == "check16":
         return g1_check16(args)
+    if step == "case_demo10":
+        return g1_case_demo10(args)
     if step == "recheck":
         return g1_recheck(args)
     if step == "recheck_merge":
@@ -4849,7 +5130,7 @@ def cmd_g1(args):
         return g1_resume_check(args)
     if step == "report":
         return g1_report(args)
-    raise SystemExit("g1 要给 --step requests|regression|regression_merge|run|check16|recheck|recheck_merge|resume_check|report")
+    raise SystemExit("g1 要给 --step requests|regression|regression_merge|run|check16|case_demo10|recheck|recheck_merge|resume_check|report")
 
 
 def cmd_p4(args):
