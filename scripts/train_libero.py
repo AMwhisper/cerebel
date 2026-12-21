@@ -22,8 +22,18 @@
 git_diff.patch）、environment.yml 的 SHA-256、完整命令行写进日志，并存进每个 checkpoint 的 "provenance"；不改变训练的数值。
 读完数据后再补上数据版本（provenance["data"]）：实际读取的每个数据文件（提取文件、每份变体文件、指令 / 名字向量文件）
 完整内容的 SHA-256，以及训练 / 验证划分清单（原文存为运行目录里的 split_manifest.tsv）的 SHA-256。
+
+--mix C1…C6（G3b 的新采样路径，默认不开；设计见 docs/demogen/g3.md"G3b 采样器实现与验证的设计"）：
+    python -u scripts/train_libero.py --mix C4 --object_names --seed 0 --out runs/libero/g3_C4_s0
+  配置名决定动作表示、示教（原始 / 扩展）、物体增强 B 与动作归一化的来源（cerebel.demogen.sampler.CONFIGS）；设施增强 F 全开。
+  抽签全在主进程的 MixSampler 里（共同随机数 default_rng([2026, 4, 种子, 用途, epoch])），数据集只按样本键取数，
+  不消耗随机数（cerebel.data.demogen_mix）。与 --aug、--state_noise ≠ 0、不同的 --action_space、与参照 checkpoint 不同的超参数
+  冲突时拒绝运行。学习率的总步数固定为 89,800（args.lr_total_steps），与 --epochs 脱钩；--max_steps 只截短。
+  checkpoint 另存 "mix"：采样设置、数据文件与划分清单的 SHA-256、归一化缓冲区摘要、每个 epoch 实际消费的样本键序列的
+  SHA-256 与请求 / 采用 / 退回次数。给了 --loss_trace 时每步另记学习率与这一批键的 SHA-256。
+不给 --mix 时，训练与之前逐位相同。
 """
-import argparse, hashlib, json, math, os, time                      # 标准库
+import argparse, hashlib, json, os, time                            # 标准库
 import numpy as np                                                  # 数值计算
 import torch                                                        # 张量
 from cerebel.config import Config                                   # 数据路径与时间窗口
@@ -31,15 +41,10 @@ from cerebel.data.libero_goal import LiberoGoalTokenDataset, load_segments, spli
 from cerebel.obs.libero_goal import OBJECT_NAMES, SITE_NAMES      # 元素名字
 from cerebel.policies.diffusion import EMA                          # 权重的滑动平均
 from cerebel.policies.loading import build_policy, policy_action_spec   # 按超参数构建策略（评估时用同一个函数）、动作空间
+from cerebel.policies.schedule import lr_scheduler                  # 学习率调度（与 g3b 的核对共用）
+from cerebel.demogen.sampler import CONFIGS as MIX_CONFIGS, ConsumedTally, keys_sha256   # --mix 的配置表、消费记录（只依赖 numpy）
 from cerebel.provenance import collect as collect_provenance, log_lines as provenance_lines   # 来源信息
 from cerebel.provenance import data_log_lines, data_provenance       # 数据版本（文件哈希、划分清单）
-
-
-def cosine_lr(step, total, warmup):                                 # 线性 warm-up，然后余弦衰减
-    if step < warmup:                                               # warm-up 阶段
-        return (step + 1) / warmup                                  # 0 → 1
-    p = (step - warmup) / max(1, total - warmup)                    # warm-up 之后的进度
-    return 0.5 * (1 + math.cos(math.pi * min(1.0, p)))              # 1 → 0
 
 
 def to_dev(batch, dev):                                             # 把嵌套的 batch 搬到设备上
@@ -94,8 +99,14 @@ def main():                                                         # 入口
     ap.add_argument("--amp", action="store_true")                   # GPU 上用 bf16 autocast
     ap.add_argument("--max_steps", type=int, default=0)             # >0：训练到这么多步就停（冒烟 / 核对用）
     ap.add_argument("--loss_trace", default=None)                   # 核对用：逐步 loss 与归一化缓冲区写成 JSON 行
-    ap.add_argument("--action_space", default="eef_delta", choices=("eef_delta", "eef_target"))  # 动作标签：增量（默认）/ 基座系目标位姿
+    ap.add_argument("--action_space", default=None, choices=("eef_delta", "eef_target"))  # 动作标签：增量（不给时）/ 基座系目标位姿；--mix 时由配置决定
+    ap.add_argument("--mix", default=None, choices=tuple(MIX_CONFIGS))  # G3b 的新采样路径（配置名），不给 = 旧路径
     args = ap.parse_args()                                          # 解析
+    if args.mix:                                                    # 新路径：冲突就拒绝；按配置补上 action_space、lr_total_steps
+        from cerebel.data.demogen_mix import check_args as mix_check_args
+        mix_check_args(args)
+    else:
+        args.action_space = args.action_space or "eef_delta"        # 旧路径：与之前的默认值相同
     if os.path.exists(os.path.join(args.out, "latest.pt")):         # 不覆盖已有实验的结果
         raise SystemExit(f"{args.out} 里已有 checkpoint，请换一个 --out")
     os.makedirs(args.out, exist_ok=True)                            # 输出目录
@@ -113,21 +124,33 @@ def main():                                                         # 入口
               segments=segments, instructions=instructions)
     train_ds = LiberoGoalTokenDataset(cfg, train=True, state_noise=args.state_noise, aug_path=args.aug, **kw)  # 训练集（可加噪声、增强）
     val_ds = LiberoGoalTokenDataset(cfg, train=False, **kw)         # 验证集（不加噪声）
-    provenance["data"] = data_provenance(train_ds.data_files(),     # 数据版本：读过的文件的哈希、划分清单（原文存进输出目录）
+    mix = None                                                      # --mix：原始训练集 + 配置要用的变体与生成示教，按样本键取数
+    if args.mix:
+        from cerebel.data.demogen_mix import MixSource, make_loader, normalizer_digest
+        mix = MixSource(cfg, args.mix, train_ds, instructions, args.n_val_demos, args.split_seed)
+        mix_ds, mix_sampler = mix.dataset(), mix.sampler(args.seed)
+    provenance["data"] = data_provenance(mix.data_files() if mix else train_ds.data_files(),   # 数据版本：读过的文件的哈希、划分清单（原文存进输出目录）
                                          split_manifest(cfg, train_ds.segments, val_ds.segments, instructions), args.out)
     for line in data_log_lines(provenance["data"]):
         print(line, flush=True)
-    dl = torch.utils.data.DataLoader(train_ds, args.bs, shuffle=True, num_workers=args.workers,
-                                     pin_memory=True, persistent_workers=args.workers > 0, drop_last=True)  # 训练
+    if mix:                                                         # 顺序由 MixSampler 决定（主进程），drop_last 丢尾
+        dl = make_loader(mix_ds, mix_sampler, args.bs, args.workers)
+    else:
+        dl = torch.utils.data.DataLoader(train_ds, args.bs, shuffle=True, num_workers=args.workers,
+                                         pin_memory=True, persistent_workers=args.workers > 0, drop_last=True)  # 训练
     vdl = torch.utils.data.DataLoader(val_ds, args.bs, shuffle=False, num_workers=min(2, args.workers))  # 验证（顺序固定）
 
     policy = build_policy(args, cfg)                                # 构建
-    policy.fit_normalizer({k: torch.from_numpy(v) for k, v in train_ds.stats().items()})  # 只用训练集的统计量
+    policy.fit_normalizer({k: torch.from_numpy(v) for k, v in (mix.stats() if mix else train_ds.stats()).items()})  # 只用训练集的统计量（--mix 按规则）
     policy.to(dev)                                                  # 搬到 GPU
     ema = EMA(policy)                                               # 用于验证和保存的平均权重
     opt = policy.make_optimizer(lr=args.lr)                         # AdamW
     total = args.epochs * len(dl)                                   # 总步数
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: cosine_lr(s, total, args.warmup))  # 学习率
+    if mix:                                                         # 新路径：总步数固定，与 --epochs 脱钩；--max_steps 只截短
+        if total != args.lr_total_steps:
+            raise SystemExit(f"--mix 要求 epochs × 每轮步数 = {args.lr_total_steps}，现在是 {args.epochs} × {len(dl)} = {total}")
+        total = args.lr_total_steps
+    sched = lr_scheduler(opt, total, args.warmup)                   # 学习率
     meta = {"instructions": list(instructions),                     # 指令表：编号 → 文本
             "instruction_embeddings": train_ds.instr_emb,           # [n_instr, 512]，与指令表顺序一致
             "embedding_model": train_ds.embedding_model,            # 用哪个 CLIP 模型编码的
@@ -137,6 +160,13 @@ def main():                                                         # 入口
     if args.object_names:                                           # 名字向量也存下来，评估时原样拼进元素
         meta["element_names"] = {"objects": list(OBJECT_NAMES), "sites": list(SITE_NAMES)}
         meta["name_embeddings"] = train_ds.name_emb                 # {"objects": [4, 512], "sites": [7, 512]}
+    if mix:                                                         # 采样设置、数据文件与划分清单、归一化摘要、每个 epoch 的消费记录
+        meta["mix"] = {**mix.settings(), "seed": args.seed, "data_files": provenance["data"]["files"],
+                       "split_manifest_sha256": provenance["data"]["split_manifest_sha256"],
+                       "normalizer": {**mix.settings()["normalizer"], **normalizer_digest(policy.normalizer)}, "epochs": []}
+        print(f"--mix {args.mix}：" + json.dumps({k: meta["mix"][k] for k in ("action_space", "expanded", "object_aug", "q", "class_probs",
+                                                                               "lr_total_steps", "windows", "units", "variants")},
+                                                ensure_ascii=False) + f"  归一化 {meta['mix']['normalizer']['sha256'][:16]}", flush=True)
     print(f"params: {sum(p.numel() for p in policy.parameters()) / 1e6:.2f}M  "
           f"train windows: {len(train_ds)}  val windows: {len(val_ds)}  steps/epoch: {len(dl)}  "
           f"state_noise: {args.state_noise} m  object_names: {args.object_names}", flush=True)  # 概要
@@ -156,19 +186,32 @@ def main():                                                         # 入口
     step = 0                                                        # 全局步数
     for epoch in range(args.epochs):                                # 逐 epoch
         t0, losses = time.time(), []                                # 计时与 loss 记录
+        if mix:                                                     # 本轮的样本键（主进程）；消费记录只计实际取到的 batch
+            mix_sampler.set_epoch(epoch)
+            tally = ConsumedTally()
         for batch in dl:                                            # 逐 batch
+            if mix:
+                kb = batch["key"].numpy()
+                tally.update(kb)
             batch = to_dev(batch, dev)                              # 搬到设备
             with torch.autocast("cuda", torch.bfloat16, enabled=args.amp and dev.type == "cuda"):  # 可选混合精度
                 loss = policy.compute_loss(batch)                   # 扩散 loss
             opt.zero_grad(set_to_none=True)                         # 清梯度
             loss.backward()                                         # 反传
             torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)  # 梯度裁剪
+            lr_used = opt.param_groups[0]["lr"]                     # 这一步实际用的学习率（只读）
             opt.step(); sched.step(); ema.update(policy)            # 更新权重、学习率、EMA
             losses.append(loss.item()); step += 1                   # 记录
             if trace:
-                trace.write(json.dumps({"step": step, "loss": losses[-1]}) + "\n")
+                rec = {"step": step, "loss": losses[-1]}
+                if mix:
+                    rec.update(lr=lr_used, keys=keys_sha256(kb))
+                trace.write(json.dumps(rec) + "\n")
             if args.max_steps and step >= args.max_steps:           # 冒烟：到步数就停
                 break
+        if mix:
+            meta["mix"]["epochs"].append({"epoch": epoch, **tally.summary()})
+            print(f"  mix ep {epoch}：消费 {tally.n}，键序列 SHA-256 {tally.summary()['sha256'][:16]}，" + tally.describe(), flush=True)
         vl, by_instr = val_losses(ema.model, vdl, val_ds, len(instructions), dev)  # 用 EMA 权重算验证 loss
         worst = by_instr.argsort(descending=True)[:3].tolist()      # 最差的 3 条指令
         print(f"ep {epoch:4d}  train {np.mean(losses):.4f}  val {vl:.4f}  "

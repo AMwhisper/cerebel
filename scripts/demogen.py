@@ -9062,6 +9062,980 @@ def g3a_report(cli):
     write(G3A_DIR, L, data)
 
 
+# ======================================================================
+# G3b：采样器实现与验证（docs/demogen/g3.md"G3b 采样器实现与验证的设计"）
+# ======================================================================
+G3B_DIR = OUT / "g3b"
+G3B_STEPS = ("synth", "index", "real", "smoke")
+G3B_SEEDS = (0, 1, 2)
+G3B_EPOCHS = 100
+G3B_BS = 64
+G3B_PAIRS_B = (("C1", "C2"), ("C3", "C4"))                          # (B 关, B 开)
+G3B_PAIRS_X = (("C1", "C3"), ("C2", "C4"), ("C5", "C6"))            # (原始, 扩展)
+G3B_SAME = (("C2", "C5"), ("C4", "C6"))                             # 样本键应逐位相同
+G3B_EXPANDED = ("C3", "C4", "C6")
+G3B_SMOKE = ("C4", "C6")
+G3B_SMOKE_STEPS = 300
+G3B_NPH = len(G3A_PHASES)                                           # 7：A、B、C × 插值与否，加"无标注"（原始片段）
+G3B_M = 6 * len(G3B_SEEDS) * 11 * 2 * 3 * G3B_NPH                   # 联合格数 8316（含空格）
+G3B_LR_SHOW = (0, 999, 1000, 44_900, 45_400, 89_799)                # 首步、warm-up 结束、衰减起点、总步数中点、衰减中点、末步
+G3B_FALLBACK_ORIG = (("put_the_wine_bottle_on_top_of_the_cabinet", "demo_22"), ("put_the_bowl_on_the_plate", "demo_49"))
+
+
+def g3b_rel(p):
+    """仓库内的路径写成相对路径（输出目录在仓库外时原样）。"""
+    return str(p.relative_to(ROOT)) if p.is_relative_to(ROOT) else str(p)
+
+
+def g3b_open(step):
+    """每一步的输出路径：第一步建立 runs/demogen/g3b/（已存在就拒绝）；之后各步要求前面的步骤都已通过、自己的输出不存在。"""
+    path = G3B_DIR / f"{step}.json"
+    if step == G3B_STEPS[0]:
+        if G3B_DIR.exists():
+            raise SystemExit(f"{G3B_DIR} 已存在，不覆盖")
+        G3B_DIR.mkdir(parents=True)
+        return path
+    for s in G3B_STEPS[:G3B_STEPS.index(step)]:
+        p = G3B_DIR / f"{s}.json"
+        if not p.exists() or not json.load(open(p))["ok"]:
+            raise SystemExit(f"前面的步骤 {s} 没有通过，停下")
+    if path.exists():
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    return path
+
+
+def g3b_args(name):
+    """与训练入口相同的参数核对：参照超参数 + --mix name，经 check_args 补上 action_space、lr_total_steps → 命名空间。"""
+    import types
+    from cerebel.data.demogen_mix import check_args
+    from cerebel.demogen import sampler as MS
+    a = types.SimpleNamespace(**MS.HPARAMS, aug=None, state_noise=0.0, action_space=None, mix=name, seed=0)
+    check_args(a)
+    return a
+
+
+def g3b_bases():
+    """两种动作表示的原始训练集与验证集，按训练入口的调用构造 → {动作表示: (cfg, 训练集, 验证集, 指令表)}。"""
+    from cerebel.config import Config
+    from cerebel.data.libero_goal import LiberoGoalTokenDataset, load_segments
+    from cerebel.policies.loading import policy_action_spec
+    out = {}
+    for space, name in (("eef_target", "C4"), ("eef_delta", "C6")):
+        a = g3b_args(name)
+        cfg = Config(n_obs_steps=a.n_obs_steps, horizon=a.horizon, n_action_steps=a.n_action_steps, action_dim=policy_action_spec(a).dim)
+        segments, instructions, _ = load_segments(cfg, a.action_space)
+        kw = dict(n_val_demos=a.n_val_demos, seed=a.split_seed, object_names=a.object_names, segments=segments, instructions=instructions)
+        tr = LiberoGoalTokenDataset(cfg, train=True, state_noise=a.state_noise, aug_path=a.aug, **kw)
+        va = LiberoGoalTokenDataset(cfg, train=False, **kw)
+        out[space] = (cfg, tr, va, instructions)
+    return out
+
+
+def g3b_sources(bases, load):
+    """6 个配置的 MixSource（与训练入口相同的构造）。"""
+    from cerebel.data.demogen_mix import MixSource
+    from cerebel.demogen import sampler as MS
+    out = {}
+    for c, (space, _, _) in MS.CONFIGS.items():
+        cfg, tr, _, instructions = bases[space]
+        out[c] = MixSource(cfg, c, tr, instructions, 2, 42, load=load)
+    return out
+
+
+def g3b_indep(base, gen_keys):
+    """独立于采样表的可用性与阶段（G3a 的计数写法，直接读文件）：
+    原始片段的 [K_F, K_B]（按（任务, 示教, 起点）从 libero_goal_states_aug / objaug 数），
+    生成示教的 [K_F, K_B]（按键从 g2_fix、g2_obj 数）、指令文本、长度 T 与逐帧阶段（g2_dual 的 segment_id、is_interpolated）。"""
+    import h5py
+    key = {(s["task"], s["demo"], s["start"]): k for k, s in enumerate(base.segments)}
+    oK = np.zeros((len(base.segments), 2), np.int64)
+    for c, p in enumerate((G3A_FIX_ORIG, G3A_OBJ_ORIG)):
+        with h5py.File(p, "r") as f:
+            for task in f:
+                for demo in f[task]:
+                    for g in f[task][demo].values():
+                        oK[key[(task, demo, int(g.attrs["start"]))], c] += len(g)
+    gK, gtext, gT, gph = np.zeros((len(gen_keys), 2), np.int64), [], [], []
+    with h5py.File(G2F_H5, "r") as ff, h5py.File(G2O_H5, "r") as fo, h5py.File(G2D_H5, "r") as fd:
+        for d, k in enumerate(gen_keys):
+            gK[d, 0] = sum(len(ff["demos"][k][j]) for j in ff["demos"][k]) if k in ff["demos"] else 0
+            gK[d, 1] = sum(len(fo["demos"][k][o]) for o in fo["demos"][k]) if k in fo["demos"] else 0
+            g = fd["demos"][k]
+            gtext.append(str(g.attrs["instruction"]))
+            gT.append(int(g.attrs["T"]))
+            gph.append(g3a_phase_ids(g["segment_id"][()], g["is_interpolated"][()]))
+    return oK, gK, gtext, gT, gph
+
+
+class G3BRef:
+    """索引流核对用的独立参照：按设计重新写出的生成池、每个窗口的阶段、可用性与每次抽取命中各格的概率（不调用采样器代码）。"""
+
+    def __init__(self, base, instructions, gen_keys):
+        from cerebel.demogen.exposure import class_split
+        self.W = len(base)
+        self.instructions = list(instructions)
+        self.oK, self.gK, gtext, self.gT, self.gph = g3b_indep(base, gen_keys)
+        self.ginstr = np.array([self.instructions.index(t) for t in gtext])
+        self.seg_instr = np.array([s["instr"] for s in base.segments])
+        self.win_instr = np.asarray(base.window_instr)
+        self.win_seg = np.asarray(base.window_seg)
+        self.win_t = base.obs_idx[:, -1] - base.seg_start[base.window_seg]
+        self.three = [self.instructions.index(t) for t in (I1, I7, I2)]
+        nw = [T - 7 for T in self.gT]
+        self.gfirst = np.cumsum([0] + nw)[:-1]
+        self.G = int(sum(nw))
+        self.gwin_unit = np.repeat(np.arange(len(nw)), nw)
+        self.gwin_t = np.concatenate([np.arange(n) for n in nw])
+        self.gwin_phase = np.concatenate([self.gph[d][:n] for d, n in enumerate(nw)])
+        self.pool = {k: np.flatnonzero(self.ginstr[self.gwin_unit] == k) for k in self.three}   # 指令 k 的生成窗口（按示教顺序、t 递增）
+        self.class_split = class_split
+
+    def q(self, expanded):
+        q = np.zeros(len(self.instructions))
+        if expanded:
+            q[self.three] = G3A_Q
+        return q
+
+    def probs(self, expanded, b_on):
+        """每次抽取（位置上的原始窗口为 w）命中格 (指令, 来源, 实际类别, 阶段) 的概率的组成：
+        原始分支 po[片段, 类别] = (1 − q_k) · P_类别(片段)（阶段 = 无标注）；生成分支 pg[指令, 类别, 阶段] = q_k · Σ_池 (1/G_k) · P_类别(示教) · [阶段]。"""
+        q = self.q(expanded)
+        o, f, b = self.class_split(np.ones(len(self.oK)), self.oK[:, 0], self.oK[:, 1], b_on)
+        po = (1 - q[self.seg_instr])[:, None] * np.stack([o, f, b], 1)
+        go, gf, gb = self.class_split(np.ones(len(self.gK)), self.gK[:, 0], self.gK[:, 1], b_on)
+        Pg = np.stack([go, gf, gb], 1)                              # [示教, 类别]
+        pg = np.zeros((len(self.instructions), 3, G3B_NPH))
+        for k in self.three:
+            if not q[k]:
+                continue
+            w = self.pool[k]
+            for c in range(3):
+                pg[k, c] = q[k] * np.bincount(self.gwin_phase[w], weights=Pg[self.gwin_unit[w], c], minlength=G3B_NPH) / len(w)
+        return po, pg
+
+    def regen(self, seed, epoch):
+        """按键另行生成这一轮的 5 条随机向量（核对用，不调用采样器代码）。"""
+        r = lambda p: np.random.default_rng([2026, 4, int(seed), p, int(epoch)])
+        return (r(0).permutation(self.W), *(r(p).random(self.W) for p in (1, 2, 3, 4)))
+
+    def rule(self, perm, u_src, u_gen, u_cls, u_in, expanded, b_on):
+        """按设计独立写出的抽签规则 → (来源, 单元, t, 请求, 实际, 变体)，各 [W]。只用于逐次核对采样器的输出。"""
+        q = self.q(expanded)
+        k = self.win_instr[perm]
+        src = (u_src < q[k]).astype(np.int64)
+        unit, t = self.win_seg[perm].copy(), self.win_t[perm].copy()
+        for kk in self.three:
+            sel = (src == 1) & (k == kk)
+            g = self.pool[kk][np.floor(u_gen[sel] * len(self.pool[kk])).astype(np.int64)]
+            unit[sel], t[sel] = self.gwin_unit[g], self.gwin_t[g]
+        req = np.where(u_cls < 1 / 3, 0, np.where(u_cls < 2 / 3, 1, 2 if b_on else 0))
+        K = np.ones((len(perm), 3), np.int64)
+        K[src == 0, 1:] = self.oK[unit[src == 0]]
+        K[src == 1, 1:] = self.gK[unit[src == 1]]
+        act = np.where(K[np.arange(len(perm)), req] > 0, req, 0)
+        var = np.floor(u_in * K[np.arange(len(perm)), act]).astype(np.int64)
+        return src, unit, t, req, act, var
+
+    def instr_phase(self, keys):
+        """消费的样本键 → (指令, 阶段)：指令取单元的指令，阶段取生成窗口 t 帧的阶段（原始为"无标注"）。"""
+        src, unit, t = keys[:, 2], keys[:, 3], keys[:, 4]
+        ins = np.where(src == 0, self.seg_instr[np.where(src == 0, unit, 0)], self.ginstr[np.where(src == 1, unit, 0)])
+        gw = np.where(src == 1, self.gfirst[np.where(src == 1, unit, 0)] + t, 0)
+        ph = np.where(src == 1, self.gwin_phase[gw], G3B_NPH - 1)
+        return ins, ph, gw
+
+
+def g3b_bernstein(N, mu, V, M):
+    """排查线：|N − μ| > √(2VL) + 2L/3（L = ln(2M/0.01)）即越线；V = 0 的格必须 N = μ。→ (每格的阈值, 是否通过)。"""
+    L = math.log(2 * M / 0.01)
+    thr = np.sqrt(2 * V * L) + 2 * L / 3
+    ok = np.where(V == 0, N == mu, np.abs(N - mu) <= thr)
+    return thr, ok, L
+
+
+def g3b_synth(cli):
+    """第 1 关：合成小例（tests/test_mix_sampler.py 的逐例结果，另跑一遍 pytest）。"""
+    import subprocess
+    path = g3b_open("synth")
+    t0 = time_now()
+    out = G3B_DIR / "synth_cases.json"
+    env = {**__import__("os").environ, "PYTHONNOUSERSITE": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+    r1 = subprocess.run([sys.executable, "tests/test_mix_sampler.py", "--json", str(out)], cwd=ROOT, capture_output=True, text=True, env=env)
+    r2 = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_mix_sampler.py"], cwd=ROOT, capture_output=True, text=True, env=env)
+    cases = json.load(open(out))
+    res = {"cases_file": g3b_rel(out), "script_returncode": r1.returncode, "script_stdout": r1.stdout.strip().splitlines(),
+           "pytest_returncode": r2.returncode, "pytest_tail": r2.stdout.strip().splitlines()[-1:],
+           "per_case": {k: v["ok"] for k, v in cases["cases"].items()}}
+    res["ok"] = r1.returncode == 0 and r2.returncode == 0 and cases["ok"] and all(res["per_case"].values())
+    g3a_finish(path, res, f"合成小例有不同（{res['per_case']}），停下", t0)
+
+
+def g3b_lr():
+    """学习率：训练入口的同一套优化器（TransformerDiffusionPolicy.make_optimizer，作用在占位模块上）与调度（cerebel.policies.schedule），
+    6 个配置各走完总步数，用 step 前钩子记下每步实际用的学习率，与 cosine_lr(s, 89800, 1000) × 1e-4 逐位比较；--max_steps 300 为前缀。"""
+    import torch
+    from cerebel.demogen import sampler as MS
+    from cerebel.policies.diffusion import TransformerDiffusionPolicy
+    from cerebel.policies.schedule import cosine_lr, lr_scheduler
+
+    def inline(s, total, warm):                                     # 按设计另写的公式（不调用包里的 cosine_lr）
+        if s < warm:
+            return (s + 1) / warm
+        return 0.5 * (1 + math.cos(math.pi * min(1.0, (s - warm) / max(1, total - warm))))
+
+    def run(a, n):
+        ph = torch.nn.Module()
+        ph.w, ph.b = torch.nn.Parameter(torch.zeros(2, 2)), torch.nn.Parameter(torch.zeros(2))
+        opt = TransformerDiffusionPolicy.make_optimizer(ph, lr=a.lr)
+        sched = lr_scheduler(opt, a.lr_total_steps, a.warmup)
+        seen = []
+        opt.register_step_pre_hook(lambda o, args, kwargs: seen.append([g["lr"] for g in o.param_groups]))
+        for _ in range(n):
+            ph.w.grad, ph.b.grad = torch.ones(2, 2), torch.ones(2)
+            opt.step()
+            sched.step()
+        assert all(len(set(x)) == 1 for x in seen), "两个参数组的学习率不同"
+        return [x[0] for x in seen], len(opt.param_groups)
+
+    out = {}
+    for c in MS.CONFIGS:
+        a = g3b_args(c)
+        total = a.lr_total_steps
+        lr, ngroups = run(a, total)
+        ref = [cosine_lr(s, MS.TOTAL_STEPS, 1000) * 1e-4 for s in range(MS.TOTAL_STEPS)]
+        ref2 = [inline(s, 89_800, 1000) * 1e-4 for s in range(89_800)]
+        pre, _ = run(a, G3B_SMOKE_STEPS)
+        out[c] = {"total": total, "epochs_x_steps": a.epochs * (57497 // a.bs), "param_groups": ngroups, "n": len(lr),
+                  "bitwise_cosine_lr": lr == ref, "bitwise_inline": lr == ref2, "prefix_300": pre == lr[:G3B_SMOKE_STEPS],
+                  "show": {str(s): lr[s] for s in G3B_LR_SHOW}, "max_abs_diff": max(abs(x - y) for x, y in zip(lr, ref)),
+                  "sha256": __import__("hashlib").sha256(np.array(lr, dtype="<f8").tobytes()).hexdigest()}
+    same = len({v["sha256"] for v in out.values()}) == 1
+    ok = same and all(v["total"] == 89_800 == v["epochs_x_steps"] and v["n"] == 89_800 and v["bitwise_cosine_lr"] and v["bitwise_inline"]
+                      and v["prefix_300"] for v in out.values())
+    return {"configs": out, "same_across_configs": same, "ok": ok}
+
+
+def g3b_index(cli):
+    """第 2 关：全预算索引流（3 个种子 × 6 个配置 × 100 个 epoch；与训练同一个采样器）。"""
+    import torch
+    from cerebel.demogen import sampler as MS
+    path = g3b_open("index")
+    t0 = time_now()
+    bases = g3b_bases()
+    srcs = g3b_sources(bases, load=False)
+    instructions = bases["eef_target"][3]
+    base = bases["eef_target"][1]
+    W, m = len(base), MS.n_consumed(len(base), G3B_BS)
+    gen_keys = [x["key"] for x in srcs["C4"].gen]
+    ref = G3BRef(base, instructions, gen_keys)
+    res = {"W": W, "consumed": m, "dropped": W - m, "M": G3B_M, "gen_units": len(gen_keys), "gen_windows": ref.G}
+    # ---------- 采样表：两种动作表示相同；与独立计数相同 ----------
+    tb = {c: srcs[c].tables for c in srcs}
+    eq = lambda a, b: a is None and b is None or (a is not None and b is not None and np.array_equal(a, b))
+    arr = ("orig_instr", "orig_unit", "orig_t", "orig_K")
+    garr = ("gen_instr", "gen_unit", "gen_t", "gen_K")
+    res["tables"] = {
+        "C2_eq_C5": all(eq(getattr(tb["C2"], x), getattr(tb["C5"], x)) for x in arr),
+        "C4_eq_C6": all(eq(getattr(tb["C4"], x), getattr(tb["C6"], x)) for x in arr + garr),
+        "gen_keys_C6": [x["key"] for x in srcs["C6"].gen] == gen_keys and [x["key"] for x in srcs["C3"].gen] == gen_keys,
+        "orig_K_vs_indep": bool(np.array_equal(tb["C2"].orig_K[:, 1:], ref.oK)),
+        "orig_KF_C1_vs_indep": bool(np.array_equal(tb["C1"].orig_K[:, 1], ref.oK[:, 0])),
+        "gen_K_vs_indep": bool(np.array_equal(tb["C4"].gen_K[:, 1:], ref.gK)),
+        "gen_KF_C3_vs_indep": bool(np.array_equal(tb["C3"].gen_K[:, 1], ref.gK[:, 0])),
+        "gen_windows_vs_indep": bool(np.array_equal(tb["C4"].gen_unit, ref.gwin_unit) and np.array_equal(tb["C4"].gen_t, ref.gwin_t)),
+        "gen_instr_vs_indep": bool(np.array_equal(tb["C4"].gen_instr, ref.ginstr[ref.gwin_unit])),
+        "orig_windows_vs_dataset": bool(np.array_equal(tb["C4"].orig_unit, ref.win_seg) and np.array_equal(tb["C4"].orig_t, ref.win_t)
+                                        and np.array_equal(tb["C4"].orig_instr, ref.win_instr)),
+        "pool_sizes": {SHORT[instructions[k]]: int(len(ref.pool[k])) for k in ref.three},
+        "orig_missing_FB": [base.segments[u]["task"] + "/" + base.segments[u]["demo"] for u in np.flatnonzero((ref.oK == 0).any(1))],
+        "gen_missing_FB": [gen_keys[d] for d in np.flatnonzero((ref.gK == 0).any(1))]}
+    configs = list(MS.CONFIGS)
+    S_ = len(G3B_SEEDS)
+    ncell = 11 * 2 * 3 * G3B_NPH
+    N = np.zeros((len(configs), S_, ncell), np.int64)                # [配置, 种子, (指令, 来源, 实际, 阶段)]
+    RAF = np.zeros((len(configs), S_, 11, 2, 3, 3), np.int64)       # [配置, 种子, 指令, 来源, 请求, 实际]
+    cw = np.zeros((len(configs), S_, W), np.int64)                  # 每个原始窗口被消费的次数
+    u_orig = np.zeros((len(configs), S_, len(base.segments)), np.int64)   # 每个原始片段 / 生成示教被抽的次数（R²）
+    u_gen = np.zeros((len(configs), S_, len(gen_keys)), np.int64)
+    drawn = np.zeros((len(configs), S_, ref.G), bool)
+    digests = {c: {s: [] for s in G3B_SEEDS} for c in configs}
+    hard = {"perm_complete": True, "perm_matches_regen": True, "j_column": True, "b_off_zero_B": True, "instr_consistent": True}
+    inv = {"same_keys": {f"{a}={b}": True for a, b in G3B_SAME}, "perm_same_all": True, "orig_configs_all_orig": True,
+           "B_pairs": {f"{a}/{b}": True for a, b in G3B_PAIRS_B}, "X_pairs": {f"{a}/{b}": True for a, b in G3B_PAIRS_X},
+           "gen_seq_C3_C4_C6": True, "rule_regen": {c: True for c in configs}}
+    bpair_n = {f"{a}/{b}": 0 for a, b in G3B_PAIRS_B}
+    xpair_n = {f"{a}/{b}": [0, 0] for a, b in G3B_PAIRS_X}          # 来源不同的抽取数，其中实际类别因回退而不同的数
+    L5 = list(MS.LOAD_COLS)
+    for si, s in enumerate(G3B_SEEDS):
+        for e in range(G3B_EPOCHS):
+            K = {c: MS.epoch_keys(tb[c], c, instructions, s, e) for c in configs}
+            perm, us, ug, uc, ui = ref.regen(s, e)
+            for ci, c in enumerate(configs):
+                k = K[c]
+                _, expanded, b_on = MS.CONFIGS[c]
+                hard["perm_complete"] &= bool(np.array_equal(np.sort(k[:, 1]), np.arange(W)))
+                hard["perm_matches_regen"] &= bool(np.array_equal(k[:, 1], perm))
+                hard["j_column"] &= bool(np.array_equal(k[:, 0], np.arange(W)))
+                rr = ref.rule(perm, us, ug, uc, ui, expanded, b_on)
+                inv["rule_regen"][c] &= all(bool(np.array_equal(k[:, col], v)) for col, v in zip((2, 3, 4, 5, 6, 7), rr))
+                kc = k[:m]
+                if not b_on:
+                    hard["b_off_zero_B"] &= bool((kc[:, 5] != 2).all() and (kc[:, 6] != 2).all())
+                ins, ph, gw = ref.instr_phase(kc)
+                hard["instr_consistent"] &= bool(np.array_equal(ins, ref.win_instr[kc[:, 1]]))
+                src, act, req = kc[:, 2], kc[:, 6], kc[:, 5]
+                N[ci, si] += np.bincount(((ins * 2 + src) * 3 + act) * G3B_NPH + ph, minlength=ncell)
+                RAF[ci, si] += np.bincount((((ins * 2 + src) * 3 + req) * 3 + act), minlength=11 * 18).reshape(11, 2, 3, 3)
+                cw[ci, si] += np.bincount(kc[:, 1], minlength=W)
+                u_orig[ci, si] += np.bincount(kc[src == 0, 3], minlength=len(base.segments))
+                u_gen[ci, si] += np.bincount(kc[src == 1, 3], minlength=len(gen_keys))
+                drawn[ci, si, gw[src == 1]] = True
+                digests[c][s].append(MS.keys_sha256(kc))
+            # ---------- 配对不变量（全部位置） ----------
+            for a_, b_ in G3B_SAME:
+                inv["same_keys"][f"{a_}={b_}"] &= bool(np.array_equal(K[a_], K[b_]))
+            inv["perm_same_all"] &= all(np.array_equal(K[c][:, 1], K[configs[0]][:, 1]) for c in configs)
+            inv["orig_configs_all_orig"] &= all(bool((K[c][:, 2] == 0).all()) for c in ("C1", "C2", "C5"))
+            for off, on in G3B_PAIRS_B:
+                ko, kn = K[off], K[on]
+                diff = (ko[:, L5] != kn[:, L5]).any(1)
+                expect = (uc >= 2 / 3) & (kn[:, 6] == 2)
+                ok_ = bool(np.array_equal(diff, expect)) and bool((ko[expect][:, [2, 3, 4]] == kn[expect][:, [2, 3, 4]]).all()) \
+                    and bool((ko[expect, 6] == 0).all() and (ko[expect, 7] == 0).all()) \
+                    and bool((ko[uc >= 2 / 3, 5] == 0).all() and np.array_equal(ko[uc < 2 / 3, 5], kn[uc < 2 / 3, 5])) \
+                    and bool(np.array_equal(ko[~expect], np.where((uc >= 2 / 3)[~expect][:, None] & (np.arange(8) == 5), 0, kn[~expect])))
+                inv["B_pairs"][f"{off}/{on}"] &= ok_
+                bpair_n[f"{off}/{on}"] += int(expect[:m].sum())
+            for orig, exp_ in G3B_PAIRS_X:
+                ka, kb = K[orig], K[exp_]
+                sd = ka[:, 2] != kb[:, 2]
+                expect = np.isin(ref.win_instr[perm], ref.three) & (us < G3A_Q)
+                ok_ = bool(np.array_equal(sd, expect)) and bool((kb[expect, 2] == 1).all()) and bool(np.array_equal(ka[~expect], kb[~expect])) \
+                    and bool(np.array_equal(ka[expect, 5], kb[expect, 5]))
+                inv["X_pairs"][f"{orig}/{exp_}"] &= ok_
+                xpair_n[f"{orig}/{exp_}"][0] += int(expect[:m].sum())
+                xpair_n[f"{orig}/{exp_}"][1] += int((expect & (ka[:, 6] != kb[:, 6]))[:m].sum())
+            g = [K[c] for c in G3B_EXPANDED]
+            inv["gen_seq_C3_C4_C6"] &= all(np.array_equal(x[:, 2], g[0][:, 2]) and np.array_equal(x[x[:, 2] == 1][:, [0, 3, 4]], g[0][g[0][:, 2] == 1][:, [0, 3, 4]]) for x in g)
+    # 从未抽到的生成窗口：C3、C4、C6 的集合相同
+    ex_idx = [configs.index(c) for c in G3B_EXPANDED]
+    inv["never_drawn_same"] = all(bool(np.array_equal(drawn[ex_idx[0], si], drawn[i, si])) for i in ex_idx for si in range(S_))
+    # ---------- 同一种子重跑；改变 torch 的全局种子 ----------
+    rerun = all(MS.keys_sha256(MS.epoch_keys(tb[c], c, instructions, s, e)[:m]) == digests[c][s][e] for c in configs for s in G3B_SEEDS for e in range(G3B_EPOCHS))
+    torch_same = True
+    for c in configs:
+        smp = srcs[c].sampler(0)
+        for e in (0, 1):
+            outs = []
+            for ts in (1, 999):
+                torch.manual_seed(ts)
+                smp.set_epoch(e)
+                smp._keys = None
+                outs.append(np.array(list(iter(smp)), dtype=np.int64))
+            torch_same &= bool(np.array_equal(outs[0], outs[1]) and np.array_equal(outs[0], MS.epoch_keys(tb[c], c, instructions, 0, e)))
+    inv["rerun_same"] = bool(rerun)
+    inv["torch_seed_independent"] = bool(torch_same)
+    res["hard"] = {**hard, "consumed_per_config_seed": int(m * G3B_EPOCHS), "expect_5747200": m * G3B_EPOCHS == 5_747_200,
+                   "dropped_per_epoch": W - m}
+    res["invariants"] = inv
+    res["pair_counts"] = {"B_pairs_differ": bpair_n, "X_pairs_source_differ_and_class_differ": xpair_n}
+    # ---------- Bernstein 排查（条件于实际保留的原始窗口序列） ----------
+    mu = np.zeros((len(configs), S_, 11, 2, 3, G3B_NPH))
+    V = np.zeros_like(mu)
+    for ci, c in enumerate(configs):
+        _, expanded, b_on = MS.CONFIGS[c]
+        po, pg = ref.probs(expanded, b_on)
+        q = ref.q(expanded)
+        for si in range(S_):
+            cnt_seg = np.bincount(ref.win_seg, weights=cw[ci, si], minlength=len(base.segments))
+            for u in range(len(base.segments)):
+                kk = ref.seg_instr[u]
+                mu[ci, si, kk, 0, :, G3B_NPH - 1] += cnt_seg[u] * po[u]
+                V[ci, si, kk, 0, :, G3B_NPH - 1] += cnt_seg[u] * po[u] * (1 - po[u])
+            cnt_k = np.bincount(ref.win_instr, weights=cw[ci, si], minlength=11)
+            for kk in ref.three:
+                if q[kk]:
+                    mu[ci, si, kk, 1] += cnt_k[kk] * pg[kk]
+                    V[ci, si, kk, 1] += cnt_k[kk] * pg[kk] * (1 - pg[kk])
+    Nr = N.reshape(mu.shape).astype(np.float64)
+    thr, okc, L = g3b_bernstein(Nr, mu, V, G3B_M)
+    ratio = np.where(V > 0, np.abs(Nr - mu) / thr, 0.0)
+    order = np.argsort(-ratio.ravel())[:10]
+    names = lambda i: dict(zip(("config", "seed", "instr", "source", "class", "phase"), np.unravel_index(i, mu.shape)))
+    res["bernstein"] = {"M": G3B_M, "L": L, "cells": int(mu.size), "V0_cells": int((V == 0).sum()), "V0_all_equal": bool(okc[V == 0].all()),
+                        "over": int((~okc).sum()), "ok": bool(okc.all()),
+                        "closest": [{**{k: (configs[int(v)] if k == "config" else G3B_SEEDS[int(v)] if k == "seed" else
+                                            f"#{int(v)}" if k == "instr" else ("orig", "gen")[int(v)] if k == "source" else "OFB"[int(v)] if k == "class"
+                                            else G3A_PHASES[int(v)]) for k, v in names(i).items()},
+                                     "N": float(Nr.ravel()[i]), "mu": float(mu.ravel()[i]), "V": float(V.ravel()[i]), "thr": float(thr.ravel()[i]),
+                                     "ratio": float(ratio.ravel()[i])} for i in order],
+                        "arrays": {"N": Nr.tolist(), "mu": mu.tolist(), "V": V.tolist()}}
+    # ---------- 只报告：占比、请求 / 采用 / 退回、阶段、覆盖、R² ----------
+    g3a = json.load(open(G3A_DIR / "exposure.json"))
+    tot = m * G3B_EPOCHS
+    rep = {}
+    for ci, c in enumerate(configs):
+        Nc = N[ci].reshape(S_, 11, 2, 3, G3B_NPH)
+        rep[c] = {"gen_share": [float(Nc[si, :, 1].sum() / tot) for si in range(S_)],
+                  "class_share": [[float(Nc[si, :, :, j].sum() / tot) for j in range(3)] for si in range(S_)],
+                  "phase_share": [[float(Nc[si, ..., p].sum() / tot) for p in range(G3B_NPH)] for si in range(S_)],
+                  "theory_gen_share": g3a["configs"][c]["gen_share"], "theory_class_share": [g3a["configs"][c]["class_share"][x] for x in "OFB"],
+                  "theory_phase_share": g3a["configs"][c]["phase"]["expected"],
+                  "raf": RAF[ci].tolist()}
+        if c in G3B_EXPANDED:
+            rep[c]["never_drawn"] = [{SHORT[instructions[k]]: int((~drawn[ci, si, ref.pool[k]]).sum()) for k in ref.three} for si in range(S_)]
+            rep[c]["never_drawn_total"] = [int((~drawn[ci, si]).sum()) for si in range(S_)]
+    res["report"] = rep
+    res["poisson_never_drawn"] = {SHORT[instructions[k]]: len(ref.pool[k]) * math.exp(-G3A_Q * sum(ref.win_instr == k) * tot / W / len(ref.pool[k])) for k in ref.three}
+    res["r2"] = g3b_r2_draws(base, instructions, gen_keys, configs, u_orig, u_gen)
+    res["lr"] = g3b_lr()
+    res["digests"] = digests
+    exp = {"tables": True, "hard": True, "invariants": True, "bernstein": True, "lr": True}
+    got = {"tables": all(v for k, v in res["tables"].items() if isinstance(v, bool)),
+           "hard": all(v for k, v in hard.items()) and res["hard"]["expect_5747200"] and res["hard"]["dropped_per_epoch"] == 25,
+           "invariants": all(all(v.values()) if isinstance(v, dict) else v for v in inv.values()),
+           "bernstein": res["bernstein"]["ok"], "lr": res["lr"]["ok"]}
+    res["check"] = {"expect": exp, "got": got}
+    res["ok"] = got == exp
+    g3a_finish(path, res, f"索引流核对不符（{ {k: got[k] for k in exp if got[k] != exp[k]} }），停下", t0)
+
+
+def g3b_r2_draws(base, instructions, gen_keys, configs, u_orig, u_gen):
+    """逐种子的实抽 R²（G3a 步 5 的定义，理论权重换成该种子全预算的实抽次数，按示教合计）：扩展配置报 (d)，原始配置报 (a)。"""
+    from cerebel.demogen import sampler as MS
+    from cerebel.demogen import stats as ST
+    from cerebel.demogen.sources import load_sources
+    g1 = json.load(open(G1_DIR / "results.json"))
+    g3 = json.load(open(G3A_DIR / "r2.json"))
+    srcs = g1_sources()
+    src_of = {(s["task"], s["demo"]): s for s in srcs}
+    orig_all, _, _ = load_sources()
+    com = [r for r in g1["rows"] if r["category"] == G1_COMMON]
+    seg_of = {(s["task"], s["demo"]): u for u, s in enumerate(base.segments) if s["start"] == 0}
+    unit_of = {k: d for d, k in enumerate(gen_keys)}
+    out = {}
+    for t in (I1, I7, I2):
+        oa = [x for x in orig_all if x["text"] == t]
+        ct = [r for r in com if r["text"] == t]
+        xa, ea = 1000 * np.array([x["x0"] for x in oa]), 1000 * np.array([x["e_tc"] for x in oa])
+        xc, ec = [], []
+        for r in ct:
+            z = np.load(G1_DIR / "npz" / "common" / f"{r['task']}__{r['demo']}__{r['attempt']:02d}.npz")
+            xc.append(1000 * z["obj0_new"][:2])
+            ec.append(1000 * z["eef_target"][src_of[(r["task"], r["demo"])]["t_c"], :2])
+        xc, ec = np.array(xc), np.array(ec)
+        ia = [seg_of[(x["task"], x["demo"])] for x in oa]
+        ic = [unit_of[g2d_key(r["task"], r["demo"], r["attempt"])] for r in ct]
+        wa_theory = np.array([x["T"] - 7 for x in oa], dtype=np.float64)
+        row = {"theory_d": g3["r2"][SHORT[t]]["d"], "g1_a_unweighted": g3["r2"][SHORT[t]]["a"],
+               "theory_a_windows": ST.axis_regression_weighted(xa, ea, wa_theory)["r2"].tolist(), "gate": list(G1_R2_GATE[t]), "configs": {}}
+        for ci, c in enumerate(configs):
+            _, expanded, _ = MS.CONFIGS[c]
+            per = []
+            for si in range(len(G3B_SEEDS)):
+                wa = u_orig[ci, si, ia].astype(np.float64)
+                if expanded:
+                    wc = u_gen[ci, si, ic].astype(np.float64)
+                    r2 = ST.axis_regression_weighted(np.r_[xa, xc], np.r_[ea, ec], np.r_[wa, wc])["r2"].tolist()
+                    share = [float(wa.sum() / (wa.sum() + wc.sum())), float(wc.sum() / (wa.sum() + wc.sum()))]
+                else:
+                    r2 = ST.axis_regression_weighted(xa, ea, wa)["r2"].tolist()
+                    share = [1.0, 0.0]
+                per.append({"r2": r2, "side_share": share, "gate_ok": [bool(r2[j] >= G1_R2_GATE[t][j]) for j in range(2)]})
+            row["configs"][c] = {"layer": "d" if expanded else "a", "seeds": per}
+        row["C2_eq_C5"] = row["configs"]["C2"] == {**row["configs"]["C5"]}
+        row["C4_eq_C6"] = row["configs"]["C4"] == row["configs"]["C6"]
+        out[SHORT[t]] = row
+    return out
+
+
+def g3b_rebuild(key, ctx):
+    """独立重建一个样本：键到文件位置的映射在这里另写（不复用新加载器），直接读提取文件、原始变体文件、g2_dual、g2_fix、g2_obj，
+    经同一套表示转换（build_obs、token_obs、eef_target_labels）。窗口按设计：观测帧 t + (−(To−1) … 0)，动作槽 t − (To−1) … t + T − To，夹到段内。"""
+    import torch
+    from cerebel.actions import eef_target_labels
+    from cerebel.envs.libero.specs import ROBOT_BASE_POS, ROBOT_BASE_QUAT
+    from cerebel.obs.libero_goal import RAW_KEYS, build_obs, token_obs
+    source, unit, t, act, var = (int(key[i]) for i in (2, 3, 4, 6, 7))
+    cfg = ctx["cfg"]
+    if source == 0:
+        s = ctx["segments"][unit]
+        task, demo, start, n, instr = s["task"], s["demo"], int(s["start"]), len(s["obs"]), int(s["instr"])
+        d = ctx["ext"][task][demo]
+        raw = {k: d[k][()][start:start + n] for k in RAW_KEYS}
+        if act:
+            grp = [g for g in ctx["orig_var"][act][task][demo].values() if int(g.attrs["start"]) == start]
+            assert len(grp) == 1, (task, demo, start)
+            v = grp[0][sorted(grp[0].keys(), key=lambda x: int(x[1:]))[var]]
+            raw.update({k: v[k][()] for k in v.keys()})
+        obs_all = build_obs(raw)
+        if ctx["space"] == "eef_delta":
+            a_all = d["actions"][()].astype(np.float32)[start:start + n]
+        else:
+            a_all = eef_target_labels(d["eef_pos"][()], d["eef_quat"][()], d["actions"][()], ROBOT_BASE_POS, ROBOT_BASE_QUAT)[0].astype(np.float32)[start:start + n]
+    else:
+        k = ctx["gen_keys"][unit]
+        g = ctx["dual"]["demos"][k]
+        n, instr = int(g.attrs["T"]), ctx["instructions"].index(str(g.attrs["instruction"]))
+        raw = {kk: g[kk][()][:n] for kk in RAW_KEYS}
+        if act:
+            f = ctx["gen_var"][act]["demos"][k]
+            a_, b_ = sorted(((a, b) for a in f for b in f[a]), key=lambda x: (x[0], int(x[1][1:])))[var]
+            raw.update({kk: f[a_][b_][kk][()] for kk in f[a_][b_].keys()})
+        obs_all = build_obs(raw)
+        a_all = g[{"eef_delta": "actions_delta", "eef_target": "actions_eef_target"}[ctx["space"]]][()].astype(np.float32)[:n]
+    To, T = cfg.n_obs_steps, cfg.horizon
+    of = np.clip(t + np.arange(-(To - 1), 1), 0, n - 1)
+    af = np.clip(t + np.arange(-(To - 1), T - To + 1), 0, n - 1)
+    return {"obs": token_obs(obs_all[of], ctx["instr_emb"][instr], ctx["name_emb"], cfg), "action": torch.from_numpy(a_all[af])}
+
+
+def g3b_same(a, b, keys=("obs", "action")):
+    """两个样本的张量逐位相同（dtype、形状、字节）。"""
+    def eqt(x, y):
+        return x.dtype == y.dtype and tuple(x.shape) == tuple(y.shape) and x.contiguous().numpy().tobytes() == y.contiguous().numpy().tobytes()
+    ok = True
+    if "obs" in keys:
+        ok &= set(a["obs"]) == set(b["obs"]) and all(eqt(a["obs"][k], b["obs"][k]) for k in a["obs"])
+    if "action" in keys:
+        ok &= eqt(a["action"], b["action"])
+    return bool(ok)
+
+
+def g3b_pick_keys(src, c, instructions, base, gen_keys):
+    """小批逐位核对的键：每个（来源, 实际类别）在种子 0 第 0 轮里第一次出现的键、回退的键；回退片段（#2 demo_22、#9 demo_49）与
+    3 条终态边界生成示教在流里的键；构造的首尾夹紧窗口（t = 0 与 t = n − 8，原始与生成、O / F / B，变体取最后一个）。"""
+    from cerebel.demogen import sampler as MS
+    _, expanded, b_on = MS.CONFIGS[c]
+    m = MS.n_consumed(len(base), G3B_BS)
+    picks = {}
+    ks = MS.epoch_keys(src.tables, c, instructions, 0, 0)[:m]
+    for sc in (0, 1):
+        for ac in (0, 1, 2):
+            sel = (ks[:, 2] == sc) & (ks[:, 6] == ac)
+            if sel.any():
+                picks[f"流·{('原始', '生成')[sc]}·{'OFB'[ac]}"] = ks[np.argmax(sel)]
+        sel = (ks[:, 2] == sc) & (ks[:, 5] != ks[:, 6])
+        if sel.any():
+            picks[f"流·{('原始', '生成')[sc]}·回退"] = ks[np.argmax(sel)]
+    fb_orig = [u for u, s in enumerate(base.segments) if (s["task"], s["demo"]) in G3B_FALLBACK_ORIG]
+    fb_gen = [gen_keys.index(k) for k in G2D_BOUNDARY] if expanded else []
+    for sc, units in ((0, fb_orig), (1, fb_gen)):
+        for u in units:
+            for e in range(40):
+                kk = MS.epoch_keys(src.tables, c, instructions, 0, e)[:m]
+                sel = (kk[:, 2] == sc) & (kk[:, 3] == u)
+                if sel.any():
+                    pref = sel & (kk[:, 5] != kk[:, 6])
+                    picks[f"流·回退单元·{('原始', '生成')[sc]}{u}"] = kk[np.argmax(pref if pref.any() else sel)]
+                    break
+    K = src.tables.orig_K
+    full = int(np.flatnonzero((K[:, 1] > 0) & (K[:, 2] > 0 if b_on else True))[0])
+    cons = [(0, full, src.orig_n[full])] + [(0, u, src.orig_n[u]) for u in fb_orig]
+    if expanded:
+        GK = src.tables.gen_K
+        gfull = int(np.flatnonzero((GK[:, 1] > 0) & (GK[:, 2] > 0 if b_on else True))[0])
+        cons += [(1, gfull, src.gen_n[gfull])] + [(1, u, src.gen_n[u]) for u in fb_gen]
+    for sc, u, n in cons:
+        Ku = (src.tables.orig_K if sc == 0 else src.tables.gen_K)[u]
+        for t in (0, int(n) - 8):
+            for ac in (0, 1, 2):
+                if Ku[ac] == 0 or (ac == 2 and not b_on):
+                    continue
+                var = 0 if ac == 0 else int(Ku[ac]) - 1
+                picks[f"构造·{('原始', '生成')[sc]}{u}·t{t}·{'OFB'[ac]}"] = np.array([-1, -1, sc, u, t, ac, ac, var], np.int64)
+    return {k: v.tolist() for k, v in picks.items()}
+
+
+def g3b_batch_digest(batch):
+    """一个 batch 的张量摘要：观测（按键排序）、动作、样本键的 dtype、形状、字节。"""
+    import hashlib
+    h = hashlib.sha256()
+    for name, t in sorted(batch["obs"].items()) + [("action", batch["action"]), ("key", batch["key"])]:
+        t = t.contiguous()
+        h.update(f"{name}{t.dtype}{tuple(t.shape)}".encode())
+        h.update(t.numpy().tobytes())
+    return h.hexdigest()
+
+
+def g3b_stdcheck(path):
+    """默认路径回归：解析 stdcheck 的输出（golden 组数、训练冒烟、pytest、自检、脚本导入、ruff）。"""
+    if not path.exists():
+        return {"present": False, "ok": False}
+    txt = path.read_text()
+    lines = txt.splitlines()
+    pick = lambda pre: [x for x in lines if pre in x]
+    golden = [int(x.split("：")[-1]) for x in pick("golden 相同的组数")]
+    train = [x.strip() for x in lines if x.strip().startswith(("通过", "不通过"))]
+    pytest_ = [x.strip() for x in lines if __import__("re").match(r"\d+ (passed|failed)", x.strip())]   # pytest 的汇总行（不要误取 ruff 的 "All checks passed!"）
+    selft = pick("  cerebel.")
+    imports = pick("导入 ")
+    ruff = pick("All checks passed")
+    res = {"present": True, "golden_equal_groups": golden[-1] if golden else None, "train": train, "pytest": pytest_[-1:] if pytest_ else [],
+           "selftest": selft, "imports": imports, "ruff": bool(ruff)}
+    res["ok"] = (res["golden_equal_groups"] == 10 and len(train) == 2 and all(x.startswith("通过") for x in train)
+                 and bool(pytest_) and " failed" not in pytest_[-1] and all("通过" in x for x in selft) and bool(imports)
+                 and imports[-1].rstrip().endswith("失败 0 []") and res["ruff"])
+    return res
+
+
+def g3b_real(cli):
+    """第 3 关：真实数据——超参数与划分、归一化缓冲区、小批逐位、两种动作表示的观测相同、worker 0 与 4、默认路径回归。"""
+    import h5py
+    import torch
+    from cerebel.data.demogen_mix import make_loader, normalizer_digest
+    from cerebel.data.libero_goal import split_manifest
+    from cerebel.demogen import sampler as MS
+    from cerebel.policies.loading import build_policy
+    from cerebel.policies.normalizer import LinearNormalizer
+    from cerebel.provenance import sha256_bytes
+    path = g3b_open("real")
+    t0 = time_now()
+    res = {}
+    bases = g3b_bases()
+    instructions = bases["eef_target"][3]
+    configs = list(MS.CONFIGS)
+    refs = {sp: torch.load(G3A_REF[sp], map_location="cpu", weights_only=False) for sp in G3A_REF}
+    # ---------- 超参数、验证集划分 ----------
+    res["hparams"] = {sp: {k: [ck["args"].get(k), v] for k, v in MS.HPARAMS.items()} for sp, ck in refs.items()}
+    res["hparams_equal"] = all(a == b for d in res["hparams"].values() for a, b in d.values())
+    man = {sp: split_manifest(cfg, tr.segments, va.segments, ins) for sp, (cfg, tr, va, ins) in bases.items()}
+    res["split"] = {"sha256": {sp: sha256_bytes(t.encode()) for sp, t in man.items()}, "expect": G2F_SPLIT_SHA,
+                    "val_windows": {sp: len(b[2]) for sp, b in bases.items()}, "val_has_variants": [b[2].var_obs72 is not None for b in bases.values()]}
+    srcs0 = g3b_sources(bases, load=False)
+    gen_keys = [x["key"] for x in srcs0["C4"].gen]
+    train_demos = {(s["task"], s["demo"]) for s in bases["eef_target"][1].segments}
+    val_demos = {(s["task"], s["demo"]) for s in bases["eef_target"][2].segments}
+    with h5py.File(G2D_H5, "r") as fd:
+        gsrc = {(str(fd["demos"][k].attrs["task"]), str(fd["demos"][k].attrs["source_demo"])) for k in gen_keys}
+    res["split"]["gen_sources_in_train"] = gsrc <= train_demos and not (gsrc & val_demos)
+    res["split_ok"] = (all(v == G2F_SPLIT_SHA for v in res["split"]["sha256"].values()) and res["split"]["gen_sources_in_train"]
+                       and not any(res["split"]["val_has_variants"]))
+    # ---------- 归一化缓冲区 ----------
+    _, tr_d, _, _ = bases["eef_delta"]
+    gdl, _, _ = g3a_dual_actions()
+    cand = LinearNormalizer()
+    cand.fit({"action": torch.from_numpy(np.concatenate([tr_d.action, gdl.astype(np.float32)]))})
+    g3a_act = json.load(open(G3A_DIR / "action.json"))["delta"]["candidate"]
+    cand_vs_json = (np.array(g3a_act["scale"], np.float32).tobytes() == cand.action_scale.numpy().tobytes()
+                    and np.array(g3a_act["offset"], np.float32).tobytes() == cand.action_offset.numpy().tobytes())
+    norm, policies = {}, {}
+    eqb = lambda x, y: x.dtype == y.dtype and tuple(x.shape) == tuple(y.shape) and x.numpy().tobytes() == y.numpy().tobytes()
+    for c in configs:
+        a = g3b_args(c)
+        cfg = bases[a.action_space][0]
+        pol = build_policy(a, cfg)
+        pol.fit_normalizer({k: torch.from_numpy(v) for k, v in srcs0[c].stats().items()})
+        sd = pol.normalizer.state_dict()
+        cmp = {}
+        for sp, ck in refs.items():
+            for part in ("policy", "ema"):
+                r = {k[len("normalizer."):]: v for k, v in ck[part].items() if k.startswith("normalizer.")}
+                for k, v in sd.items():
+                    if not k.startswith("action"):
+                        cmp[f"obs:{sp}:{part}:{k}"] = eqb(v, r[k])
+                    elif sp == a.action_space and sp == "eef_target":
+                        cmp[f"action:{part}:{k}"] = eqb(v, r[k])
+        if a.action_space == "eef_delta":
+            cmp["action:candidate:scale"] = eqb(sd["action_scale"], cand.action_scale)
+            cmp["action:candidate:offset"] = eqb(sd["action_offset"], cand.action_offset)
+        norm[c] = {"equal": all(cmp.values()), "compared": len(cmp), "unequal": [k for k, v in cmp.items() if not v], "keys": list(sd),
+                   "widened": dict(pol.normalizer.n_widened), **normalizer_digest(pol.normalizer)}
+        policies[c] = pol
+    res["normalizers"] = norm
+    res["candidate_vs_g3a_json"] = bool(cand_vs_json)
+    res["normalizers_ok"] = all(v["equal"] for v in norm.values()) and cand_vs_json and \
+        len({norm[c]["sha256"] for c in ("C1", "C2", "C3", "C4")}) == 1 and norm["C5"]["sha256"] == norm["C6"]["sha256"]
+    del srcs0
+    # ---------- 小批逐位：新加载器与独立重建 ----------
+    ext = h5py.File(bases["eef_target"][0].states_path, "r")
+    files = {"orig_var": {1: h5py.File(G3A_FIX_ORIG, "r"), 2: h5py.File(G3A_OBJ_ORIG, "r")}, "dual": h5py.File(G2D_H5, "r"),
+             "gen_var": {1: h5py.File(G2F_H5, "r"), 2: h5py.File(G2O_H5, "r")}}
+    from cerebel.data.demogen_mix import MixSource
+    mb, srcs, keysets = {}, {}, {}
+    for c in configs:
+        a = g3b_args(c)
+        cfg, tr, _, _ = bases[a.action_space]
+        src = srcs[c] = MixSource(cfg, c, tr, instructions, 2, 42, load=True)
+        ds = src.dataset()
+        picks = keysets[c] = g3b_pick_keys(src, c, instructions, tr, gen_keys)
+        ctx = {"cfg": cfg, "space": a.action_space, "segments": tr.segments, "gen_keys": gen_keys, "instructions": instructions, "ext": ext,
+               "instr_emb": tr.instr_emb, "name_emb": tr.name_emb, **files}
+        pol = policies[c]
+        nrm = lambda x: {"obs": pol._norm_obs({k: v[None] for k, v in x["obs"].items()}), "action": pol.normalizer.normalize("action", x["action"][None].float())}
+        rows = {}
+        for name, key in picks.items():
+            x, y = ds[tuple(key)], g3b_rebuild(key, ctx)
+            rows[name] = {"key": key, "raw_equal": g3b_same(x, y), "normalized_equal": g3b_same(nrm(x), nrm(y)), "key_tensor": x["key"].tolist() == list(key)}
+        cover = sorted({(k[2], k[6]) for k in picks.values()})
+        # 对照（只报告）：把键的 t 或变体序号改一下再独立重建，应与原键的样本不同——说明逐位比较不是空的
+        ctrl = []
+        for name, key in picks.items():
+            K_ = (src.tables.orig_K if key[2] == 0 else src.tables.gen_K)[key[3]]
+            alt = list(key)
+            if key[6] and K_[key[6]] > 1:
+                alt[7] = (key[7] + 1) % int(K_[key[6]])
+            else:
+                alt[4] = key[4] + 1 if key[4] == 0 else key[4] - 1
+            ctrl.append(not g3b_same(ds[tuple(key)], g3b_rebuild(alt, ctx)))
+        mb[c] = {"n": len(rows), "all_equal": all(r["raw_equal"] and r["normalized_equal"] and r["key_tensor"] for r in rows.values()),
+                 "source_class_covered": [f"{('原始', '生成')[s_]}·{'OFB'[a_]}" for s_, a_ in cover], "rows": rows,
+                 "controls_differ": [int(sum(ctrl)), len(ctrl)]}
+    # 同一个键在两种动作表示的数据集里观测相同（C2 与 C5、C4 与 C6 的键相同）
+    cross = {}
+    for a_, b_ in G3B_SAME:
+        da, db = srcs[a_].dataset(), srcs[b_].dataset()
+        keys = list(keysets[a_].values()) + list(keysets[b_].values())
+        cross[f"{a_}/{b_}"] = {"n": len(keys), "obs_equal": all(g3b_same(da[tuple(k)], db[tuple(k)], keys=("obs",)) for k in keys)}
+    res["minibatch"] = mb
+    res["cross_space_obs"] = cross
+    must = {"C1": ["原始·O", "原始·F"], "C2": ["原始·O", "原始·F", "原始·B"], "C3": ["原始·O", "原始·F", "生成·O", "生成·F"],
+            "C4": ["原始·O", "原始·F", "原始·B", "生成·O", "生成·F", "生成·B"]}
+    must["C5"], must["C6"] = must["C2"], must["C4"]
+    res["minibatch_ok"] = all(v["all_equal"] and set(must[c]) <= set(v["source_class_covered"]) for c, v in mb.items()) and \
+        all(v["obs_equal"] for v in cross.values())
+    for f in [ext, files["dual"], *files["orig_var"].values(), *files["gen_var"].values()]:
+        f.close()
+    # ---------- worker 0 与 4：训练入口的同一个 DataLoader 构造，epoch 0 全部批次 + epoch 1 前 20 批 ----------
+    wk = {}
+    for c in G3B_SMOKE:
+        src = srcs[c]
+        ds = src.dataset()
+        out = {}
+        for w in (0, 4):
+            smp = src.sampler(0)
+            dl = make_loader(ds, smp, G3B_BS, w)
+            dig, keys0 = [], []
+            for e, nb in ((0, None), (1, 20)):
+                smp.set_epoch(e)
+                for i, batch in enumerate(dl):
+                    if nb is not None and i >= nb:
+                        break
+                    dig.append(g3b_batch_digest(batch))
+                    if e == 0:
+                        keys0.append(batch["key"].numpy().copy())
+            del dl
+            out[w] = (dig, np.concatenate(keys0))
+        stream0 = MS.epoch_keys(src.tables, c, instructions, 0, 0)
+        m = MS.n_consumed(len(stream0), G3B_BS)
+        k0 = out[0][1]
+        wk[c] = {"batches": [len(out[w][0]) for w in (0, 4)], "digests_equal": out[0][0] == out[4][0],
+                 "epoch0_consumed": int(len(k0)), "positions_0_to_m": bool(np.array_equal(k0[:, 0], np.arange(m))),
+                 "epoch0_keys_eq_stream": bool(np.array_equal(k0, stream0[:m]) and np.array_equal(out[4][1], stream0[:m])),
+                 "dropped_positions": stream0[m:, 0].tolist(), "dropped_not_consumed": not (set(stream0[m:, 1].tolist()) & set(k0[:, 1].tolist())),
+                 "epoch0_sha256": MS.keys_sha256(k0)}
+    res["workers"] = wk
+    res["workers_ok"] = all(v["digests_equal"] and v["batches"] == [918, 918] and v["epoch0_consumed"] == 57472 and v["positions_0_to_m"]
+                            and v["epoch0_keys_eq_stream"] and v["dropped_not_consumed"] and len(v["dropped_positions"]) == 25 for v in wk.values())
+    # ---------- 默认路径回归（stdcheck 的输出） ----------
+    res["default_regression"] = g3b_stdcheck(G3B_DIR / "stdcheck.log")
+    exp = {k: True for k in ("hparams_equal", "split_ok", "normalizers_ok", "minibatch_ok", "workers_ok", "default_regression")}
+    got = {k: (res[k]["ok"] if k == "default_regression" else res[k]) for k in exp}
+    res["check"] = {"expect": exp, "got": got}
+    res["ok"] = got == exp
+    g3a_finish(path, res, f"真实数据核对不符（{ {k: got[k] for k in exp if got[k] != exp[k]} }），停下", t0)
+
+
+G3B_RECORD = ("config", "action_space", "expanded", "fixture_aug", "object_aug", "q", "class_probs", "normalizer", "lr_total_steps", "stream_key",
+              "purposes", "key_fields", "windows", "units", "variants", "seed", "data_files", "split_manifest_sha256", "epochs")
+G3B_ROLES = {"C4": ["states", "aug", "objaug", "g2_dual", "g2_fix", "g2_obj", "embeddings"],
+             "C6": ["states", "aug", "objaug", "g2_dual", "g2_fix", "g2_obj", "embeddings"]}
+
+
+def g3b_smoke(cli):
+    """新路径短冒烟：C4、C6 各一次（种子 0，--max_steps 300）→ runs/demogen/g3b/smoke_C4、smoke_C6。
+    只查能跑、loss 有限、学习率为 89,800 总步的前缀、实际消费的键序列等于索引流前缀（逐批、整轮）、checkpoint 的记录项齐全。"""
+    import hashlib
+    import os
+    import subprocess
+    import torch
+    from cerebel.data.demogen_mix import normalizer_digest
+    from cerebel.demogen import sampler as MS
+    from cerebel.policies.normalizer import LinearNormalizer
+    from cerebel.policies.schedule import cosine_lr
+    path = g3b_open("smoke")
+    t0 = time_now()
+    real = json.load(open(G3B_DIR / "real.json"))
+    bases = g3b_bases()
+    instructions = bases["eef_target"][3]
+    srcs = g3b_sources(bases, load=False)
+    n = G3B_SMOKE_STEPS * G3B_BS
+    lr_ref = [cosine_lr(s, MS.TOTAL_STEPS, 1000) * 1e-4 for s in range(G3B_SMOKE_STEPS)]
+
+    def sha_file(p):
+        h = hashlib.sha256()
+        with open(p, "rb") as fp:
+            for b in iter(lambda: fp.read(1 << 22), b""):
+                h.update(b)
+        return h.hexdigest()
+
+    res = {"runs": {}}
+    for c in G3B_SMOKE:
+        out, log = G3B_DIR / f"smoke_{c}", G3B_DIR / f"smoke_{c}.log"
+        cmd = [sys.executable, "-u", "scripts/train_libero.py", "--mix", c, "--object_names", "--seed", "0", "--max_steps", str(G3B_SMOKE_STEPS),
+               "--out", g3b_rel(out), "--loss_trace", g3b_rel(out / "trace.jsonl")]
+        t1 = time_now()
+        with open(log, "x") as fp:
+            r = subprocess.run(cmd, cwd=ROOT, stdout=fp, stderr=subprocess.STDOUT, env={**os.environ, "PYTHONNOUSERSITE": "1"})
+        run = {"command": cmd[1:], "returncode": r.returncode, "seconds": time_now() - t1}
+        if r.returncode != 0:
+            res["runs"][c] = {**run, "ok": False}
+            continue
+        lines = [json.loads(x) for x in open(out / "trace.jsonl")]
+        steps = [x for x in lines if "step" in x]
+        stream = MS.epoch_keys(srcs[c].tables, c, instructions, 0, 0)
+        tally = MS.ConsumedTally()
+        tally.update(stream[:n])
+        ck = torch.load(out / "latest.pt", map_location="cpu", weights_only=False)
+        mix = ck.get("mix", {})
+        nd = LinearNormalizer()
+        nd.load_state_dict({k[len("normalizer."):]: v for k, v in ck["policy"].items() if k.startswith("normalizer.")})
+        files = mix.get("data_files", [])
+        run.update({
+            "steps": len(steps), "step_numbers": [x["step"] for x in steps] == list(range(1, G3B_SMOKE_STEPS + 1)),
+            "loss_finite": all(math.isfinite(x["loss"]) for x in steps), "loss_first_last": [steps[0]["loss"], steps[-1]["loss"]],
+            "lr_prefix": [x["lr"] for x in steps] == lr_ref, "lr_show": {"1": steps[0]["lr"], "300": steps[-1]["lr"]},
+            "batch_keys_eq_stream": all(x["keys"] == MS.keys_sha256(stream[i * G3B_BS:(i + 1) * G3B_BS]) for i, x in enumerate(steps)),
+            "epoch_record": mix.get("epochs"),
+            "epoch_sha_eq_stream_prefix": len(mix.get("epochs", [])) == 1 and mix["epochs"][0]["n"] == n and mix["epochs"][0]["sha256"] == MS.keys_sha256(stream[:n]),
+            "counts_eq_stream": bool(mix.get("epochs")) and mix["epochs"][0]["counts_src_req_act"] == tally.summary()["counts_src_req_act"],
+            "record_missing": [k for k in G3B_RECORD if k not in mix],
+            "args": {k: ck["args"].get(k) for k in ("mix", "action_space", "lr_total_steps", "seed", "max_steps", "epochs", "object_names", "aug", "state_noise")},
+            "normalizer_ckpt_eq_record": normalizer_digest(nd)["sha256"] == mix.get("normalizer", {}).get("sha256"),
+            "normalizer_eq_real": mix.get("normalizer", {}).get("sha256") == real["normalizers"][c]["sha256"],
+            "data_files_roles": [x["role"] for x in files], "data_files_sha_ok": all(sha_file(x["path"]) == x["sha256"] for x in files),
+            "split_sha": mix.get("split_manifest_sha256") == G2F_SPLIT_SHA and ck["provenance"]["data"]["split_manifest_sha256"] == G2F_SPLIT_SHA,
+            "val_loss": ck["val_loss"], "final": lines[-1].get("final"), "log_has_mix_line": "mix ep 0" in log.read_text()})
+        run["ok"] = (run["steps"] == G3B_SMOKE_STEPS and run["step_numbers"] and run["loss_finite"] and run["lr_prefix"] and run["batch_keys_eq_stream"]
+                     and run["epoch_sha_eq_stream_prefix"] and run["counts_eq_stream"] and not run["record_missing"]
+                     and run["args"]["mix"] == c and run["args"]["lr_total_steps"] == MS.TOTAL_STEPS and run["args"]["action_space"] == MS.CONFIGS[c][0]
+                     and run["normalizer_ckpt_eq_record"] and run["normalizer_eq_real"] and run["data_files_roles"] == G3B_ROLES[c]
+                     and run["data_files_sha_ok"] and run["split_sha"] and math.isfinite(run["val_loss"]) and run["log_has_mix_line"])
+        res["runs"][c] = run
+    res["ok"] = all(res["runs"].get(c, {}).get("ok") for c in G3B_SMOKE)
+    g3a_finish(path, res, f"冒烟不符（{ {c: v.get('ok') for c, v in res['runs'].items()} }），停下", t0)
+
+
+def g3b_report(cli):
+    """报告：合并各步的 JSON → runs/demogen/g3b/report.md、results.json（只描述）。"""
+    from cerebel.demogen import sampler as MS
+    R = {s: json.load(open(G3B_DIR / f"{s}.json")) for s in G3B_STEPS}
+    out_md, out_js = G3B_DIR / "report.md", G3B_DIR / "results.json"
+    if out_md.exists() or out_js.exists():
+        raise SystemExit("报告已存在，不覆盖")
+    sy, ix, rl, sm = (R[s] for s in G3B_STEPS)
+    cases = json.load(open(G3B_DIR / "synth_cases.json"))["cases"]
+    sc = g3b_stdcheck(G3B_DIR / "stdcheck.log")                     # 默认路径回归：按修正后的解析器重新读原文
+    pct = lambda x: f"{100 * x:.2f}%"
+    L = ["# G3b 采样器实现与验证", "", "设计见 docs/demogen/g3.md“G3b 采样器实现与验证的设计”。只描述，不设新门。", ""]
+    L += ["## 1. 实现概要", "",
+          "- 选项：`scripts/train_libero.py --mix C1|…|C6`；不给时旧路径逐位不变。",
+          "- 模块：`cerebel.demogen.sampler`（只依赖 numpy：配置表、随机流、抽签规则、样本键）、`cerebel.data.demogen_mix`（读采样表与观测、"
+          "MixTrainDataset、MixSampler、DataLoader 构造、归一化统计量）、`cerebel.policies.schedule`（cosine_lr 与调度器）。",
+          f"- 随机流键：`default_rng([2026, {MS.STAGE}, 种子, 用途, epoch])`，用途 0 = 排列，1～4 = u_src、u_gen、u_cls、u_in；阶段号 {MS.STAGE}。",
+          f"- 样本键 8 个 int64：{', '.join(MS.KEY_FIELDS)}；取数键 = 来源、单元、t、实际类别、变体序号。",
+          f"- 联合格数 M = {G3B_M}（6 个配置 × 3 个种子 × 11 条指令 × 2 种来源 × 3 个类别 × 7 种阶段，含空格），L = {ix['bernstein']['L']:.4f}。", ""]
+    L += ["## 2. 合成小例（第 1 关）", "", "| 情形 | 结果 |", "|---|---|"]
+    for k, v in cases.items():
+        L.append(f"| {k} | {'相同' if v['ok'] else '**不同**'} |")
+    a = cases["①② 回退不对称与 B 关"]
+    L += ["", f"- 注入向量后的样本键：{a['keys_equal']}；配对位置：原始 / 扩展 {a['pairs']['orig_vs_expanded_positions']}，"
+          f"B 开 / 关（扩展）{a['pairs']['b_on_off_expanded']}、（原始）{a['pairs']['b_on_off_orig']}。",
+          "- 闭式公式与 exposure.py：" + "；".join(f"{k} 最大差 {v['max_diff']:.1e}（逐位 {v['bitwise']}）" for k, v in a["expected_vs_exposure"].items()) + "。"]
+    for k, v in cases.items():
+        s = v["simulation"]
+        L.append(f"- {k} 的大样本模拟：M = {s['M']}，抽取 {s['draws']}，越线 {len(s['over'])} 格；离线最近 {s['closest'][0]['ratio']:.3f}。")
+    c = cases["③ 丢尾跨 epoch"]
+    L += [f"- 丢尾：三轮被丢 {[x['dropped'] for x in c['per_epoch']]}，累计消费 {c['counts']}（手算 {c['counts_expect']}）；真实随机流 200 轮每轮丢 {c['real_streams']['dropped_each']}。",
+          f"- pytest：{sy['pytest_tail']}。", ""]
+    L += ["## 3. 全预算索引流（第 2 关）", "",
+          f"- 每轮 {ix['W']} 个原始窗口，消费 {ix['consumed']}，丢尾 {ix['dropped']}；每配置每种子 {ix['hard']['consumed_per_config_seed']} 个样本。",
+          "- 采样表：" + "，".join(f"{k} {v}" for k, v in ix["tables"].items() if isinstance(v, bool)) + "。",
+          f"  生成池 {ix['tables']['pool_sizes']}；缺 F、B 的原始片段 {ix['tables']['orig_missing_FB']}，生成示教 {len(ix['tables']['gen_missing_FB'])} 条。",
+          "- 硬约束：" + "，".join(f"{k} {v}" for k, v in ix["hard"].items()) + "。",
+          "- 配对不变量：" + json.dumps(ix["invariants"], ensure_ascii=False) + "。",
+          f"- 配对的差异次数（全预算、消费部分、3 个种子合计）：B 开 / 关 {ix['pair_counts']['B_pairs_differ']}；"
+          f"原始 / 扩展的来源不同、其中实际类别因回退而不同 {ix['pair_counts']['X_pairs_source_differ_and_class_differ']}。",
+          f"- Bernstein 排查：{ix['bernstein']['cells']} 格，V = 0 的 {ix['bernstein']['V0_cells']} 格全部 N = μ：{ix['bernstein']['V0_all_equal']}；"
+          f"越线 {ix['bernstein']['over']} 格。离线最近的几格：", "",
+          "| 配置 | 种子 | 指令 | 来源 | 类别 | 阶段 | N | μ | V | 阈值 | |N−μ|/阈值 |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for x in ix["bernstein"]["closest"]:
+        L.append(f"| {x['config']} | {x['seed']} | {x['instr']} | {x['source']} | {x['class']} | {x['phase']} | {x['N']:.0f} | {x['mu']:.1f} | {x['V']:.1f} | {x['thr']:.1f} | {x['ratio']:.3f} |")
+    lr = ix["lr"]["configs"]["C1"]
+    L += ["", f"- 学习率：6 个配置的序列相同 {ix['lr']['same_across_configs']}；与 cosine_lr(s, 89800, 1000) × 1e-4 逐位相同 "
+          f"{all(v['bitwise_cosine_lr'] and v['bitwise_inline'] for v in ix['lr']['configs'].values())}；300 步前缀 {all(v['prefix_300'] for v in ix['lr']['configs'].values())}。",
+          "  " + "，".join(f"第 {s} 步 {v:.6e}" for s, v in lr["show"].items()) + "。", ""]
+    L += ["## 4. 只报告的项目", "", "| 配置 | 生成占比（种子 0 / 1 / 2） | 理论 | O / F / B（种子 0） | 理论 O / F / B |", "|---|---|---|---|---|"]
+    for cc, v in ix["report"].items():
+        L.append(f"| {cc} | {' / '.join(pct(x) for x in v['gen_share'])} | {pct(v['theory_gen_share'])} | {' / '.join(pct(x) for x in v['class_share'][0])} | "
+                 f"{' / '.join(pct(x) for x in v['theory_class_share'])} |")
+    L += ["", "运动阶段（实抽，种子 0；理论）：", "", "| 配置 | " + " | ".join(G3A_PHASES) + " |", "|---|" + "---|" * len(G3A_PHASES)]
+    for cc, v in ix["report"].items():
+        L.append(f"| {cc} | " + " | ".join(f"{pct(x)}（{pct(y)}）" for x, y in zip(v["phase_share"][0], v["theory_phase_share"])) + " |")
+    L += ["", f"生成窗口从未抽到（泊松参照 {ix['poisson_never_drawn']}）：", ""]
+    for cc in G3B_EXPANDED:
+        v = ix["report"][cc]
+        L.append(f"- {cc}：合计 {v['never_drawn_total']}，按指令 {v['never_drawn']}")
+    L += ["", "请求 / 采用 / 退回（3 个种子合计；每格“请求 / 采用 / 退回”，采用 O 含退回来的）：", "",
+          "| 配置 | 原始 O | 原始 F | 原始 B | 生成 O | 生成 F | 生成 B |", "|---|---|---|---|---|---|---|"]
+    fbrows = []
+    for cc, v in ix["report"].items():
+        raf = np.array(v["raf"]).sum(0)                              # [指令, 来源, 请求, 实际]
+        cells = []
+        for s_ in range(2):
+            for cl in range(3):
+                rq, ad, keep = int(raf[:, s_, cl].sum()), int(raf[:, s_, :, cl].sum()), int(raf[:, s_, cl, cl].sum())
+                cells.append(f"{rq} / {ad} / {rq - keep}" if rq or ad else "—")
+                for k in range(11):
+                    fb = int(raf[k, s_, cl].sum() - raf[k, s_, cl, cl])
+                    if fb:
+                        fbrows.append(f"| {cc} | #{k} | {('原始', '生成')[s_]} | {'OFB'[cl]} | {int(raf[k, s_, cl].sum())} | {fb} |")
+        L.append(f"| {cc} | " + " | ".join(cells) + " |")
+    L += ["", "有退回的（指令 × 来源 × 请求类别）：", "", "| 配置 | 指令 | 来源 | 请求 | 请求次数 | 退回 |", "|---|---|---|---|---|---|"] + fbrows
+    L += ["", "按指令的全表见 results.json 的 index.report.<配置>.raf（[种子, 指令, 来源, 请求, 实际]）。"]
+    L += ["", "逐种子的实抽 R²（扩展配置 (d)、原始配置 (a)；X / Y）：", "", "| 指令 | 配置 | 层 | 种子 0 | 种子 1 | 种子 2 | 理论 |", "|---|---|---|---|---|---|---|"]
+    for t, row in ix["r2"].items():
+        for cc, v in row["configs"].items():
+            th = row["theory_d"] if v["layer"] == "d" else row["theory_a_windows"]
+            L.append(f"| {t} | {cc} | {v['layer']} | " + " | ".join(f"{x['r2'][0]:.3f} / {x['r2'][1]:.3f}" for x in v["seeds"]) + f" | {th[0]:.3f} / {th[1]:.3f} |")
+        L.append(f"| {t} | 门槛 | | | | | {row['gate'][0]} / {row['gate'][1]} |")
+    L += ["", "（原始配置的理论值是按窗口数加权的 (a)；G1 的不加权 (a) 见 results.json。C2 与 C5、C4 与 C6 逐位相同："
+          + "，".join(f"{t} {row['C2_eq_C5']} / {row['C4_eq_C6']}" for t, row in ix["r2"].items()) + "。）", ""]
+    L += ["## 5. 真实数据（第 3 关）", "",
+          f"- 超参数与两个参照 checkpoint 相同：{rl['hparams_equal']}；验证集划分清单 SHA-256 = {G2F_SPLIT_SHA[:16]}…：{rl['split_ok']}"
+          f"（验证窗口 {rl['split']['val_windows']}，生成示教的来源都是训练示教 {rl['split']['gen_sources_in_train']}）。",
+          "- 归一化缓冲区：" + "，".join(f"{cc} {v['equal']}（{v['compared']} 项）" for cc, v in rl["normalizers"].items())
+          + f"；增量候选与 G3a action.json 相同 {rl['candidate_vs_g3a_json']}。",
+          "- 小批逐位：" + "，".join(f"{cc} {v['n']} 个键 {v['all_equal']}（改动键的对照 {v['controls_differ'][0]}/{v['controls_differ'][1]} 不同）" for cc, v in rl["minibatch"].items())
+          + "；两种动作表示的观测：" + "，".join(f"{k} {v['obs_equal']}（{v['n']} 个键）" for k, v in rl["cross_space_obs"].items()) + "。",
+          "- worker 0 与 4：" + "；".join(f"{cc} 批次 {v['batches']}，摘要相同 {v['digests_equal']}，epoch 0 消费 {v['epoch0_consumed']}，"
+                                         f"与索引流相同 {v['epoch0_keys_eq_stream']}，丢尾 {len(v['dropped_positions'])} 个未消费 {v['dropped_not_consumed']}"
+                                         for cc, v in rl["workers"].items()) + "。",
+          f"- 默认路径回归（报告时重新解析 stdcheck.log；real.json 里的 pytest 字段误取了 ruff 的那一行，见 g3.md）：golden {sc['golden_equal_groups']}/10，"
+          f"训练冒烟 {sc['train']}，pytest {sc['pytest']}，自检 {len(sc['selftest'])} 个通过，{sc['imports'][-1].strip() if sc['imports'] else ''}，ruff {sc['ruff']}；判定 {sc['ok']}。"]
+    for cc, v in sm["runs"].items():
+        L.append(f"- 短冒烟 {cc}：{v['steps']} 步，loss {v['loss_first_last'][0]:.4f} → {v['loss_first_last'][1]:.4f}（有限 {v['loss_finite']}），"
+                 f"验证 loss {v['val_loss']:.4f}；学习率前缀 {v['lr_prefix']}；逐批键 = 索引流 {v['batch_keys_eq_stream']}，整轮 {v['epoch_sha_eq_stream_prefix']}；"
+                 f"记录项缺 {v['record_missing']}；{v['seconds']:.0f} 秒。")
+    L += ["", "## 6. 记录项（供 T 核对）", "",
+          "- checkpoint 的 `args`：mix、action_space、lr_total_steps；`mix`：" + "、".join(G3B_RECORD) + "。",
+          "- `mix.epochs[e]`：实际消费的个数、键序列 SHA-256、来源 × 请求 × 实际类别的次数；`--loss_trace` 每步另记学习率与这一批键的 SHA-256。",
+          "- 全预算索引流的逐轮摘要：`runs/demogen/g3b/index.json` 的 digests（配置 → 种子 → 100 个 SHA-256）。T 的 checkpoint 里每轮的 sha256 应与它相同。",
+          "- 归一化摘要：" + "，".join(f"{cc} {v['sha256'][:16]}" for cc, v in rl["normalizers"].items()) + "。", ""]
+    L += ["## 7. 成本", "", "，".join(f"{s} {R[s]['seconds']:.0f} 秒" for s in G3B_STEPS) + "。", ""]
+    out_md.write_text("\n".join(L))
+    with open(out_js, "x") as fp:
+        json.dump({**{s: R[s] for s in G3B_STEPS}, "stdcheck_reparsed": sc}, fp, ensure_ascii=False, default=float)
+    print(f"写出 {out_md}、{out_js}")
+
+
+def cmd_g3b(args):
+    fn = {"synth": g3b_synth, "index": g3b_index, "real": g3b_real, "smoke": g3b_smoke, "report": g3b_report}.get(args.step)
+    if fn is None:
+        raise SystemExit("g3b 要给 --step synth|index|real|smoke|report")
+    return fn(args)
+
+
 def cmd_g1(args):
     step = args.step
     if step == "requests":
@@ -9108,7 +10082,7 @@ def cmd_p25(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4", "p4b", "g1", "g2a", "g2b", "g0c", "g2d", "g2f", "g2o", "g3a"))
+    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4", "p4b", "g1", "g2a", "g2b", "g0c", "g2d", "g2f", "g2o", "g3a", "g3b"))
     ap.add_argument("--force", action="store_true")                 # 覆盖已有报告（只在核对代码时用）
     ap.add_argument("--group", default=None)                        # p25：A / B / C / D
     ap.add_argument("--report", action="store_true")                # p25 / p26：合并、出报告
@@ -9121,7 +10095,7 @@ def main():
     ap.add_argument("--seg", action="store_true")                   # p26c：截段重放
     ap.add_argument("--warm", action="store_true")                  # p26c：热启动的单因素对照
     ap.add_argument("--phase", default=None, choices=("equiv", "rescue"))   # p4b：等价性（69 条）/ 补救（44 条）
-    ap.add_argument("--step", default=None)                         # g1：requests / regression / regression_merge / run / report；g3a：start / action / obs / exposure / r2 / report
+    ap.add_argument("--step", default=None)                         # g1：requests / regression / regression_merge / run / report；g3a：start / action / obs / exposure / r2 / report；g3b：synth / index / real / smoke / report
     ap.add_argument("--outdir", default=None)                       # g1 --step run：输出目录（默认 runs/demogen/g1；续跑一致性核对用）
     ap.add_argument("--sources", default=None)                      # g1 --step run：只跑这些来源序号（逗号分隔）
     ap.add_argument("--init", action="store_true")
@@ -9137,7 +10111,7 @@ def main():
     ap.add_argument("--tag", default="")                            # g1 --step regression / regression_merge：输出文件名的后缀（默认无）
     args = ap.parse_args()
     {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25, "p26": cmd_p26, "p26b": cmd_p26b, "p26c": cmd_p26c, "p4": cmd_p4,
-     "p4b": cmd_p4b, "g1": cmd_g1, "g2a": cmd_g2a, "g2b": cmd_g2b, "g0c": cmd_g0c, "g2d": cmd_g2d, "g2f": cmd_g2f, "g2o": cmd_g2o, "g3a": cmd_g3a}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
+     "p4b": cmd_p4b, "g1": cmd_g1, "g2a": cmd_g2a, "g2b": cmd_g2b, "g0c": cmd_g0c, "g2d": cmd_g2d, "g2f": cmd_g2f, "g2o": cmd_g2o, "g3a": cmd_g3a, "g3b": cmd_g3b}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
 
 
 if __name__ == "__main__":

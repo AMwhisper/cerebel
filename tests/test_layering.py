@@ -17,6 +17,7 @@
   cerebel.evaluation.follow  位置扰动下的指标，只读 results.json：只用 numpy（不载入 torch、scipy、h5py、训练数据、环境）
   cerebel.envs.libero.substeps  子步接触记录器：不载入 LIBERO、torch、训练数据
   cerebel.demogen.design / stats / labels / pause  示教生成的冻结设计、P1 统计、标签、P4b 的暂停式推进：只用 numpy；demogen.replay 导入时不载入 LIBERO
+  cerebel.demogen.exposure / sampler  理论期望暴露、G3b 的抽签规则：只用 numpy；cerebel.data.demogen_mix 同 data.libero_goal；policies.schedule 不依赖数据
 """
 import json
 import subprocess
@@ -58,6 +59,9 @@ RULES = {
     "cerebel.demogen.fixaug": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),   # 设施增强的核心：用场景时才载入 LIBERO
     "cerebel.demogen.objaug": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),   # 物体增强的核心：collect_sources 用到时才载入 LIBERO、h5py、数据
     "cerebel.demogen.exposure": ENV_AND_DATA + ("torch", "scipy"),               # 理论采样的期望暴露：只用 numpy
+    "cerebel.demogen.sampler": ENV_AND_DATA + ("torch", "scipy"),                # G3b 的抽签规则与样本键：只用 numpy
+    "cerebel.data.demogen_mix": SIM + ("rclpy",),                                # G3b 新采样路径的训练数据：同 data.libero_goal，不载入 LIBERO
+    "cerebel.policies.schedule": ENV_AND_DATA,                                   # 学习率调度：可以用 torch，不依赖数据与环境
 }
 
 
