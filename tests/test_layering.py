@@ -55,6 +55,7 @@ RULES = {
     "cerebel.demogen.pause": ENV_AND_DATA + ("torch", "scipy"),
     "cerebel.demogen.fidelity": SIM + ("h5py", "rclpy", "cerebel.data", "torch", "scipy"),
     "cerebel.demogen.replay": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),   # 重放器只在构造时载入 LIBERO
+    "cerebel.demogen.fixaug": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),   # 设施增强的核心：用场景时才载入 LIBERO
 }
 
 
