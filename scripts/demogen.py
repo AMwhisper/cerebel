@@ -8279,6 +8279,789 @@ def cmd_g2o(args):
     return g2o_part(args)
 
 
+# ======================================================================
+# G3a 量程与期望暴露审计（只读；设计见 docs/demogen/g3.md；期望暴露的计算在 cerebel.demogen.exposure）
+# ======================================================================
+G3A_DIR = OUT / "g3a"
+G3A_REF = {"eef_delta": ROOT / "runs/libero/names/ep0100.pt", "eef_target": ROOT / "runs/libero/names_aug_objaug_eeft/ep0100.pt"}
+G3A_FIX_ORIG = ROOT / "data/cerebel/libero_goal_states_aug.hdf5"
+G3A_OBJ_ORIG = ROOT / "data/cerebel/libero_goal_states_objaug.hdf5"
+G3A_CONFIGS = {"C1": ("eef_target", False, False), "C2": ("eef_target", False, True), "C3": ("eef_target", True, False),
+               "C4": ("eef_target", True, True), "C5": ("eef_delta", False, True), "C6": ("eef_delta", True, True)}   # (动作表示, 扩展, B 开)
+G3A_EXPO = {"C1": (False, False), "C2": (False, True), "C3": (True, False), "C4": (True, True)}   # 观测只取决于（扩展, B 开）：C5 同 C2、C6 同 C4
+G3A_Q = 0.5
+G3A_THR = (1.0, 1.0, 1.5, 2.0)            # 第 0 个：float32 仿射后 |z| > 1（训练时策略看到的值，含端点上的舍入）；其余：按拟合范围精确换算（float64）的 |z|
+G3A_THR_LABEL = ("float32 仿射后 > 1（含舍入）", "> 1", "> 1.5", "> 2")
+G3A_OBS = (("objects", 9, 4), ("sites", 3, 7), ("fixture", 4, 1), ("proprio", 11, 1))   # （键, 每个元素的维数, 元素个数）
+G3A_PHASES = ("A·插值", "A·非插值", "B·插值", "B·非插值", "C·插值", "C·非插值", "无标注")
+G3A_MEAS = ("全帧", "观测槽", "动作槽")
+G3A_STEPS = ("start", "action", "obs", "exposure", "r2")
+
+
+def time_now():
+    import time
+    return time.time()
+
+
+def g3a_dataset(space, with_aug=True):
+    """与 train_libero.py 相同的调用构造训练集（参数取自参照 checkpoint）→ (checkpoint, 超参数, cfg, 训练集, 指令表)。
+    with_aug=False 时不读变体文件（stats()、动作、窗口与读不读变体无关，只为省时间）。"""
+    import types
+    import torch
+    from cerebel.config import Config
+    from cerebel.data.libero_goal import LiberoGoalTokenDataset, load_segments
+    from cerebel.policies.loading import policy_action_spec
+    ck = torch.load(G3A_REF[space], map_location="cpu", weights_only=False)
+    a = types.SimpleNamespace(**ck["args"])
+    sp = getattr(a, "action_space", None) or "eef_delta"            # 旧 checkpoint 没有 action_space，就是增量
+    assert sp == space, (sp, space)
+    cfg = Config(n_obs_steps=a.n_obs_steps, horizon=a.horizon, n_action_steps=a.n_action_steps, action_dim=policy_action_spec(a).dim)
+    segments, instructions, _ = load_segments(cfg, sp)
+    kw = dict(n_val_demos=a.n_val_demos, seed=a.split_seed, object_names=a.object_names, segments=segments, instructions=instructions)
+    ds = LiberoGoalTokenDataset(cfg, train=True, state_noise=getattr(a, "state_noise", 0.0), aug_path=getattr(a, "aug", None) if with_aug else None, **kw)   # 旧 checkpoint 没有 aug
+    return ck, a, cfg, ds, instructions
+
+
+def g3a_ref_normalizer(ck):
+    """参照 checkpoint 里的归一化器（ema 的缓冲区）。"""
+    from cerebel.policies.normalizer import LinearNormalizer
+    n = LinearNormalizer()
+    n.load_state_dict({k[len("normalizer."):]: v for k, v in ck["ema"].items() if k.startswith("normalizer.")})
+    return n
+
+
+def g3a_open(step):
+    """每一步的输出路径：第一步要求目录不存在，之后各步要求前面的步骤都已通过、自己的输出不存在。"""
+    path = G3A_DIR / f"{step}.json"
+    if step == "start":
+        if G3A_DIR.exists():
+            raise SystemExit(f"{G3A_DIR} 已存在，不覆盖")
+        G3A_DIR.mkdir(parents=True)
+        return path
+    for s in G3A_STEPS[:G3A_STEPS.index(step)]:
+        p = G3A_DIR / f"{s}.json"
+        if not p.exists() or not json.load(open(p))["ok"]:
+            raise SystemExit(f"前面的步骤 {s} 没有通过，停下")
+    if path.exists():
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    return path
+
+
+def g3a_finish(path, res, fail_msg, t0=None):
+    if t0 is not None:
+        res["seconds"] = time_now() - t0
+    with open(path, "x") as fp:
+        json.dump(res, fp, ensure_ascii=False, indent=1, default=float)
+    print(json.dumps({k: v for k, v in res.items() if not isinstance(v, (dict, list)) or k in ("ok", "check")}, ensure_ascii=False, default=float)[:3000])
+    if not res["ok"]:
+        raise SystemExit(fail_msg)
+
+
+def g3a_gen_demos():
+    """g2_dual 的 1122 条生成示教（按 G1 来源序号、尝试号排序）→ [{key, text, T, windows}]。"""
+    import h5py
+    targets, bnd = g2f_targets()
+    srcs = g1_sources()
+    out = []
+    with h5py.File(G2D_H5, "r") as f:
+        for i, j, key in sorted(targets + bnd):
+            T = int(f["demos"][key].attrs["T"])
+            out.append({"key": key, "i": i, "j": j, "text": srcs[i]["text"], "T": T, "boundary": key in G2D_BOUNDARY})
+    return out
+
+
+def g3a_start(cli):
+    """步 1：起点核对——实际代码路径重新拟合两套归一化器，与参照 checkpoint 逐位比较；窗口数、每个 epoch 的步数。"""
+    import torch
+    from cerebel.data.libero_goal import window_indices
+    from cerebel.policies.loading import build_policy
+    path = g3a_open("start")
+    t0 = time_now()
+    res = {"normalizers": {}, "windows": {}}
+    obs_bufs = {}
+    for space in ("eef_delta", "eef_target"):
+        ck, a, cfg, ds, instructions = g3a_dataset(space)
+        policy = build_policy(a, cfg)
+        policy.fit_normalizer({k: torch.from_numpy(v) for k, v in ds.stats().items()})
+        sd = policy.normalizer.state_dict()
+        cmp = {}
+        for part in ("policy", "ema"):
+            ref = {k[len("normalizer."):]: v for k, v in ck[part].items() if k.startswith("normalizer.")}
+            cmp[f"{part}:keys"] = set(ref) == set(sd)
+            for k, v in sd.items():
+                r = ref.get(k)
+                cmp[f"{part}:{k}"] = r is not None and v.dtype == r.dtype and tuple(v.shape) == tuple(r.shape) and v.numpy().tobytes() == r.numpy().tobytes()
+        res["normalizers"][space] = {"equal": all(cmp.values()), "compared": len(cmp), "unequal": [k for k, v in cmp.items() if not v],
+                                     "widened": dict(policy.normalizer.n_widened), "checkpoint": str(G3A_REF[space].relative_to(ROOT)),
+                                     "aug": getattr(a, "aug", None), "object_names": a.object_names}
+        obs_bufs[space] = {k: v for k, v in sd.items() if not k.startswith("action")}
+        dl = torch.utils.data.DataLoader(ds, a.bs, shuffle=True, drop_last=True)
+        lens = [len(s["obs"]) for s in ds.segments]
+        res["windows"][space] = {"train": len(ds), "by_rule": int(sum(max(0, n - 7) for n in lens)), "segments": len(ds.segments), "batch": a.bs,
+                                 "steps": len(dl), "used": len(dl) * a.bs, "dropped": len(ds) - len(dl) * a.bs}
+    res["obs_buffers_same"] = set(obs_bufs["eef_delta"]) == set(obs_bufs["eef_target"]) and all(
+        torch.equal(obs_bufs["eef_delta"][k], obs_bufs["eef_target"][k]) for k in obs_bufs["eef_delta"])
+    gen = g3a_gen_demos()
+    gw = {}
+    for t in (I1, I7, I2):
+        lens = [x["T"] for x in gen if x["text"] == t]
+        _, _, seg = window_indices(lens, cfg)
+        gw[SHORT[t]] = int(len(seg))
+    res["windows"]["generated"] = {**gw, "total": sum(gw.values()), "demos": len(gen)}
+    exp = {"normalizers": {"eef_delta": True, "eef_target": True}, "train": 57497, "steps": 898, "dropped": 25, "obs_buffers_same": True,
+           "generated": {"#1": 35447, "#7": 33529, "#2": 39380, "total": 108356}}
+    got = {"normalizers": {s: res["normalizers"][s]["equal"] for s in res["normalizers"]},
+           "train": res["windows"]["eef_delta"]["train"] if res["windows"]["eef_delta"]["train"] == res["windows"]["eef_target"]["train"]
+           == res["windows"]["eef_delta"]["by_rule"] else None,
+           "steps": res["windows"]["eef_delta"]["steps"] if res["windows"]["eef_delta"]["steps"] == res["windows"]["eef_target"]["steps"] else None,
+           "dropped": res["windows"]["eef_delta"]["dropped"], "obs_buffers_same": res["obs_buffers_same"],
+           "generated": {k: res["windows"]["generated"][k] for k in ("#1", "#7", "#2", "total")}}
+    res["check"] = {"expect": exp, "got": got}
+    res["ok"] = got == exp
+    g3a_finish(path, res, f"起点核对不符（{ {k: (got[k], exp[k]) for k in exp if got[k] != exp[k]} }），停下", t0)
+
+
+def g3a_dual_actions():
+    """g2_dual 1122 条的两套标签（float64，全部 T 帧），顺序同 g3a_gen_demos。"""
+    import h5py
+    gen = g3a_gen_demos()
+    with h5py.File(G2D_H5, "r") as f:
+        dl = np.concatenate([f["demos"][x["key"]]["actions_delta"][()] for x in gen])
+        et = np.concatenate([f["demos"][x["key"]]["actions_eef_target"][()] for x in gen])
+    return dl, et, gen
+
+
+def g3a_action(cli):
+    """步 2：动作量程。增量：越界帧数（两种比法）、仿射往返误差、共同拟合的候选；EefTarget：float32 口径的越界、评估代理的余量。"""
+    import torch
+    from cerebel.policies.normalizer import LinearNormalizer
+    path = g3a_open("action")
+    t0 = time_now()
+    gdl, get_, gen = g3a_dual_actions()
+    res = {"n_generated_frames": int(len(gdl)), "n_generated_demos": len(gen)}
+    # ---------------- 增量 ----------------
+    ck, a, cfg, ds, instructions = g3a_dataset("eef_delta", with_aug=False)
+    orig = ds.action
+    assert orig.dtype == np.float32
+    lo, hi = orig.min(0), orig.max(0)
+    g32 = gdl.astype(np.float32)
+    ex = lambda g, lo_, hi_: {"pos": (g > hi_).sum(0).tolist(), "neg": (g < lo_).sum(0).tolist(),
+                             "per_dim": ((g > hi_) | (g < lo_)).sum(0).tolist(), "frames": int(((g > hi_) | (g < lo_)).any(1).sum())}
+    nrm = g3a_ref_normalizer(ck)
+    z_orig = nrm.normalize("action", torch.from_numpy(orig)).numpy()
+    back = nrm.unnormalize("action", torch.from_numpy(z_orig)).numpy()
+    z_gen = nrm.normalize("action", torch.from_numpy(g32)).numpy()
+    cand = LinearNormalizer()
+    both = np.concatenate([orig, g32])
+    cand.fit({"action": torch.from_numpy(both)})
+    sc, of = cand.action_scale.double().numpy(), cand.action_offset.double().numpy()
+    res["delta"] = {
+        "orig_frames": int(len(orig)), "orig_lo": lo.tolist(), "orig_hi": hi.tolist(),
+        "gen_min": gdl.min(0).tolist(), "gen_max": gdl.max(0).tolist(), "gen_absmax": np.abs(gdl).max(0).tolist(),
+        "exceed_float64": ex(gdl, lo.astype(np.float64), hi.astype(np.float64)), "exceed_float32": ex(g32, lo, hi),
+        "z_gen_over1": {"per_dim": (np.abs(z_gen) > 1).sum(0).tolist(), "frames": int((np.abs(z_gen) > 1).any(1).sum()), "max_absz": np.abs(z_gen).max(0).tolist()},
+        "roundoff_orig": {"max_absz_minus_1": float(np.abs(z_orig).max() - 1), "per_dim_max_absz": np.abs(z_orig).max(0).tolist(),
+                          "roundtrip_max_err": float(np.abs(back.astype(np.float64) - orig.astype(np.float64)).max()),
+                          "n_over1": int((np.abs(z_orig) > 1).sum())},
+        "candidate": {"data_lo": both.min(0).tolist(), "data_hi": both.max(0).tolist(), "affine_lo": ((-1 - of) / sc).tolist(), "affine_hi": ((1 - of) / sc).tolist(),
+                      "scale": cand.action_scale.tolist(), "offset": cand.action_offset.tolist(), "widened": cand.n_widened["action"],
+                      "orig_ref_scale": nrm.action_scale.tolist(), "orig_ref_offset": nrm.action_offset.tolist()}}
+    dd = res["delta"]
+    res["delta"]["translation_within_1"] = bool(all(-1 <= dd["candidate"]["data_lo"][k] and dd["candidate"]["data_hi"][k] <= 1 for k in range(3)))
+    # ---------------- EefTarget ----------------
+    ck, a, cfg, ds, instructions = g3a_dataset("eef_target", with_aug=False)
+    orig = ds.action
+    assert orig.dtype == np.float32
+    lo, hi = orig.min(0), orig.max(0)
+    e32 = get_.astype(np.float32)
+    nrm = g3a_ref_normalizer(ck)
+    z_orig = nrm.normalize("action", torch.from_numpy(orig)).numpy()
+    z_gen = nrm.normalize("action", torch.from_numpy(e32)).numpy()
+    sc, of = nrm.action_scale.double().numpy(), nrm.action_offset.double().numpy()
+    # 评估代理：#1、#7、#2 原始训练片段的末端目标位置，到 x、y 四条边的距离（毫米）
+    idx = [k for k, s in enumerate(ds.segments) if instructions[s["instr"]] in (I1, I7, I2)]
+    P = np.concatenate([ds.segments[k]["action"][:, :3] for k in idx]).astype(np.float64)
+    L64, H64 = lo.astype(np.float64), hi.astype(np.float64)
+    dist = {"x-": 1000 * (P[:, 0] - L64[0]), "x+": 1000 * (H64[0] - P[:, 0]), "y-": 1000 * (P[:, 1] - L64[1]), "y+": 1000 * (H64[1] - P[:, 1])}
+    mins = {k: float(v.min()) for k, v in dist.items()}
+    side = min(mins, key=mins.get)
+    res["eef_target"] = {
+        "orig_frames": int(len(orig)), "orig_lo": lo.tolist(), "orig_hi": hi.tolist(), "affine_lo": ((-1 - of) / sc).tolist(), "affine_hi": ((1 - of) / sc).tolist(),
+        "gen_min": get_.min(0).tolist(), "gen_max": get_.max(0).tolist(), "gen_min32": e32.min(0).tolist(), "gen_max32": e32.max(0).tolist(),
+        "exceed_float32": ex(e32, lo, hi), "exceed_float64": ex(get_, L64, H64),
+        "z_gen_max_absz": np.abs(z_gen).max(0).tolist(), "z_orig_max_absz": np.abs(z_orig).max(0).tolist(),
+        "z_hi_equal_float32": bool(e32[:, 2].max() == hi[2]), "z_hi_orig32": float(hi[2]), "z_hi_gen32": float(e32[:, 2].max()),
+        "proxy": {"segments": len(idx), "frames": int(len(P)), "min_dist_mm": mins, "min_side": side, "min_mm": mins[side],
+                  "after_5cm_mm": mins[side] - 50.0, "covered": bool(mins[side] >= 50.0)}}
+    e = res["eef_target"]
+    res["conclusion"] = {"eef_delta": "共同拟合（原始 + 生成训练标签）" if dd["exceed_float32"]["frames"] > 0 else "沿用",
+                         "eef_target": "沿用" if e["exceed_float32"]["frames"] == 0 and e["proxy"]["covered"] else "需要共同拟合"}
+    exp = {"delta_per_dim": [2489, 1102, 5523, 0, 64, 0, 0], "delta_frames": 8858, "gen_frames": 116210, "translation_within_1": True,
+           "eef_exceed": 0, "proxy_covered": True, "proxy_side": "y+"}
+    got = {"delta_per_dim": dd["exceed_float32"]["per_dim"], "delta_frames": dd["exceed_float32"]["frames"], "gen_frames": res["n_generated_frames"],
+           "translation_within_1": dd["translation_within_1"], "eef_exceed": e["exceed_float32"]["frames"], "proxy_covered": e["proxy"]["covered"],
+           "proxy_side": e["proxy"]["min_side"]}
+    res["check"] = {"expect": exp, "got": got, "delta_float64_same_as_float32": dd["exceed_float64"] == dd["exceed_float32"]}
+    res["ok"] = got == exp
+    g3a_finish(path, res, f"动作量程与预期不符（{ {k: (got[k], exp[k]) for k in exp if got[k] != exp[k]} }），停下", t0)
+
+
+def g3a_phase_ids(seg_id, interp):
+    """逐帧的运动阶段下标（G3A_PHASES）：segment_id A / B / C × 是否插值。"""
+    base = {b"A": 0, b"B": 2, b"C": 4, "A": 0, "B": 2, "C": 4}
+    return np.array([base[s] + (0 if bool(v) else 1) for s, v in zip(seg_id, interp)], dtype=np.int64)
+
+
+def g3a_mult(n, cfg, phase=None):
+    """长度 n 的片段：三种口径的逐帧重数，按运动阶段分开 → [3, 7, n]（全帧、观测槽、动作槽）。
+    窗口与训练相同（window_indices）；重复填充的帧按真实窗口索引计；窗口的阶段 = 窗口起点 t（第一个实际执行的动作）所在帧的阶段。
+    phase=None（原始片段）时全部记在"无标注"。"""
+    from cerebel.data.libero_goal import window_indices
+    obs_idx, act_idx, _ = window_indices([n], cfg)
+    ph = np.full(n, len(G3A_PHASES) - 1, dtype=np.int64) if phase is None else phase
+    M = np.zeros((3, len(G3A_PHASES), n))
+    M[0, ph, np.arange(n)] = 1.0
+    wph = ph[obs_idx[:, -1]]                                        # 窗口起点 t 的阶段
+    for p in np.unique(wph):
+        sel = wph == p
+        M[1, p] = np.bincount(obs_idx[sel].ravel(), minlength=n)
+        M[2, p] = np.bincount(act_idx[sel].ravel(), minlength=n)
+    return M
+
+
+class G3AObsAcc:
+    """一个（来源, 类别）池的观测统计：逐维最大 |z|；按 4 种期望暴露、3 种口径、7 个阶段累加尾部的加权计数。"""
+
+    def __init__(self):
+        D = sum(d for _, d, _ in G3A_OBS)
+        nc, nm, npz, nt = len(G3A_EXPO), 3, len(G3A_PHASES), len(G3A_THR)
+        self.maxabs = np.zeros(D)                                  # 精确换算（float64）
+        self.maxabs32 = np.zeros(D)                                # float32 仿射（策略实际看到的）
+        self.num = np.zeros((nc, nm, npz, nt, D))
+        self.den = np.zeros((nc, nm, npz, D))
+        self.num_any = np.zeros((nc, nm, npz, nt, len(G3A_OBS)))
+        self.den_any = np.zeros((nc, nm, npz))
+        self.frames = 0
+        self.units = 0
+
+    def add(self, z, M, w):
+        """z = ({键: [n, 元素, 维]} float32 仿射, 同样的 float64 精确换算)，M = g3a_mult 的 [3, 7, n]，w = [4] 每种期望暴露下这个单元每个窗口的期望暴露。"""
+        z32, z64 = z
+        cnt, anyk, nel, off = [], [], [], 0
+        for k, dim, ne in G3A_OBS:
+            a, a32 = np.abs(z64[k]), np.abs(z32[k])                # [n, 元素, 维]
+            self.maxabs[off:off + dim] = np.maximum(self.maxabs[off:off + dim], a.reshape(-1, dim).max(0))
+            self.maxabs32[off:off + dim] = np.maximum(self.maxabs32[off:off + dim], a32.reshape(-1, dim).max(0))
+            off += dim
+            ex = [a32 > G3A_THR[0]] + [a > t for t in G3A_THR[1:]]
+            cnt.append(np.stack([e.sum(1) for e in ex]))           # [thr, n, 维]
+            anyk.append(np.stack([e.reshape(len(a), -1).any(1) for e in ex]))   # [thr, n]
+            nel += [ne] * dim
+        cnt = np.concatenate(cnt, axis=-1).astype(np.float64)       # [thr, n, D]
+        anyk = np.stack(anyk, axis=-1).astype(np.float64)           # [thr, n, 4]
+        nel = np.array(nel, dtype=np.float64)
+        num = np.einsum("mpn,tnd->mptd", M, cnt)
+        nany = np.einsum("mpn,tnk->mptk", M, anyk)
+        ms = M.sum(-1)                                              # [3, 7]
+        for c, wc in enumerate(w):
+            if wc:
+                self.num[c] += wc * num
+                self.num_any[c] += wc * nany
+                self.den[c] += wc * ms[:, :, None] * nel[None, None, :]
+                self.den_any[c] += wc * ms
+        self.frames += len(M[0, 0])
+        self.units += 1
+
+
+def g3a_obs_range(ds, nrm):
+    """观测归一化器的拟合范围 [lo, hi]（与 LinearNormalizer.fit 相同：训练集原片段逐维 min / max，float32；范围 < min_range 的维以中点为中心放宽到 min_range），
+    并核对它换算出的 scale、offset 与参照 checkpoint 的缓冲区逐位相同。→ ({键: (lo, hi) float32}, 核对结果)。"""
+    import torch
+    from cerebel.obs.libero_goal import MIN_RANGE
+    st = ds.stats()
+    out, ok = {}, {}
+    for k, dim, ne in G3A_OBS:
+        v = torch.as_tensor(st[k], dtype=torch.float32).reshape(-1, dim)
+        lo, hi = v.min(0).values, v.max(0).values
+        small = (hi - lo) < MIN_RANGE
+        mid = (lo + hi) / 2
+        lo, hi = torch.where(small, mid - MIN_RANGE / 2, lo), torch.where(small, mid + MIN_RANGE / 2, hi)
+        scale = 2.0 / (hi - lo)
+        offset = -1.0 - lo * scale
+        ok[k] = bool(torch.equal(scale, getattr(nrm, f"{k}_scale")) and torch.equal(offset, getattr(nrm, f"{k}_offset")))
+        out[k] = (lo.numpy(), hi.numpy())
+    return out, ok
+
+
+def g3a_obs_z(nrm, rng, obs72, cfg):
+    """[n, 72] → ({键: [n, 元素, 维]} 参照归一化器的 float32 仿射（策略看到的值）, 按拟合范围精确换算的 z = (2x − hi − lo) / (hi − lo)（float64））。"""
+    import torch
+    from cerebel.obs.libero_goal import split_obs
+    src = split_obs(obs72, cfg)
+    z32, z64 = {}, {}
+    for k, dim, ne in G3A_OBS:
+        x = np.ascontiguousarray(src[k])
+        z32[k] = nrm.normalize(k, torch.from_numpy(x)).numpy().reshape(len(obs72), ne, dim)
+        lo, hi = (a.astype(np.float64) for a in rng[k])
+        z64[k] = ((2 * x.astype(np.float64) - hi - lo) / (hi - lo)).reshape(len(obs72), ne, dim)
+    return z32, z64
+
+
+def g3a_units(cfg, ds, instructions):
+    """全部单元（原始 / 生成 × O / F / B，每个片段或变体一个）的元数据与观测：生成器，逐个产出
+    (来源, 类别, 片段下标, obs72, 被换物体下标或 None)。另返回片段表（原始 528 段 + 生成 1122 条：指令、帧数、K_F、K_B、阶段）。"""
+    import h5py
+    from cerebel.data.libero_goal import load_variants, variant_obs
+    from cerebel.obs.libero_goal import RAW_KEYS, build_obs
+    segs = []
+    for s in ds.segments:
+        segs.append({"source": "orig", "text": instructions[s["instr"]], "n": len(s["obs"]), "KF": 0, "KB": 0, "phase": None,
+                     "name": f"{s['task']}/{s['demo']}@{s['start']}"})
+    key = {(s["task"], s["demo"], s["start"]): k for k, s in enumerate(ds.segments)}
+    orig_var = {"F": [], "B": []}
+    check_lv = {}
+    with h5py.File(cfg.states_path, "r") as ext:
+        for cls, p in (("F", G3A_FIX_ORIG), ("B", G3A_OBJ_ORIG)):
+            chunks = []
+            with h5py.File(p, "r") as f:
+                for task in f:
+                    for demo in f[task]:
+                        for name, g in f[task][demo].items():
+                            k = key[(task, demo, int(g.attrs["start"]))]
+                            n = segs[k]["n"]
+                            for v in sorted(g, key=lambda x: int(x[1:])):
+                                o72 = variant_obs(ext[task][demo], ds.segments[k]["start"], n, **{kk: g[v][kk][()] for kk in g[v].keys()})
+                                orig_var[cls].append((k, o72, int(g[v].attrs["object_index"]) if cls == "B" else None))
+                                chunks.append(o72)
+                                segs[k]["K" + cls] += 1
+            ref, _ = load_variants(cfg, ds.segments, p, 2, 42)
+            check_lv[cls] = bool(np.array_equal(np.concatenate(chunks), ref) and np.concatenate(chunks).tobytes() == ref.tobytes())
+    gen = g3a_gen_demos()
+    base = len(segs)
+    fixf, objf, dual = h5py.File(G2F_H5, "r"), h5py.File(G2O_H5, "r"), h5py.File(G2D_H5, "r")
+    for x in gen:
+        g = dual["demos"][x["key"]]
+        KF = sum(len(fixf["demos"][x["key"]][j_]) for j_ in fixf["demos"][x["key"]]) if x["key"] in fixf["demos"] else 0
+        KB = sum(len(objf["demos"][x["key"]][o]) for o in objf["demos"][x["key"]]) if x["key"] in objf["demos"] else 0
+        segs.append({"source": "gen", "text": x["text"], "n": x["T"], "KF": KF, "KB": KB, "phase": g3a_phase_ids(g["segment_id"][()], g["is_interpolated"][()]),
+                     "name": x["key"], "boundary": x["boundary"]})
+
+    def it():
+        for k, s in enumerate(segs[:base]):
+            yield "orig", "O", k, ds.obs72[ds.seg_start[k]:ds.seg_start[k] + s["n"]], None
+        for cls in ("F", "B"):
+            for k, o72, m in orig_var[cls]:
+                yield "orig", cls, k, o72, m
+        for gi, x in enumerate(gen):
+            k = base + gi
+            g = dual["demos"][x["key"]]
+            raw = {kk: g[kk][()] for kk in RAW_KEYS}
+            yield "gen", "O", k, build_obs(raw), None
+            if x["key"] in fixf["demos"]:
+                for j_ in fixf["demos"][x["key"]]:
+                    for dn, v in fixf["demos"][x["key"]][j_].items():
+                        yield "gen", "F", k, build_obs({**raw, "site_pos": v["site_pos"][()], "fixture_qpos": v["fixture_qpos"][()]}), None
+            if x["key"] in objf["demos"]:
+                for o in objf["demos"][x["key"]]:
+                    for sn, v in objf["demos"][x["key"]][o].items():
+                        yield "gen", "B", k, build_obs({**raw, "obj_pos": v["obj_pos"][()], "obj_quat": v["obj_quat"][()]}), int(v.attrs["object_index"])
+    return segs, it, check_lv, (fixf, objf, dual)
+
+
+def g3a_weights(segs, expanded, b_on):
+    """每个片段每个窗口在某种期望暴露下的 (O, F 整类, B 整类)，生成侧不扩展时为 0。"""
+    from cerebel.demogen.exposure import class_split, source_scale
+    oi = [k for k, s in enumerate(segs) if s["source"] == "orig"]
+    gi = [k for k, s in enumerate(segs) if s["source"] == "gen"]
+    q = {t: G3A_Q for t in (I1, I7, I2)} if expanded else {}
+    so, sg = source_scale([segs[k]["n"] - 7 for k in oi], [segs[k]["text"] for k in oi], [segs[k]["n"] - 7 for k in gi], [segs[k]["text"] for k in gi], q)
+    s = np.zeros(len(segs))
+    s[oi], s[gi] = so, sg
+    KF = np.array([x["KF"] for x in segs])
+    KB = np.array([x["KB"] for x in segs])
+    return class_split(s, KF, KB, b_on), s
+
+
+def g3a_obs(cli):
+    """步 3：观测越界审计（现有观测归一化器，原值不截断）。"""
+    path = g3a_open("obs")
+    t0 = time_now()
+    ck, a, cfg, ds, instructions = g3a_dataset("eef_delta", with_aug=False)
+    nrm = g3a_ref_normalizer(ck)
+    orng, range_ok = g3a_obs_range(ds, nrm)
+    segs, it, check_lv, files = g3a_units(cfg, ds, instructions)
+    W = {c: g3a_weights(segs, *v)[0] for c, v in G3A_EXPO.items()}
+    accs, mcache, swapped = {}, {}, {"orig": [0.0, 0.0], "gen": [0.0, 0.0]}
+    for src, cls, k, o72, m in it():
+        s = segs[k]
+        mk = (s["n"], None) if s["phase"] is None else (s["name"],)
+        if mk not in mcache:
+            mcache[mk] = g3a_mult(s["n"], cfg, s["phase"])
+            if s["phase"] is not None and len(mcache) > 4000:
+                mcache.clear()
+        M = mcache[mk]
+        z = g3a_obs_z(nrm, orng, o72, cfg)
+        ci = {"O": 0, "F": 1, "B": 2}[cls]
+        K = {"O": 1, "F": max(s["KF"], 1), "B": max(s["KB"], 1)}[cls]
+        w = np.array([W[c][ci][k] / K for c in G3A_EXPO])
+        accs.setdefault((src, cls), G3AObsAcc()).add(z, M, w)
+        if m is not None:                                           # 被换物体的最大 |z|（精确换算；位置 3 维、全部 9 维）
+            zz = np.abs(z[1]["objects"][:, m])
+            swapped[src][0] = max(swapped[src][0], float(zz[:, :3].max()))
+            swapped[src][1] = max(swapped[src][1], float(zz.max()))
+    for f_ in files:
+        f_.close()
+    names = [f"{k}[{j}]" for k, dim, _ in G3A_OBS for j in range(dim)]
+    res = {"dims": names, "thresholds": list(G3A_THR), "threshold_labels": list(G3A_THR_LABEL), "phases": list(G3A_PHASES), "measures": list(G3A_MEAS), "exposures": list(G3A_EXPO),
+           "range": {k: [v[0].tolist(), v[1].tolist()] for k, v in orng.items()}, "range_reproduces_buffers": range_ok,
+           "load_variants_equal": check_lv, "swapped_max_absz": {k: {"pos": v[0], "all9": v[1]} for k, v in swapped.items()}, "pools": {}}
+    for (src, cls), A in sorted(accs.items()):
+        with np.errstate(invalid="ignore", divide="ignore"):
+            res["pools"][f"{src}|{cls}"] = {"units": A.units, "frames": A.frames, "maxabs": A.maxabs.tolist(), "maxabs32": A.maxabs32.tolist(),
+                                            "num": A.num.tolist(), "den": A.den.tolist(), "num_any": A.num_any.tolist(), "den_any": A.den_any.tolist()}
+    exp = {"range_reproduces_buffers": {k: True for k, _, _ in G3A_OBS}, "load_variants_equal": {"F": True, "B": True}, "swapped_old": 2.802, "swapped_new": 2.870}
+    got = {"range_reproduces_buffers": range_ok, "load_variants_equal": check_lv, "swapped_old": round(swapped["orig"][1], 3), "swapped_new": round(swapped["gen"][1], 3)}   # 全部 9 维，保留 3 位小数
+    res["check"] = {"expect": exp, "got": got}
+    res["ok"] = got == exp
+    g3a_finish(path, res, f"观测审计的交叉核对不符（{got} 对 {exp}），停下", t0)
+
+
+def g3a_exposure(cli):
+    """步 4：6 个配置的期望暴露（理论值）：按指令、来源、类别、运动阶段的原始帧数占比、有效窗口占比、期望训练占比；回退率；生成窗口的全局占比。"""
+    import h5py
+    from cerebel.demogen.exposure import missing_rate
+    path = g3a_open("exposure")
+    t0 = time_now()
+    ck, a, cfg, ds, instructions = g3a_dataset("eef_delta", with_aug=False)
+    segs = [{"source": "orig", "text": instructions[s["instr"]], "n": len(s["obs"]), "KF": 0, "KB": 0, "phase": None,
+             "name": f"{s['task']}/{s['demo']}@{s['start']}"} for s in ds.segments]
+    key = {(s["task"], s["demo"], s["start"]): k for k, s in enumerate(ds.segments)}
+    for cls, p in (("F", G3A_FIX_ORIG), ("B", G3A_OBJ_ORIG)):
+        with h5py.File(p, "r") as f:
+            for task in f:
+                for demo in f[task]:
+                    for g in f[task][demo].values():
+                        segs[key[(task, demo, int(g.attrs["start"]))]]["K" + cls] += len(g)
+    gen = g3a_gen_demos()
+    with h5py.File(G2F_H5, "r") as ff, h5py.File(G2O_H5, "r") as fo, h5py.File(G2D_H5, "r") as fd:
+        for x in gen:
+            KF = sum(len(ff["demos"][x["key"]][j_]) for j_ in ff["demos"][x["key"]]) if x["key"] in ff["demos"] else 0
+            KB = sum(len(fo["demos"][x["key"]][o]) for o in fo["demos"][x["key"]]) if x["key"] in fo["demos"] else 0
+            g = fd["demos"][x["key"]]
+            segs.append({"source": "gen", "text": x["text"], "n": x["T"], "KF": KF, "KB": KB, "name": x["key"],
+                         "phase": g3a_phase_ids(g["segment_id"][()], g["is_interpolated"][()])})
+    win = np.array([s["n"] - 7 for s in segs], dtype=np.float64)
+    draws = float(win[[k for k, s in enumerate(segs) if s["source"] == "orig"]].sum())
+    orig_missing = [(s["name"], s["text"], int(s["n"] - 7)) for s in segs if s["source"] == "orig" and (s["KF"] == 0 or s["KB"] == 0)]
+    gen_missing = [(s["name"], int(s["n"] - 7)) for s in segs if s["source"] == "gen" and (s["KF"] == 0 or s["KB"] == 0)]
+    W_by = {t: float(sum(s["n"] - 7 for s in segs if s["source"] == "orig" and s["text"] == t)) for t in (I1, I7, I2)}
+    G_by = {t: float(sum(s["n"] - 7 for s in segs if s["source"] == "gen" and s["text"] == t)) for t in (I1, I7, I2)}
+    res = {"draws_per_epoch": draws, "orig_missing": orig_missing, "gen_missing": gen_missing, "W": {SHORT[t]: v for t, v in W_by.items()},
+           "G": {SHORT[t]: v for t, v in G_by.items()}, "configs": {}}
+    for c, (space, expanded, b_on) in G3A_CONFIGS.items():
+        (o, f, b), s = g3a_weights(segs, expanded, b_on)
+        en = {"O": True, "F": True, "B": b_on}
+        rows, tot_f, tot_w = {}, 0.0, 0.0
+        ph = {"frames": np.zeros(len(G3A_PHASES)), "windows": np.zeros(len(G3A_PHASES)), "expected": np.zeros(len(G3A_PHASES))}
+        for k, sg in enumerate(segs):
+            if sg["source"] == "gen" and not expanded:
+                continue
+            for cls, wv, K in (("O", o, 1), ("F", f, sg["KF"]), ("B", b, sg["KB"])):
+                if not en[cls]:
+                    continue
+                nunits = 1 if cls == "O" else K
+                fr, wi, ex = sg["n"] * nunits, win[k] * nunits, wv[k] * win[k]
+                r = rows.setdefault(f"{SHORT.get(sg['text'], '#' + str(instructions.index(sg['text'])))}|{sg['source']}|{cls}", [0.0, 0.0, 0.0])
+                r[0] += fr
+                r[1] += wi
+                r[2] += ex
+                tot_f += fr
+                tot_w += wi
+                # 运动阶段：帧按自己的阶段；窗口与期望按窗口起点的阶段
+                if sg["phase"] is None:
+                    ph["frames"][-1] += fr
+                    ph["windows"][-1] += wi
+                    ph["expected"][-1] += ex
+                else:
+                    ph["frames"] += nunits * np.bincount(sg["phase"], minlength=len(G3A_PHASES))
+                    wph = np.bincount(sg["phase"][:sg["n"] - 7], minlength=len(G3A_PHASES))
+                    ph["windows"] += nunits * wph
+                    ph["expected"] += wv[k] * wph
+        tot_e = sum(r[2] for r in rows.values())
+        cls_share = {cls: sum(r[2] for kk, r in rows.items() if kk.endswith("|" + cls)) / tot_e for cls in ("O", "F", "B")}
+        req = {cls: float(sum(s[k] * win[k] * (segs[k]["K" + cls] == 0) for k in range(len(segs))) / draws) for cls in ("F", "B")}   # 不扩展时生成侧 s = 0
+        res["configs"][c] = {"action": space, "expanded": expanded, "b_on": b_on,
+                             "rows": {kk: {"frames": r[0] / tot_f, "windows": r[1] / tot_w, "expected": r[2] / tot_e, "n_frames": r[0], "n_windows": r[1],
+                                           "expected_draws": r[2]} for kk, r in rows.items()},
+                             "phase": {kk: (v / v.sum()).tolist() for kk, v in ph.items()}, "phase_counts": {kk: v.tolist() for kk, v in ph.items()},
+                             "expected_total": tot_e, "class_share": cls_share, "missing_given_request": req,
+                             "gen_share": sum(r[2] for kk, r in rows.items() if "|gen|" in kk) / tot_e,
+                             "missing_rate_fn": missing_rate(s, win, [x["KF"] for x in segs], [x["KB"] for x in segs], draws, "F")}
+    formula_exp = (94 * 0.5 + 82 + 4831 * 0.5 * 325 / 39380) / 57497
+    formula_orig = (94 + 82) / 57497
+    w3 = sum(W_by.values())
+    res["formula"] = {"missing_expanded": formula_exp, "missing_orig": formula_orig, "orig_share_3instr": w3 / draws, "gen_share_expected": 0.5 * w3 / draws}
+    cf = res["configs"]
+    exp = {"orig_missing": [["put_the_wine_bottle_on_top_of_the_cabinet/demo_22@0", 94], ["put_the_bowl_on_the_plate/demo_49@0", 82]],
+           "gen_missing_windows": 325, "gen_missing_n": 3, "W_#2": 4831.0, "G_#2": 39380.0, "draws": 57497.0,
+           "missing_expanded": True, "missing_orig": True, "gen_share": True, "totals": True}
+    got = {"orig_missing": sorted([[nm, w_] for nm, _, w_ in orig_missing], key=lambda r: -r[1]), "gen_missing_windows": sum(w_ for _, w_ in gen_missing),
+           "gen_missing_n": len(gen_missing), "W_#2": W_by[I2], "G_#2": G_by[I2], "draws": draws,
+           "missing_expanded": all(abs(cf[c]["missing_given_request"][cls] - formula_exp) < 1e-12 for c in ("C3", "C4", "C6") for cls in ("F",))
+           and abs(cf["C4"]["missing_given_request"]["B"] - formula_exp) < 1e-12,
+           "missing_orig": all(abs(cf[c]["missing_given_request"]["F"] - formula_orig) < 1e-12 for c in ("C1", "C2", "C5")),
+           "gen_share": all(abs(cf[c]["gen_share"] - res["formula"]["gen_share_expected"]) < 1e-12 for c in ("C3", "C4", "C6")),
+           "totals": all(abs(cf[c]["expected_total"] - draws) < 1e-6 for c in cf)}
+    res["check"] = {"expect": exp, "got": got}
+    res["ok"] = got == exp
+    g3a_finish(path, res, f"期望暴露与预期不符（{ {k: (got[k], exp[k]) for k in exp if got[k] != exp[k]} }），停下", t0)
+
+
+def g3a_r2(cli):
+    """步 5：R² 四层（G1 的定义），(d) 层用 exposure.py 的理论权重；与 G1 results.json 比较。"""
+    from cerebel.demogen import stats as S
+    from cerebel.demogen.exposure import source_scale
+    from cerebel.demogen.sources import load_sources
+    path = g3a_open("r2")
+    t0 = time_now()
+    g1 = json.load(open(G1_DIR / "results.json"))
+    srcs = g1_sources()
+    src_of = {(s["task"], s["demo"]): s for s in srcs}
+    orig_all, _, _ = load_sources()
+    com = [r for r in g1["rows"] if r["category"] == G1_COMMON]
+    res = {"r2": {}}
+    texts = (I1, I7, I2)
+    for t in texts:
+        oa = [x for x in orig_all if x["text"] == t]
+        ob = [x for x in oa if (x["task"], x["demo"]) in src_of]
+        ct = [r for r in com if r["text"] == t]
+        xa, ea = 1000 * np.array([x["x0"] for x in oa]), 1000 * np.array([x["e_tc"] for x in oa])
+        xb, eb = 1000 * np.array([x["x0"] for x in ob]), 1000 * np.array([x["e_tc"] for x in ob])
+        xc, ec, wc = [], [], []
+        for r in ct:
+            z = np.load(G1_DIR / "npz" / "common" / f"{r['task']}__{r['demo']}__{r['attempt']:02d}.npz")
+            s = src_of[(r["task"], r["demo"])]
+            xc.append(1000 * z["obj0_new"][:2])
+            ec.append(1000 * z["eef_target"][s["t_c"], :2])
+            wc.append(s["T"] - 7)
+        xc, ec, wc = np.array(xc), np.array(ec), np.array(wc, dtype=np.float64)
+        wa = np.array([x["T"] - 7 for x in oa], dtype=np.float64)
+        so, sg = source_scale(wa, [t] * len(oa), wc, [t] * len(ct), {t: G3A_Q})   # 每个窗口的理论期望暴露（这条指令内；F、B 不改变 x 与 e）
+        w_theory = np.r_[so * wa, sg * wc]
+        rd = S.axis_regression_weighted(np.r_[xa, xc], np.r_[ea, ec], w_theory)
+        w_g1 = np.r_[(1 - G3A_Q) * wa / wa.sum(), G3A_Q * wc / wc.sum()]
+        rd_g1 = S.axis_regression_weighted(np.r_[xa, xc], np.r_[ea, ec], w_g1)
+        ra, rb, rc = S.axis_regression(xa, ea), S.axis_regression(xb, eb), S.axis_regression(xc, ec)
+        ref = g1["r2"][SHORT[t]]
+        res["r2"][SHORT[t]] = {"n": [len(oa), len(ob), len(ct)], "a": ra["r2"].tolist(), "b": rb["r2"].tolist(), "c": rc["r2"].tolist(), "d": rd["r2"].tolist(),
+                               "d_g1_formula": rd_g1["r2"].tolist(), "bitwise_d_g1_formula": rd_g1["r2"].tolist() == ref["d"],
+                               "g1": {k: ref[k] for k in ("a", "b", "c", "d")},
+                               "maxdiff_vs_g1": max(abs(u - v) for L_ in ("a", "b", "c", "d") for u, v in zip(
+                                   {"a": ra, "b": rb, "c": rc, "d": rd}[L_]["r2"].tolist(), ref[L_])),
+                               "bitwise_d": rd["r2"].tolist() == ref["d"], "bitwise_abc": [ra["r2"].tolist() == ref["a"], rb["r2"].tolist() == ref["b"],
+                                                                                         rc["r2"].tolist() == ref["c"]],
+                               "theory_side_share": [float((so * wa).sum() / w_theory.sum()), float((sg * wc).sum() / w_theory.sum())],
+                               "gate": list(G1_R2_GATE[t]), "ok": [bool(rd["r2"][j] >= G1_R2_GATE[t][j]) for j in range(2)]}
+    got = {k: v["maxdiff_vs_g1"] <= 1e-12 for k, v in res["r2"].items()}
+    res["check"] = {"expect": {k: True for k in got}, "got": got, "d_rounded": {k: [round(x, 3) for x in v["d"]] for k, v in res["r2"].items()}}
+    res["ok"] = all(got.values()) and res["check"]["d_rounded"] == {"#1": [0.539, 0.895], "#7": [0.73, 0.787], "#2": [0.62, 0.902]}
+    g3a_finish(path, res, "R² 与 G1 不同，停下", t0)
+
+
+def cmd_g3a(args):
+    step = args.step
+    fn = {"start": g3a_start, "action": g3a_action, "obs": g3a_obs, "exposure": g3a_exposure, "r2": g3a_r2, "report": g3a_report}.get(step)
+    if fn is None:
+        raise SystemExit("g3a 要给 --step start|action|obs|exposure|r2|report")
+    return fn(args)
+
+
+def g3a_report(cli):
+    """报告：合并各步的 JSON → runs/demogen/g3a/report.md、results.json（只描述）。"""
+    for s in G3A_STEPS:
+        p = G3A_DIR / f"{s}.json"
+        if not p.exists() or not json.load(open(p))["ok"]:
+            raise SystemExit(f"步骤 {s} 没有通过，不出报告")
+    if (G3A_DIR / "report.md").exists():
+        raise SystemExit("报告已存在，不覆盖")
+    J = {s: json.load(open(G3A_DIR / f"{s}.json")) for s in G3A_STEPS}
+    st, ac, ob, ex, r2 = (J[s] for s in G3A_STEPS)
+    pct = lambda v: f"{100 * v:.2f}%"
+    L = ["# 示教生成 v2 · G3a 量程与期望暴露审计\n",
+         "设计见 docs/demogen/g3.md（开跑前提交）。只计算、核对、报告：不改训练用的归一化器，不实现采样器，不改训练入口的默认行为，不训练。"
+         "\"理论期望\"指按 plan.md 的采样规则算出的期望值；\"实抽\"（每轮洗牌、丢尾 25 个后的实际抽样）留给 G3b。\n",
+         "## 1. 起点核对\n"]
+    for sp in ("eef_delta", "eef_target"):
+        n = st["normalizers"][sp]
+        w = st["windows"][sp]
+        L.append(f"- {sp}（{n['checkpoint']}，object_names {n['object_names']}，aug {n['aug']}）：按 train_libero.py 的调用重新拟合，10 个缓冲区与 checkpoint 的 policy、ema 两份"
+                 f"逐位相同 {n['equal']}（比较 {n['compared']} 项）；放宽的维度 {n['widened']}；训练窗口 {w['train']}（按窗口规则 {w['by_rule']}，片段 {w['segments']}），"
+                 f"每个 epoch {w['steps']} 步 × {w['batch']} = {w['used']}，丢尾 {w['dropped']}。")
+    g = st["windows"]["generated"]
+    L.append(f"- 两个 checkpoint 的观测缓冲区相同 {st['obs_buffers_same']}。生成窗口（{g['demos']} 条，T − 7）：#1 {g['#1']}、#7 {g['#7']}、#2 {g['#2']}，合计 {g['total']}。")
+    L.append("\n## 2. 动作量程\n")
+    d = ac["delta"]
+    L.append(f"**增量（7 维）**：原始训练标签 {d['orig_frames']} 帧，生成训练标签 {ac['n_generated_frames']} 帧（g2_dual {ac['n_generated_demos']} 条的全部 T 帧）。\n")
+    L.append("| 维 | 原始 min | 原始 max | 生成 min | 生成 max | 越界 + / −（float32） | 越界 + / −（float64） | 原归一化后 |z| > 1 | 候选 min | 候选 max |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|")
+    nm = ("x", "y", "z", "rx", "ry", "rz", "夹爪")
+    for k in range(7):
+        L.append(f"| {nm[k]} | {d['orig_lo'][k]:.5f} | {d['orig_hi'][k]:.5f} | {d['gen_min'][k]:.5f} | {d['gen_max'][k]:.5f} | "
+                 f"{d['exceed_float32']['pos'][k]} / {d['exceed_float32']['neg'][k]} | {d['exceed_float64']['pos'][k]} / {d['exceed_float64']['neg'][k]} | "
+                 f"{d['z_gen_over1']['per_dim'][k]} | {d['candidate']['data_lo'][k]:.5f} | {d['candidate']['data_hi'][k]:.5f} |")
+    L.append(f"\n- 越界的不同帧：float32 口径 {d['exceed_float32']['frames']} / {ac['n_generated_frames']}，float64 口径 {d['exceed_float64']['frames']}（两种比法逐维相同 "
+             f"{ac['check']['delta_float64_same_as_float32']}）；按原归一化器换算后 |z| > 1 的不同帧 {d['z_gen_over1']['frames']}。")
+    L.append("- 平移 max|a|：" + " / ".join(f"{v:.4f}" for v in d["gen_absmax"][:3]) + f"；x 负端 {d['gen_min'][0]:.5f}；旋转第 2 维（ry）原上界 {d['orig_hi'][4]:.5f}，生成最大 {d['gen_max'][4]:.5f}。")
+    ro = d["roundoff_orig"]
+    L.append(f"- float32 仿射往返误差（与数值范围分开）：原始训练标签在自己的归一化器下 |z| 最大超出 1 的量 {ro['max_absz_minus_1']:.3g}（超出 1 的值 {ro['n_over1']} 个），"
+             f"反归一化回来的最大误差 {ro['roundtrip_max_err']:.3g}。")
+    c = d["candidate"]
+    L.append("- 按规则出现越界 → 候选为原始 + 生成训练标签共同拟合（LinearNormalizer.fit，常数规则，放宽 " + str(c["widened"]) + " 维）；原始示教与扩展两组共用。"
+             "候选的仿射端点 (±1 − offset) / scale：" + "；".join(f"{nm[k]} [{c['affine_lo'][k]:.6f}, {c['affine_hi'][k]:.6f}]" for k in range(7))
+             + f"。平移维的数据端点都在 ±1 以内 {d['translation_within_1']}。只报告候选，不写进训练。")
+    L.append("- 增量不另设独立于训练集的评估范围：整条轨迹平移不改变相邻位姿差，现有评估设计也没有另外规定单步幅度。但闭环纠偏可能需要更大的单步，"
+             "这里的覆盖检查不能保证闭环时的需求全部覆盖。")
+    e = ac["eef_target"]
+    L.append(f"\n**EefTarget（10 维）**：原始训练标签 {e['orig_frames']} 帧。越界按训练实际用的 float32 口径（生成标签转成 float32 后对照原始训练标签的 min / max）。\n")
+    L.append("| 维 | 原始 min | 原始 max | 生成 min（float32） | 生成 max（float32） | 越界 + / − | 原归一化后生成的最大 |z| | 原始自身的最大 |z| |")
+    L.append("|---|---|---|---|---|---|---|---|")
+    en = ("x", "y", "z", "r1", "r2", "r3", "r4", "r5", "r6", "夹爪")
+    for k in range(10):
+        L.append(f"| {en[k]} | {e['orig_lo'][k]:.8f} | {e['orig_hi'][k]:.8f} | {e['gen_min32'][k]:.8f} | {e['gen_max32'][k]:.8f} | "
+                 f"{e['exceed_float32']['pos'][k]} / {e['exceed_float32']['neg'][k]} | {e['z_gen_max_absz'][k]:.6f} | {e['z_orig_max_absz'][k]:.6f} |")
+    L.append(f"\n- 越界的不同帧 {e['exceed_float32']['frames']}（float64 口径 {e['exceed_float64']['frames']}）。z 上界：原始 {e['z_hi_orig32']!r}，生成 {e['z_hi_gen32']!r}，"
+             f"float32 下相等 {e['z_hi_equal_float32']}。旋转 6D 与夹爪维度也在原范围内（见表）。")
+    px = e["proxy"]
+    L.append(f"- 评估代理：#1、#7、#2 原始训练片段 {px['segments']} 个、{px['frames']} 帧的末端目标位置到原始范围 x、y 四条边的最小距离："
+             + "，".join(f"{k} {v:.2f}" for k, v in px["min_dist_mm"].items()) + f" 毫米；最小 {px['min_mm']:.2f} 毫米（{px['min_side']}），"
+             f"水平任意方向平移 5 厘米后还剩 {px['after_5cm_mm']:.2f} 毫米 → 覆盖 {px['covered']}。z、旋转、夹爪不变，就是原始训练标签本身。")
+    L.append(f"- 结论（按 plan.md 的预设规则）：增量 → {ac['conclusion']['eef_delta']}；EefTarget → {ac['conclusion']['eef_target']}。"
+             "**增量共同拟合、EefTarget 沿用，这种不对称是 plan.md 预设规则在数据上的结果，不是选择。**")
+    # ---------------- 观测 ----------------
+    L.append("\n## 3. 观测越界（现有观测归一化器；原值不截断）\n")
+    dims = ob["dims"]
+    pools = ob["pools"]
+    pname = {"orig|O": "原始 O", "orig|F": "原始 F", "orig|B": "原始 B", "gen|O": "生成 O", "gen|F": "生成 F", "gen|B": "生成 B"}
+    order = ["orig|O", "orig|F", "orig|B", "gen|O", "gen|F", "gen|B"]
+    L.append("**逐维最大 |z|**（不加权，全部帧；set 模态的元素摊平）。|z| 按拟合范围 [lo, hi] 精确换算（float64）：z = (2x − hi − lo) / (hi − lo)，"
+             f"这个范围换算出的 scale、offset 与参照缓冲区逐位相同 {ob['range_reproduces_buffers']}。策略实际看到的是 float32 仿射的值，范围端点上会多出几个 ulp，单列。\n")
+    L.append("| 来源 × 类别 | 单元数 | 帧数 | 越出拟合范围的维（最大 |z|） | 范围内、float32 仿射后 > 1 的维（float32 的最大 |z|） |")
+    L.append("|---|---|---|---|---|")
+    for pk in order:
+        P_ = pools[pk]
+        big = [f"{dims[i]} {v:.3f}" for i, v in enumerate(P_["maxabs"]) if v > 1]
+        rnd = [f"{dims[i]} {P_['maxabs32'][i]:.7f}" for i, v in enumerate(P_["maxabs"]) if v <= 1 < P_["maxabs32"][i]]
+        L.append(f"| {pname[pk]} | {P_['units']} | {P_['frames']} | " + ("；".join(big) or "—") + " | " + ("；".join(rnd) or "—") + " |")
+    sw = ob["swapped_max_absz"]
+    L.append(f"\n- 交叉核对：被换物体（B 变体里被换的那个）在现有归一化器下的最大 |z|：旧 B {sw['orig']['all9']:.4f}（位置 {sw['orig']['pos']:.4f}），"
+             f"新 B {sw['gen']['all9']:.4f}（位置 {sw['gen']['pos']:.4f}）。原始 F、B 的观测与 load_variants 逐位相同 {ob['load_variants_equal']}。")
+    L.append("- S1 投放框不是观测归一化器，这里没有拿它当范围。")
+    ci = ob["exposures"].index("C4")
+    mods = [k for k, _, _ in G3A_OBS]
+    L.append("\n**按期望暴露加权的尾部比例**（C4 的期望暴露：扩展、F、B 都开；每个模态\"任一维、任一元素超出\"的样本槽占比；> 1 / > 1.5 / > 2，按拟合范围精确换算；"
+             "括号里是 float32 仿射后 > 1，含端点上的舍入）\n")
+    L.append("| 来源 × 类别 | 口径 | " + " | ".join(mods) + " |")
+    L.append("|---|---|" + "---|" * len(mods))
+    for pk in order:
+        P_ = pools[pk]
+        for mi, mname in enumerate(G3A_MEAS):
+            num = np.array(P_["num_any"])[ci, mi].sum(0)            # [thr, 4]（各阶段合计）
+            den = np.array(P_["den_any"])[ci, mi].sum()
+            if den == 0:
+                continue
+            L.append(f"| {pname[pk]} | {mname} | " + " | ".join(" / ".join(pct(num[t, kk] / den) for t in (1, 2, 3)) + f"（{pct(num[0, kk] / den)}）"
+                                                               for kk in range(len(mods))) + " |")
+    L.append("\n**逐维**（C4 的期望暴露，观测槽口径，> 1 / > 1.5 / > 2；set 模态按元素计；只列有非零的维）\n")
+    L.append("| 维 | " + " | ".join(pname[pk] for pk in order) + " |")
+    L.append("|---|" + "---|" * len(order))
+    for i, dn in enumerate(dims):
+        cells, nz = [], False
+        for pk in order:
+            num = np.array(pools[pk]["num"])[ci, 1, :, :, i].sum(0)
+            den = np.array(pools[pk]["den"])[ci, 1, :, i].sum()
+            v = num / den if den else np.zeros(len(G3A_THR))
+            nz = nz or bool(v[1] > 0)
+            cells.append(" / ".join(pct(v[t]) for t in (1, 2, 3)))
+        if nz:
+            L.append(f"| {dn} | " + " | ".join(cells) + " |")
+    L.append("\n- 维的名字：objects[0..2] 位置 x、y、z，objects[3..8] 6D 朝向；sites[0..2] 位置；fixture 上 / 中 / 下抽屉、旋钮；proprio[0..2] 末端位置，[3..8] 6D，[9..10] 夹爪。")
+    L.append("\n**各配置合计**（全部来源 × 类别按期望暴露合在一起；观测槽口径；任一维超出 1 / 1.5 / 2 的比例；C5 同 C2、C6 同 C4）\n")
+    L.append("| 期望暴露 | " + " | ".join(mods) + " |")
+    L.append("|---|" + "---|" * len(mods))
+    for c_ in ob["exposures"]:
+        cj = ob["exposures"].index(c_)
+        num = sum(np.array(pools[pk]["num_any"])[cj, 1].sum(0) for pk in order)
+        den = sum(np.array(pools[pk]["den_any"])[cj, 1].sum() for pk in order)
+        L.append(f"| {c_} | " + " | ".join(" / ".join(pct(num[t, kk] / den) for t in (1, 2, 3)) for kk in range(len(mods))) + " |")
+    L.append("\n**运动阶段分层**（C4 的期望暴露，观测槽口径，生成 O / F / B 合在一起；原始片段没有阶段标注，单列；任一维超出 1 / 1.5 / 2）\n")
+    L.append("| 阶段 | 期望占比（观测槽） | " + " | ".join(mods) + " |")
+    L.append("|---|---|" + "---|" * len(mods))
+    tot_den = sum(np.array(pools[pk]["den_any"])[ci, 1].sum() for pk in order)
+    for p_i, p_n in enumerate(G3A_PHASES):
+        sel = [pk for pk in order if (pk.startswith("gen") if p_i < 6 else pk.startswith("orig"))]
+        num = sum(np.array(pools[pk]["num_any"])[ci, 1, p_i] for pk in sel)
+        den = sum(np.array(pools[pk]["den_any"])[ci, 1, p_i] for pk in sel)
+        if den == 0:
+            continue
+        L.append(f"| {p_n if p_i < 6 else '原始（无阶段标注）'} | {pct(den / tot_den)} | " + " | ".join(" / ".join(pct(num[t, kk] / den) for t in (1, 2, 3))
+                                                                                                  for kk in range(len(mods))) + " |")
+    L.append("\n- 逐维、逐阶段、三种口径、四种期望暴露的全部数字在 results.json（obs.pools 的 num / den，维度顺序见 dims）。")
+    # ---------------- 期望暴露 ----------------
+    L.append("\n## 4. 期望暴露（理论值）\n")
+    fm = ex["formula"]
+    L.append(f"- 每个 epoch 的抽取次数 {ex['draws_per_epoch']:.0f}。原始里缺 F、B 的片段：" + "、".join(f"{a_}（{w_} 个窗口）" for a_, _, w_ in ex["orig_missing"])
+             + f"；生成里缺两类的：{len(ex['gen_missing'])} 条终态边界示教，{sum(w_ for _, w_ in ex['gen_missing'])} 个窗口。")
+    L.append(f"- 请求某个启用类别时的理论缺失率：扩展 {pct(ex['configs']['C4']['missing_given_request']['F'])}（公式 {pct(fm['missing_expanded'])}），"
+             f"不扩展 {pct(ex['configs']['C2']['missing_given_request']['F'])}（公式 {pct(fm['missing_orig'])}）。")
+    L.append(f"- #1、#7、#2 占原始训练窗口 {pct(fm['orig_share_3instr'])}；扩展时生成窗口的理论全局占比 {pct(ex['configs']['C4']['gen_share'])}（{pct(fm['gen_share_expected'])}）。")
+    L.append("\n| 配置 | 动作 | 扩展 | B | O / F / B 的理论期望占比 | 生成窗口占比 | 缺失率（请求 F 时） |")
+    L.append("|---|---|---|---|---|---|---|")
+    for c_, v in ex["configs"].items():
+        L.append(f"| {c_} | {v['action']} | {'是' if v['expanded'] else '否'} | {'开' if v['b_on'] else '关'} | "
+                 + " / ".join(pct(v["class_share"][k]) for k in ("O", "F", "B")) + f" | {pct(v['gen_share'])} | {pct(v['missing_given_request']['F'])} |")
+    for c_ in ("C2", "C4"):
+        v = ex["configs"][c_]
+        L.append(f"\n**{c_}（{'扩展' if v['expanded'] else '原始示教'}，B {'开' if v['b_on'] else '关'}）按指令 × 来源 × 类别**：原始帧数占比 / 有效窗口占比 / 理论期望占比"
+                 f"（{'C6 与之相同' if c_ == 'C4' else 'C5 与之相同'}；其余配置见 results.json）\n")
+        L.append("| 指令 | 来源 | O | F | B |")
+        L.append("|---|---|---|---|---|")
+        keys = sorted({kk.rsplit("|", 1)[0] for kk in v["rows"]}, key=lambda s_: (int(s_.split("|")[0][1:]) if s_.split("|")[0][1:].isdigit() else 99, s_))
+        for kk in keys:
+            cells = []
+            for cls in ("O", "F", "B"):
+                r = v["rows"].get(f"{kk}|{cls}")
+                cells.append("—" if r is None else f"{pct(r['frames'])} / {pct(r['windows'])} / {pct(r['expected'])}")
+            a_, s_ = kk.split("|")
+            L.append(f"| {a_} | {'原始' if s_ == 'orig' else '生成'} | " + " | ".join(cells) + " |")
+    L.append("\n**运动阶段**（原始帧数占比 / 有效窗口占比 / 理论期望占比；窗口按起点帧的阶段）\n")
+    L.append("| 配置 | " + " | ".join(G3A_PHASES[:6]) + " | 原始（无标注） |")
+    L.append("|---|" + "---|" * 7)
+    for c_, v in ex["configs"].items():
+        L.append(f"| {c_} | " + " | ".join(" / ".join(pct(v["phase"][kk][p_]) for kk in ("frames", "windows", "expected")) for p_ in range(7)) + " |")
+    # ---------------- R² ----------------
+    L.append("\n## 5. R²（G1 的定义；(d) 层用理论期望暴露加权）\n")
+    L.append("| 指令 | 轴 | (a) 原始训练示教 | (b) P3 筛选后的来源 | (c) G1 共同合格 | (d) 理论权重 | G1 报告的 (d) | 门槛 | 达到 |")
+    L.append("|---|---|---|---|---|---|---|---|---|")
+    for t in (I1, I7, I2):
+        v = r2["r2"][SHORT[t]]
+        for j, ax in enumerate("XY"):
+            L.append(f"| {SHORT[t]} | {ax} | {v['a'][j]:.3f}（n {v['n'][0]}） | {v['b'][j]:.3f}（n {v['n'][1]}） | {v['c'][j]:.3f}（n {v['n'][2]}） | {v['d'][j]:.3f} | "
+                     f"{v['g1']['d'][j]:.3f} | {v['gate'][j]} | {'是' if v['ok'][j] else '**否**'} |")
+    L.append("\n- 与 G1 results.json 的最大差：" + "，".join(f"{k} {v['maxdiff_vs_g1']:.1e}" for k, v in r2["r2"].items())
+             + "；(d) 逐位相同：" + "，".join(f"{k} {v['bitwise_d']}" for k, v in r2["r2"].items())
+             + "；(a)(b)(c) 逐位相同：" + "，".join(f"{k} {all(v['bitwise_abc'])}" for k, v in r2["r2"].items())
+             + "；用 G1 自己的权重写法（两侧先各自归一化）时 (d) 逐位相同：" + "，".join(f"{k} {v['bitwise_d_g1_formula']}" for k, v in r2["r2"].items())
+             + "。理论权重写法与 G1 写法只差浮点运算顺序。")
+    L.append("- 理论权重下两侧的份额（原始 / 生成）：" + "，".join(f"{k} {v['theory_side_share'][0]:.4f} / {v['theory_side_share'][1]:.4f}" for k, v in r2["r2"].items())
+             + "。F、B 不改变 x 与 e，按示教合计。")
+    L.append("- #1 X 未达门槛（0.539 < 0.579），按 G1 的条件式预登记：#1 不触发\"已充分扩展仍不能稳定获得跟随\"的判据，不改 q。")
+    L.append("\n## 6. 成本\n")
+    L.append("- 墙钟：" + "，".join(f"{s} {J[s].get('seconds', 0):.0f} 秒" for s in G3A_STEPS) + "。")
+    L.append("\n口径：只描述；不设新门；不改训练行为。")
+    data = {s: J[s] for s in G3A_STEPS}
+    write(G3A_DIR, L, data)
+
+
 def cmd_g1(args):
     step = args.step
     if step == "requests":
@@ -8325,7 +9108,7 @@ def cmd_p25(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4", "p4b", "g1", "g2a", "g2b", "g0c", "g2d", "g2f", "g2o"))
+    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4", "p4b", "g1", "g2a", "g2b", "g0c", "g2d", "g2f", "g2o", "g3a"))
     ap.add_argument("--force", action="store_true")                 # 覆盖已有报告（只在核对代码时用）
     ap.add_argument("--group", default=None)                        # p25：A / B / C / D
     ap.add_argument("--report", action="store_true")                # p25 / p26：合并、出报告
@@ -8338,7 +9121,7 @@ def main():
     ap.add_argument("--seg", action="store_true")                   # p26c：截段重放
     ap.add_argument("--warm", action="store_true")                  # p26c：热启动的单因素对照
     ap.add_argument("--phase", default=None, choices=("equiv", "rescue"))   # p4b：等价性（69 条）/ 补救（44 条）
-    ap.add_argument("--step", default=None)                         # g1：requests / regression / regression_merge / run / report
+    ap.add_argument("--step", default=None)                         # g1：requests / regression / regression_merge / run / report；g3a：start / action / obs / exposure / r2 / report
     ap.add_argument("--outdir", default=None)                       # g1 --step run：输出目录（默认 runs/demogen/g1；续跑一致性核对用）
     ap.add_argument("--sources", default=None)                      # g1 --step run：只跑这些来源序号（逗号分隔）
     ap.add_argument("--init", action="store_true")
@@ -8354,7 +9137,7 @@ def main():
     ap.add_argument("--tag", default="")                            # g1 --step regression / regression_merge：输出文件名的后缀（默认无）
     args = ap.parse_args()
     {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25, "p26": cmd_p26, "p26b": cmd_p26b, "p26c": cmd_p26c, "p4": cmd_p4,
-     "p4b": cmd_p4b, "g1": cmd_g1, "g2a": cmd_g2a, "g2b": cmd_g2b, "g0c": cmd_g0c, "g2d": cmd_g2d, "g2f": cmd_g2f, "g2o": cmd_g2o}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
+     "p4b": cmd_p4b, "g1": cmd_g1, "g2a": cmd_g2a, "g2b": cmd_g2b, "g0c": cmd_g0c, "g2d": cmd_g2d, "g2f": cmd_g2f, "g2o": cmd_g2o, "g3a": cmd_g3a}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
 
 
 if __name__ == "__main__":
