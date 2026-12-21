@@ -56,6 +56,7 @@ RULES = {
     "cerebel.demogen.fidelity": SIM + ("h5py", "rclpy", "cerebel.data", "torch", "scipy"),
     "cerebel.demogen.replay": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),   # 重放器只在构造时载入 LIBERO
     "cerebel.demogen.fixaug": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),   # 设施增强的核心：用场景时才载入 LIBERO
+    "cerebel.demogen.objaug": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),   # 物体增强的核心：collect_sources 用到时才载入 LIBERO、h5py、数据
 }
 
 

@@ -7277,6 +7277,1008 @@ def cmd_g2f(args):
     return g2f_part(args)
 
 
+# ======================================================================
+# G2 物体增强 B（设计见 docs/demogen/g2.md；核心与原物体增强共用 cerebel.demogen.objaug）
+# ======================================================================
+G2O_DIR = OUT / "g2_obj"
+G2O_H5 = DATA_OUT / "g2_obj.hdf5"
+G2O_OLD = ROOT / "data/cerebel/libero_goal_states_objaug.hdf5"      # 原始数据的物体变体（只读）
+G2O_ARGS = {"per_object": 2, "s2_frac": 0.5, "max_attempts": 10, "tilt_max_deg": 90.0, "fixture_bias": 0.5, "fixture_sigma": 0.05,
+            "s2_pos_sigma": 0.01, "s2_tilt_sigma_deg": 10.0, "s2_lift": 0.01, "settle_max": 3000, "seed": 0, "n_val_demos": 2,
+            "split_seed": 42}                                       # 旧脚本 scripts/augment_objects.py 的默认参数（顺序同它的 argparse）
+G2O_TAG = 3                                                         # 生成模式的随机数标记（F 是 2）
+
+
+def g2o_ns(drop_lo, drop_hi, out=None, tasks=None):
+    """旧脚本的参数表（vars 的键与顺序同旧脚本：默认参数、tasks、out、coverage，再加投放区）。"""
+    from argparse import Namespace
+    return Namespace(**G2O_ARGS, tasks=tasks, out=out, coverage=None, drop_lo=drop_lo, drop_hi=drop_hi)
+
+
+def g2o_drop(train):
+    """S1 投放区：训练数据里物体出现过的 xy 范围（与旧脚本 main 的算法逐行相同，72 维布局）。"""
+    from cerebel.envs.libero.specs import OBJECTS
+    allpos = np.concatenate([s["obs"][:, :36].reshape(-1, len(OBJECTS), 9)[:, :, :3].reshape(-1, 3) for s in train])
+    return allpos[:, :2].min(0).tolist(), allpos[:, :2].max(0).tolist()
+
+
+def g2o_slot(aug, states, start, n, end, o, cand, rng, goal, args, reset_warm):
+    """一个名额（与旧脚本 main 的内层循环逐行相同）：抽采样方式（名额内不换）→ 最多 max_attempts 次尝试：S2 抽来源（没有来源就放弃这个名额）、
+    采样、放稳、逐帧检查，第一个通过的被接收。reset_warm：每次放稳前把约束求解器的热启动 qacc_warmstart 置 0（生成模式；旧模式不复位，与旧文件等价）。
+    返回 {"sampler", "tries": [每次尝试的记录], "accepted": None 或 {obj_pos, obj_quat, settled, support, source}}。"""
+    from cerebel.demogen.objaug import primary
+    smp = "S2" if rng.random() < args.s2_frac else "S1"
+    out = {"sampler": smp, "tries": [], "accepted": None}
+    for _ in range(args.max_attempts):
+        src = None
+        if smp == "S2":
+            if not cand:
+                out["tries"].append({"stage": "sample", "reason": "no_source", "source": ""})
+                break
+            src = cand[rng.integers(len(cand))]
+            pose, why = aug.sample_s2(rng, src, args)
+        else:
+            pose, why = aug.sample_s1(rng, states[start], o, args)
+        tag = src["source"] if src else ""
+        if pose is None:
+            out["tries"].append({"stage": "sample", "reason": why, "source": tag})
+            continue
+        if reset_warm:
+            aug.scene.physics.mj_data.qacc_warmstart[:] = 0.0
+        settled, why, _ = aug.settle(states[start], o, pose, args.settle_max)
+        if settled is None:
+            out["tries"].append({"stage": "settle", "reason": why, "source": tag, "pose": pose.tolist()})
+            continue
+        r = aug.check(states, start, n, end, o, settled, goal)
+        t = {"stage": "check", "reason": primary(r["flags"]), "source": tag, "pose": pose.tolist(), "settled": settled.tolist(), "flags": r["flags"],
+             "partners": r["partners"], "support": r["support"], "support_move": r["support_move"]}
+        out["tries"].append(t)
+        if not r["ok"]:
+            continue
+        out["accepted"] = {"obj_pos": r["obj_pos"], "obj_quat": r["obj_quat"], "settled": settled, "support": r["support"], "source": tag}
+        break
+    return out
+
+
+def g2o_new_stat():
+    from collections import Counter
+    return {"slots": 0, "filled": 0, "attempts": 0, "accepted": 0, "reasons": Counter(), "flags": Counter(), "partners": Counter(), "support": Counter()}
+
+
+def g2o_tally(st, sampler_tries, accepted_support):
+    """一个名额的结果计入统计（计数方式与旧脚本 main 相同：每次尝试计 attempts；检查阶段的 flags 全部累加，拒绝时计主原因与接触对象；
+    采样、放稳阶段的失败计原因；接收时计支撑集（设施级）。"""
+    st["slots"] += 1
+    for t in sampler_tries:
+        st["attempts"] += 1
+        if t["stage"] == "check":
+            for reason, hit in t["flags"].items():
+                st["flags"][reason] += hit
+            if t["reason"] is not None:
+                st["reasons"][t["reason"]] += 1
+                for p in t["partners"]:
+                    st["partners"][p] += 1
+        else:
+            st["reasons"][t["reason"]] += 1
+    if accepted_support is not None:
+        st["accepted"] += 1
+        st["filled"] += 1
+        st["support"]["+".join(sorted({x.split(":")[0] for x in accepted_support}))] += 1
+
+
+def g2o_stats_json(stats):
+    """旧脚本 _stats.json 里的 by_sampler_object 与 per_instruction（同样的汇总方式）。"""
+    from collections import Counter, defaultdict
+    by_so = defaultdict(lambda: {"slots": 0, "filled": 0, "attempts": 0, "accepted": 0, "reasons": Counter(), "support": Counter()})
+    for (text, o, smp), st in stats.items():
+        b = by_so[(smp, o)]
+        for key in ("slots", "filled", "attempts", "accepted"):
+            b[key] += st[key]
+        b["reasons"].update(st["reasons"])
+        b["support"].update(st["support"])
+    conv = lambda d: {k: (dict(v) if isinstance(v, Counter) else v) for k, v in d.items()}
+    return ({f"{s}|{o}": conv(b) for (s, o), b in by_so.items()},
+            {f"{t}|{o}|{s}": conv(st) for (t, o, s), st in stats.items()})
+
+
+def g2o_legacy(cli):
+    """第一关（旧模式）：按 scripts/augment_objects.py main 的遍历顺序与随机数（每个名额 default_rng([seed, 任务, 示教号, 起点, 物体下标, 名额])，
+    热启动不复位）重跑全部原始训练片段，写到 runs/demogen/g2_obj/legacy/，再与 libero_goal_states_objaug.hdf5 及其 _stats.json 逐位比较。
+    --outdir、--tasks 只给暂存目录里的冒烟用（只比较这些任务的组）。"""
+    import time
+    from collections import defaultdict
+    import h5py
+    from cerebel.config import Config
+    from cerebel.data.libero_goal import load_segments, split_by_demo
+    from cerebel.demogen.objaug import RAW_DIR, ObjectAugmenter, collect_sources, segment_end, tilt_deg
+    from cerebel.envs.libero import OBJECTS, LiberoGoalScene, instruction_specs, task_id_by_name
+    from cerebel.evaluation.diagnostics import unmoved_objects
+    d = Path(cli.outdir) if cli.outdir else G2O_DIR / "legacy"
+    if d.exists():
+        raise SystemExit(f"{d} 已存在，不覆盖")
+    d.mkdir(parents=True)
+    out_path = d / "libero_goal_states_objaug_legacy.hdf5"
+    stats_path = d / "libero_goal_states_objaug_legacy_stats.json"
+    cfg = Config()
+    segments, instructions, _ = load_segments(cfg)
+    train, _ = split_by_demo(segments, 2, 42)
+    goal_of = {s["text"]: s["goal"] for s in instruction_specs()}
+    unmoved = unmoved_objects(cfg, 2, 42)
+    drop_lo, drop_hi = g2o_drop(train)
+    args = g2o_ns(drop_lo, drop_hi, out=str(out_path), tasks=cli.tasks)
+    t0 = time.time()
+    sources, src_skipped = collect_sources(train, instructions, args)
+    (d / "sources.json").write_text(json.dumps({"sources": sources, "skipped": {f"{o}|{w}": c for (o, w), c in src_skipped.items()}}, ensure_ascii=False))
+    work = [s for s in train if not args.tasks or s["task"] in set(args.tasks.split(","))]
+    by_task = defaultdict(list)
+    for s in work:
+        by_task[s["task"]].append(s)
+    tasks_all = sorted({s["task"] for s in segments})
+    stats = defaultdict(g2o_new_stat)
+    skipped, n_variants = [], []
+    with h5py.File(out_path, "x") as out:
+        out.attrs.update(source=cfg.states_path, n_val_demos=args.n_val_demos, split_seed=args.split_seed,
+                         args=json.dumps(vars(args)), objects=json.dumps(OBJECTS), created=time.strftime("%Y-%m-%d %H:%M:%S"))
+        for task, segs in by_task.items():
+            aug = ObjectAugmenter(LiberoGoalScene(task_id_by_name(task)))
+            with h5py.File(RAW_DIR / f"{task}_demo.hdf5", "r") as raw:
+                for s in sorted(segs, key=lambda s: (int(s["demo"].split("_")[1]), s["start"])):
+                    dr = raw["data"][s["demo"]]
+                    aug.scene.use_demo_fixtures(dr.attrs["model_file"])
+                    states = dr["states"][()]
+                    text, start, n = instructions[s["instr"]], s["start"], len(s["action"])
+                    end = segment_end(start, n, len(states))
+                    if not aug.goal_ok(states, start, end, goal_of[text]):
+                        skipped.append(f"{task}/{s['demo']}@{start}")
+                        continue
+                    targets = [v["object"] for v in unmoved[text].values()]
+                    g = out.require_group(f"{task}/{s['demo']}").create_group(f"s{start}")
+                    g.attrs.update(instruction=text, start=start, length=n, end=end, non_target=json.dumps(targets))
+                    k = 0
+                    for o in targets:
+                        cand = [x for x in sources.get(o, []) if x["instruction"] != text]
+                        for slot in range(args.per_object):
+                            rng = np.random.default_rng([args.seed, tasks_all.index(task), int(s["demo"].split("_")[1]), start, OBJECTS.index(o), slot])
+                            res = g2o_slot(aug, states, start, n, end, o, cand, rng, goal_of[text], args, reset_warm=False)
+                            acc = res["accepted"]
+                            g2o_tally(stats[(text, o, res["sampler"])], res["tries"], None if acc is None else acc["support"])
+                            if acc is None:
+                                continue
+                            oi = OBJECTS.index(o)
+                            v = g.create_group(f"v{k}")
+                            v.create_dataset("obj_pos", data=acc["obj_pos"])
+                            v.create_dataset("obj_quat", data=acc["obj_quat"])
+                            v.attrs.update(object=o, object_index=oi, sampler=res["sampler"], support=json.dumps(acc["support"]),
+                                           source=acc["source"], settled_pose=acc["settled"],
+                                           height=float(acc["obj_pos"][0, oi, 2]), tilt_deg=tilt_deg(acc["obj_quat"][0, oi]))
+                            k += 1
+                    g.attrs["n_variants"] = k
+                    n_variants.append(k)
+            aug.scene.close()
+            print(f"  [旧模式] {task}：{len(segs)} 个片段，累计 {time.time() - t0:.0f} 秒", flush=True)
+    nv = np.array(n_variants)
+    by_so, per_instr = g2o_stats_json(stats)
+    st = {"args": vars(args), "skipped": skipped, "variants_per_segment": np.bincount(nv).tolist(), "total_variants": int(nv.sum()),
+          "seconds": round(time.time() - t0), "non_target": {t: [v["object"] for v in unmoved[t].values()] for t in instructions},
+          "sources": {o: len(v) for o, v in sources.items()}, "source_skipped": {f"{o}|{w}": c for (o, w), c in src_skipped.items()},
+          "by_sampler_object": by_so, "per_instruction": per_instr}
+    with open(stats_path, "x") as fp:
+        json.dump(st, fp, ensure_ascii=False, indent=1)
+    cmp = g2o_compare(out_path, G2O_OLD, tasks=set(by_task) if args.tasks else None)
+    res = {"compare": cmp, "seconds": time.time() - t0, "tasks": args.tasks}
+    if not args.tasks:
+        old = json.load(open(str(G2O_OLD).replace(".hdf5", "_stats.json")))
+        keys = ("skipped", "variants_per_segment", "total_variants", "non_target", "sources", "source_skipped", "by_sampler_object", "per_instruction")
+        new = json.loads(json.dumps(st))
+        res["stats_equal_old"] = {k: new[k] == old[k] for k in keys}
+        so = lambda smp, k: sum(v[k] for key, v in by_so.items() if key.startswith(smp + "|"))
+        res["summary"] = {"skipped": skipped, "groups": cmp["groups_new"], "variants": int(nv.sum()),
+                          "S1": {k: so("S1", k) for k in ("filled", "slots", "attempts")}, "S2": {k: so("S2", k) for k in ("filled", "slots", "attempts")}}
+        res["ok"] = cmp["ok"] and all(res["stats_equal_old"].values()) and res["summary"] == {
+            "skipped": ["put_the_wine_bottle_on_top_of_the_cabinet/demo_22@0", "put_the_bowl_on_the_plate/demo_49@0"], "groups": 526, "variants": 2652,
+            "S1": {"filled": 1349, "slots": 1351, "attempts": 2511}, "S2": {"filled": 1303, "slots": 1329, "attempts": 2551}}
+    else:
+        res["ok"] = cmp["ok"]
+    (d / "legacy.json").write_text(json.dumps(res, ensure_ascii=False, indent=1, default=float))
+    print(json.dumps({k: v for k, v in res.items() if k != "compare"} | {"compare": {k: v for k, v in cmp.items() if k != "diff"}}, ensure_ascii=False, default=float))
+    if not res["ok"]:
+        raise SystemExit(f"旧模式与 libero_goal_states_objaug.hdf5 不同（{cmp.get('diff', [])[:5]}），停下")
+
+
+def g2o_compare(a_path, b_path, tasks=None):
+    """两个物体变体文件逐位比较：键、形状、dtype、数组、业务属性（文件的划分、物体表与参数表——参数表去掉输出路径；片段组与变体的全部属性）。
+    不比生成时间（created）与输出路径。tasks 给定时只比较这些任务下的项（冒烟用）。"""
+    import h5py
+    diff = []
+    eq = lambda x, y: (np.array_equal(np.asarray(x), np.asarray(y)) and np.asarray(x).dtype == np.asarray(y).dtype) \
+        if isinstance(x, np.ndarray) or isinstance(y, np.ndarray) else x == y
+    n_groups, n_var = [0, 0], [0, 0]
+    with h5py.File(a_path, "r") as A, h5py.File(b_path, "r") as B:
+        for k in ("source", "n_val_demos", "split_seed", "objects"):
+            if not eq(A.attrs[k], B.attrs[k]):
+                diff.append(f"file.attrs:{k}")
+        aa, ba = json.loads(A.attrs["args"]), json.loads(B.attrs["args"])
+        for x in (aa, ba):
+            x.pop("out", None)
+            x.pop("tasks", None)
+        if aa != ba:
+            diff.append("file.attrs:args")
+        if set(A.attrs) != set(B.attrs):
+            diff.append("file.attrs:keys")
+        items = {}
+        for F_, tag in ((A, 0), (B, 1)):
+            def visit(name, obj, tag=tag):
+                if tasks is None or name.split("/")[0] in tasks:
+                    items.setdefault(name, [None, None])[tag] = obj
+            F_.visititems(visit)
+        n_arr = 0
+        for name, (x, y) in items.items():
+            if x is None or y is None:
+                diff.append(f"only_in_{'new' if y is None else 'old'}:{name}")
+                continue
+            if isinstance(x, h5py.Dataset):
+                n_arr += 1
+                if not (x.shape == y.shape and x.dtype == y.dtype and np.array_equal(x[()], y[()]) and x[()].tobytes() == y[()].tobytes()):
+                    diff.append(f"data:{name}")
+            if set(x.attrs) != set(y.attrs) or any(not eq(x.attrs[k], y.attrs[k]) for k in x.attrs):
+                diff.append(f"attrs:{name}")
+            for z, c in ((x, 0), (y, 1)):
+                if isinstance(z, h5py.Group) and name.count("/") == 2:
+                    n_groups[c] += 1
+                if isinstance(z, h5py.Group) and name.count("/") == 3:
+                    n_var[c] += 1
+    return {"ok": not diff, "diff": diff, "n_items": len(items), "n_datasets": n_arr, "groups_new": n_groups[0], "groups_old": n_groups[1],
+            "variants_new": n_var[0], "variants_old": n_var[1]}
+
+
+def g2o_read_all(aug, flats):
+    """O 的每一帧（[0, T]，含 s_T）设状态后读出的 4 个物体位置 [T+1,4,3] 与朝向 [T+1,4,4] xyzw（不换物体）。"""
+    P, Q = [], []
+    for t in range(len(flats)):
+        aug._set(flats[t])
+        p, q = aug.read_objects()
+        P.append(p)
+        Q.append(q)
+    return np.stack(P), np.stack(Q)
+
+
+def g2o_disp(P, o):
+    """物体 o 在 O 的 [0, T] 里相对第 0 帧的位移（米）→ (最大值, 第一次 ≥ 1 厘米的步或 None, 第一次 ≥ 1 毫米的步或 None)。"""
+    from cerebel.envs.libero.specs import OBJECTS
+    from cerebel.evaluation.diagnostics import OBJ_UNMOVED_TOL
+    oi = OBJECTS.index(o)
+    dev = np.linalg.norm(P[:, oi] - P[0, oi], axis=-1)
+    first = lambda tol: int(np.argmax(dev >= tol)) if (dev >= tol).any() else None
+    return float(dev.max()), first(OBJ_UNMOVED_TOL), first(1e-3)
+
+
+def g2o_struct(cli):
+    """步 3：结构预期（只读）→ runs/demogen/g2_obj/struct.json、sources.json（S2 终态池，供生成模式读）。"""
+    import time
+    import h5py
+    from cerebel.demogen.objaug import ObjectAugmenter, collect_sources
+    from cerebel.envs.libero import LiberoGoalScene, instruction_specs, task_id_by_name
+    from cerebel.evaluation.diagnostics import unmoved_objects
+    path, spath = G2O_DIR / "struct.json", G2O_DIR / "sources.json"
+    if path.exists() or spath.exists():
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    if not json.load(open(G2O_DIR / "legacy" / "legacy.json"))["ok"]:
+        raise SystemExit("第一关没有通过，停下")
+    t0 = time.time()
+    train, _, instructions, cfg = train_split()
+    old = json.load(open(str(G2O_OLD).replace(".hdf5", "_stats.json")))
+    unmoved = unmoved_objects(cfg, 2, 42)
+    nt = {t: [v["object"] for v in unmoved[t].values()] for t in instructions}
+    drop_lo, drop_hi = g2o_drop(train)
+    bits = lambda v: np.asarray(v, dtype=np.float64).tobytes()
+    drop_equal = drop_lo == old["args"]["drop_lo"] and drop_hi == old["args"]["drop_hi"] and bits(drop_lo) == bits(old["args"]["drop_lo"]) \
+        and bits(drop_hi) == bits(old["args"]["drop_hi"])
+    args = g2o_ns(drop_lo, drop_hi)
+    sources, src_skipped = collect_sources(train, instructions, args)
+    sk = {f"{o}|{w}": c for (o, w), c in src_skipped.items()}
+    leg = json.load(open(G2O_DIR / "legacy" / "sources.json"))
+    src_json = json.loads(json.dumps(sources))
+    with open(spath, "x") as fp:
+        json.dump({"sources": sources, "skipped": sk}, fp, ensure_ascii=False)
+    srcs = g1_sources()
+    goal_of = {x["text"]: x["goal"] for x in instruction_specs()}
+    targets, bnd = g2f_targets()
+    bset = {k for _, _, k in bnd}
+    dual = h5py.File(G2D_H5, "r")
+    per, scene, cur, cur_src = {}, None, None, None
+    for i, j, key in sorted(targets + bnd):
+        s = srcs[i]
+        if s["task"] != cur:
+            if scene is not None:
+                scene.close()
+            scene, cur, cur_src = LiberoGoalScene(task_id_by_name(s["task"])), s["task"], None
+            aug = ObjectAugmenter(scene)
+        if cur_src != i:
+            _, mf = source_raw(s["task"], s["demo"])
+            scene.use_demo_fixtures(mf)
+            cur_src = i
+        flats = np.load(G1_DIR / "npz" / "common" / f"{key}.npz")["flats"]
+        g = dual["demos"][key]
+        T = int(g.attrs["T"])
+        P, Q = g2o_read_all(aug, flats)
+        deq = bool(len(flats) == T + 1 and T == s["T"] and p4b_same(P[:T], g["obj_pos"][()]) and p4b_same(Q[:T], g["obj_quat"][()])
+                   and p4b_same(P[T:], g["final/obj_pos"][()]) and p4b_same(Q[T:], g["final/obj_quat"][()]))
+        disp = {o: g2o_disp(P, o) for o in nt[s["text"]]}
+        per[key] = {"i": i, "j": j, "text": s["text"], "T": T, "boundary": key in bset, "dual_equal": deq, "goal_ok": bool(aug.goal_ok(flats, 0, T, goal_of[s["text"]])),
+                    "disp": {o: {"max": v[0], "first_1cm": v[1], "first_1mm": v[2]} for o, v in disp.items()}}
+    if scene is not None:
+        scene.close()
+    dual.close()
+    nb = [v for v in per.values() if not v["boundary"]]
+    omoved = [{"key": k, "object": o, "max": x["max"], "first_step": x["first_1cm"]} for k, v in per.items() if not v["boundary"]
+              for o, x in v["disp"].items() if x["max"] >= 0.01]
+    slots = {SHORT[t]: sum(2 * sum(x["max"] < 0.01 for x in v["disp"].values()) for v in nb if v["text"] == t) for t in (I1, I7, I2)}
+    disp_tab = {}
+    for t in (I1, I7, I2):
+        for o in nt[t]:
+            for scope, rows in (("non_boundary", nb), ("all_1122", list(per.values()))):
+                xs = [v["disp"][o]["max"] for v in rows if v["text"] == t]
+                disp_tab[f"{SHORT[t]}|{o}|{scope}"] = {"n": len(xs), "max_mm": 1000 * max(xs), "ge_1mm": sum(x >= 1e-3 for x in xs), "ge_1cm": sum(x >= 0.01 for x in xs)}
+    near9 = sorted(([k, o, 1000 * x["max"]] for k, v in per.items() for o, x in v["disp"].items() if x["max"] >= 0.008), key=lambda r: -r[2])
+    win = {k: v["T"] - 7 for k, v in per.items()}
+    res = {"non_target": nt, "non_target_equal": nt == old["non_target"], "drop_lo": drop_lo, "drop_hi": drop_hi, "drop_equal": drop_equal,
+           "sources": {o: len(v) for o, v in sources.items()}, "source_skipped": sk, "source_skipped_equal": sk == old["source_skipped"],
+           "sources_equal_old_counts": {o: len(v) for o, v in sources.items()} == old["sources"], "source_order_equal_legacy": src_json == leg["sources"]
+           and sk == leg["skipped"], "n_demos": len(per), "n_targets": len(targets), "dual_equal": sum(v["dual_equal"] for v in nb),
+           "goal_false": sorted(k for k, v in per.items() if not v["goal_ok"]), "o_moved": omoved, "slots": slots, "slots_total": sum(slots.values()),
+           "boundary": sorted(bset), "boundary_windows": sum(win[k] for k in bset), "all_windows": sum(win.values()), "disp": disp_tab, "near_9mm": near9,
+           "seconds": time.time() - t0}
+    exp = {"non_target_equal": True, "drop_equal": True, "sources": {"akita_black_bowl_1": 153, "cream_cheese_1": 48, "wine_bottle_1": 99, "plate_1": 49},
+           "source_skipped_equal": True, "source_order_equal_legacy": True, "dual_equal": 1119, "goal_false": sorted(bset), "o_moved": 0,
+           "slots": {"#1": 1504, "#7": 1416, "#2": 2334}, "slots_total": 5254, "boundary_windows": 325, "all_windows": 108356,
+           "nt3": {I1: ["wine_bottle_1", "plate_1"], I7: ["wine_bottle_1", "plate_1"], I2: ["akita_black_bowl_1", "cream_cheese_1", "plate_1"]}}
+    got = {k: res[k] for k in exp if k not in ("o_moved", "nt3")} | {"o_moved": len(omoved), "nt3": {t: nt[t] for t in (I1, I7, I2)}}
+    res["expect"], res["ok"] = exp, got == exp
+    res["per_demo"] = per
+    with open(path, "x") as fp:
+        json.dump(res, fp, ensure_ascii=False, indent=1, default=float)
+    print(json.dumps({k: v for k, v in res.items() if k not in ("per_demo", "disp", "near_9mm")}, ensure_ascii=False, default=float))
+    if not res["ok"]:
+        raise SystemExit(f"结构预期不符（{ {k: (got[k], exp[k]) for k in exp if got[k] != exp[k]} }），停下")
+
+
+def g2o_demo(aug, key, i, j, s, flats, nontarget, sources, args, goal, dg, only=None):
+    """生成模式的一条示教：与 g2_dual 的一致性 → 原片段起止谓词 → 非目标物体在 O 上没动过 → 每个（物体, 名额）按名额的随机数跑 g2o_slot
+    （热启动每次放稳前置 0）。only = {(物体, 名额)} 时只跑这些名额（与历史无关的检查用）。→ (记录, {变体名: (obj_pos, obj_quat)})。"""
+    from cerebel.demogen.objaug import tilt_deg
+    from cerebel.envs.libero.specs import OBJECTS
+    T = dg["T"]
+    rec = {"key": key, "i": i, "j": j, "task": s["task"], "demo": s["demo"], "text": s["text"], "T": T}
+    P, Q = g2o_read_all(aug, flats)
+    rec["dual_equal"] = bool(len(flats) == T + 1 and T == s["T"] and p4b_same(P[:T], dg["obj_pos"]) and p4b_same(Q[:T], dg["obj_quat"])
+                             and p4b_same(P[T:], dg["final_obj_pos"]) and p4b_same(Q[T:], dg["final_obj_quat"]))
+    rec["goal_ok"] = bool(aug.goal_ok(flats, 0, T, goal))
+    elig, omoved = [], []
+    for o in nontarget:
+        mx, f1, _ = g2o_disp(P, o)
+        if f1 is not None:
+            omoved.append({"object": o, "max": mx, "first_step": f1})
+        else:
+            elig.append(o)
+    rec.update(non_target=list(nontarget), eligible=elig, o_moved=omoved, slots=[])
+    var = {}
+    if not rec["goal_ok"]:
+        return rec, var
+    for o in elig:
+        m = OBJECTS.index(o)
+        cand = [x for x in sources.get(o, []) if x["instruction"] != s["text"]]
+        for sl in range(args.per_object):
+            if only is not None and (o, sl) not in only:
+                continue
+            seed = [2026, G2O_TAG, int(i), int(j), m, sl]
+            res = g2o_slot(aug, flats, 0, T, T, o, cand, np.random.default_rng(seed), goal, args, reset_warm=True)
+            r = {"object": o, "object_index": m, "slot": sl, "seed": seed, "sampler": res["sampler"], "tries": res["tries"], "accepted": res["accepted"] is not None}
+            a = res["accepted"]
+            if a is not None:
+                r.update(support=a["support"], source=a["source"], settled_pose=a["settled"].tolist(), height=float(a["obj_pos"][0, m, 2]),
+                         tilt_deg=tilt_deg(a["obj_quat"][0, m]))
+                var[f"{o}__s{sl}"] = (a["obj_pos"], a["obj_quat"])
+            rec["slots"].append(r)
+    return rec, var
+
+
+def g2o_ctx():
+    """生成模式共用的输入：结构核对过的 struct.json（投放区、非目标清单）与 sources.json（S2 终态池）。"""
+    st = json.load(open(G2O_DIR / "struct.json"))
+    if not st["ok"]:
+        raise SystemExit("结构预期（步 3）没有通过，不跑生成模式")
+    src = json.load(open(G2O_DIR / "sources.json"))["sources"]
+    return st, src, g2o_ns(st["drop_lo"], st["drop_hi"])
+
+
+class G2OScenes:
+    """按任务建场景、按来源恢复设施摆放（与 g2f_part 相同）；fresh=True 时每次都新建场景（与历史无关的检查用）。"""
+
+    def __init__(self):
+        self.scene, self.task, self.src = None, None, None
+
+    def get(self, s, i, fresh=False):
+        from cerebel.demogen.objaug import ObjectAugmenter
+        from cerebel.envs.libero import LiberoGoalScene, task_id_by_name
+        if fresh or s["task"] != self.task:
+            self.close()
+            self.scene, self.task, self.src = LiberoGoalScene(task_id_by_name(s["task"])), s["task"], None
+            self.aug = ObjectAugmenter(self.scene)
+        if self.src != i:
+            _, mf = source_raw(s["task"], s["demo"])
+            self.scene.use_demo_fixtures(mf)
+            self.src = i
+        return self.aug
+
+    def close(self):
+        if self.scene is not None:
+            self.scene.close()
+        self.scene, self.task, self.src = None, None, None
+
+
+def g2o_dual(dual, key):
+    g = dual["demos"][key]
+    return {"T": int(g.attrs["T"]), "obj_pos": g["obj_pos"][()], "obj_quat": g["obj_quat"][()], "final_obj_pos": g["final/obj_pos"][()],
+            "final_obj_quat": g["final/obj_quat"][()], "eef_pos": g["eef_pos"][()]}
+
+
+def g2o_same(a, b):
+    """两次运行的结果逐位相同：记录（JSON 往返后）与变体数组。a、b = (记录, 变体)。"""
+    ra, rb = json.loads(json.dumps(a[0], default=float)), json.loads(json.dumps(b[0], default=float))
+    return ra == rb and set(a[1]) == set(b[1]) and all(p4b_same(a[1][k][0], b[1][k][0]) and p4b_same(a[1][k][1], b[1][k][1]) for k in a[1])
+
+
+def g2o_part(cli):
+    """生成模式（步 4 的小样本用 --sample，步 5 的全量按来源分份）：结果写到 runs/demogen/g2_obj/{sample,parts}/，被接收的变体存成 npz。"""
+    import time
+    import h5py
+    from cerebel.envs.libero import instruction_specs
+    st, sources, args = g2o_ctx()
+    sub = "sample" if cli.sample else "parts"
+    root = G2O_DIR / sub
+    path = root / (f"part{cli.part}of{cli.nparts}.json" if not cli.sample else "sample.json")
+    if path.exists():
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    (root / "variants").mkdir(parents=True, exist_ok=True)
+    srcs = g1_sources()
+    goal_of = {x["text"]: x["goal"] for x in instruction_specs()}
+    targets, bnd = g2f_targets()
+    if cli.sample:                                                  # 与 F 相同的 6 条：三条指令各取前 2 条（按来源序号、尝试号）
+        mine = []
+        for t in (I1, I7, I2):
+            mine += [x for x in targets if srcs[x[0]]["text"] == t][:2]
+    else:
+        idx = sorted({i for i, _, _ in targets})
+        part_src = {i for k_, i in enumerate(idx) if k_ * cli.nparts // len(idx) == cli.part}
+        mine = [x for x in targets if x[0] in part_src]
+    dual = h5py.File(G2D_H5, "r")
+    sc = G2OScenes()
+    out, t0, runs = {"demos": [], "seconds_per_demo": {}}, time.perf_counter(), {}
+    for i, j, key in mine:
+        s = srcs[i]
+        aug = sc.get(s, i)
+        flats = np.load(G1_DIR / "npz" / "common" / f"{key}.npz")["flats"]
+        t1 = time.perf_counter()
+        rec, var = g2o_demo(aug, key, i, j, s, flats, st["non_target"][s["text"]], sources, args, goal_of[s["text"]], g2o_dual(dual, key))
+        out["seconds_per_demo"][key] = time.perf_counter() - t1
+        runs[key] = (rec, var)
+        for name, (a_, b_) in var.items():
+            np.savez_compressed(root / "variants" / f"{key}__{name}.npz", obj_pos=a_, obj_quat=b_)
+        out["demos"].append(rec)
+        if not rec["dual_equal"] or not rec["goal_ok"] or rec["o_moved"]:
+            path.write_text(json.dumps({**out, "stopped": True}, ensure_ascii=False, default=float))
+            raise SystemExit(f"{key}：与 g2_dual 不一致、原片段起止谓词异常，或非目标物体在 O 上动了（{rec['dual_equal']}、{rec['goal_ok']}、{rec['o_moved']}），停下")
+        print(f"  [B {key}] 名额 {len(rec['slots'])}，填入 {sum(x['accepted'] for x in rec['slots'])}，尝试 {sum(len(x['tries']) for x in rec['slots'])}，"
+              f"{out['seconds_per_demo'][key]:.0f} 秒", flush=True)
+    sc.close()
+    if cli.sample:
+        out["extra"] = g2o_sample_extra(mine, runs, bnd, srcs, goal_of, st, sources, args, dual)
+    dual.close()
+    out["seconds"] = time.perf_counter() - t0
+    path.write_text(json.dumps(out, ensure_ascii=False, default=float))
+    print(f"写入 {path}（{len(out['demos'])} 条，{out['seconds']:.0f} 秒）")
+    if cli.sample and not out["extra"]["history"]["ok"]:
+        raise SystemExit(f"与历史无关的检查不通过（{out['extra']['history']}），停下")
+
+
+def g2o_sample_extra(mine, runs, bnd, srcs, goal_of, st, sources, args, dual):
+    """步 4 的附加检查：与历史无关（倒序重跑、每条新建场景单独跑、前一个名额换种子使尝试次数不同）；边界示教；拒绝路径（自然出现的计数 + 构造）。"""
+    load = lambda key: np.load(G1_DIR / "npz" / "common" / f"{key}.npz")["flats"]
+    run = lambda aug, i, j, key, only=None: g2o_demo(aug, key, i, j, srcs[i], load(key), st["non_target"][srcs[i]["text"]], sources, args,
+                                                    goal_of[srcs[i]["text"]], g2o_dual(dual, key), only=only)
+    hist = {"reverse": {}, "solo": {}}
+    sc = G2OScenes()
+    for i, j, key in mine[::-1]:                                    # (a1) 倒序：每条的前序换成别的示教
+        hist["reverse"][key] = g2o_same(run(sc.get(srcs[i], i), i, j, key), runs[key])
+    for i, j, key in mine:                                          # (a2) 每条新建场景单独跑
+        hist["solo"][key] = g2o_same(run(sc.get(srcs[i], i, fresh=True), i, j, key), runs[key])
+    # (b) 前一个名额的尝试次数不同：找第一个有第二个名额的（示教, 物体），名额 0 换种子重抽，直到尝试次数与原来不同
+    slot_b = None
+    for i, j, key in mine:
+        rec = runs[key][0]
+        for r0 in rec["slots"]:
+            if r0["slot"] != 0 or not any(r1["object"] == r0["object"] and r1["slot"] == 1 for r1 in rec["slots"]):
+                continue
+            o, m = r0["object"], r0["object_index"]
+            s = srcs[i]
+            flats, T, goal = load(key), rec["T"], goal_of[s["text"]]
+            cand = [x for x in sources.get(o, []) if x["instruction"] != s["text"]]
+            alone = run(sc.get(s, i, fresh=True), i, j, key, only={(o, 1)})
+            aug = sc.get(s, i, fresh=True)
+            for k in range(1, 50):
+                alt = g2o_slot(aug, flats, 0, T, T, o, cand, np.random.default_rng([2026, G2O_TAG, int(i), int(j), m, 0, k]), goal, args, reset_warm=True)
+                if len(alt["tries"]) != len(r0["tries"]):
+                    break
+            after = run(aug, i, j, key, only={(o, 1)})
+            full = ([x for x in rec["slots"] if x["object"] == o and x["slot"] == 1], {n: v for n, v in runs[key][1].items() if n == f"{o}__s1"})
+            pick = lambda x: ([y for y in x[0]["slots"] if y["object"] == o and y["slot"] == 1], {n: v for n, v in x[1].items() if n == f"{o}__s1"})
+            slot_b = {"key": key, "object": o, "slot0_tries": len(r0["tries"]), "alt_seed_extra": k, "alt_tries": len(alt["tries"]),
+                      "alone_vs_full": g2o_same(pick(alone), full), "after_alt_vs_full": g2o_same(pick(after), full)}
+            break
+        if slot_b:
+            break
+    sc.close()
+    hist["slot"] = slot_b
+    hist["ok"] = all(hist["reverse"].values()) and all(hist["solo"].values()) and slot_b is not None and slot_b["alt_tries"] != slot_b["slot0_tries"] \
+        and slot_b["alone_vs_full"] and slot_b["after_alt_vs_full"]
+    print(json.dumps({"history": hist}, ensure_ascii=False), flush=True)
+    # 边界示教：原片段起止谓词不成立 → 跳过
+    i, j, key = bnd[0]
+    rec_b, var_b = run(sc.get(srcs[i], i, fresh=True), i, j, key)
+    sc.close()
+    boundary = {"key": key, "goal_ok": rec_b["goal_ok"], "slots": len(rec_b["slots"]), "variants": len(var_b), "expect": "goal_ok 为假、没有名额"}
+    # 自然出现的拒绝路径
+    nat = {}
+    for rec, _ in runs.values():
+        for r in rec["slots"]:
+            for t in r["tries"]:
+                if t["reason"] is not None:
+                    nat[t["reason"]] = nat.get(t["reason"], 0) + 1
+                for f_, hit in t.get("flags", {}).items():
+                    if hit:
+                        nat[f"flag:{f_}"] = nat.get(f"flag:{f_}", 0) + 1
+    cons = g2o_construct(mine, srcs, goal_of, st, sources, args, dual, load)
+    return {"history": hist, "boundary": boundary, "natural": nat, "constructed": cons}
+
+
+def g2o_construct(mine, srcs, goal_of, st, sources, args, dual, load):
+    """在生成示教上构造拒绝路径（放稳阶段的失败走 sample_s1 / settle / g2o_slot，逐帧检查的五种主原因走 check）。每项记预期与实际。"""
+    from argparse import Namespace
+    from cerebel.demogen.objaug import xyzw_to_wxyz
+    from cerebel.envs.libero.specs import OBJECTS
+    out = []
+    sc = G2OScenes()
+    iA, jA, kA = next(x for x in mine if srcs[x[0]]["text"] == I1)
+    iB, jB, kB = next(x for x in mine if srcs[x[0]]["text"] == I2)
+    sA, sB = srcs[iA], srcs[iB]
+    fA, fB = load(kA), load(kB)
+    dA, dB = g2o_dual(dual, kA), g2o_dual(dual, kB)
+    TA, TB = dA["T"], dB["T"]
+    gA, gB = goal_of[sA["text"]], goal_of[sB["text"]]
+    a2 = lambda **kw: Namespace(**{**vars(args), **kw})
+    orig = lambda d, t, o: np.concatenate([d["obj_pos"][t, OBJECTS.index(o)], xyzw_to_wxyz(d["obj_quat"][t, OBJECTS.index(o)])])
+    rec = lambda case, key, o, expect, got, extra=None: out.append({"case": case, "key": key, "object": o, "expect": expect, "got": got,
+                                                                     "ok": got == expect if not isinstance(expect, list) else got in expect, **(extra or {})})
+    aug = sc.get(sA, iA, fresh=True)
+    W = aug.scene.physics.mj_data
+    o = "wine_bottle_1"
+    # 无可用终态：来源列表为空、强制 S2
+    r = g2o_slot(aug, fA, 0, TA, TA, o, [], np.random.default_rng(0), gA, a2(s2_frac=1.0), reset_warm=True)
+    rec("无可用终态（来源列表为空）", kA, o, "no_source", r["tries"][0]["reason"], {"tries": len(r["tries"]), "accepted": r["accepted"] is not None})
+    # 设施附近抽不到投放区内的点：设施附近、σ = 100 米
+    _, why = aug.sample_s1(np.random.default_rng(0), fA[0], o, a2(fixture_bias=1.0, fixture_sigma=100.0))
+    rec("设施附近抽不到投放区内的点（σ 100 米）", kA, o, "out_of_region", why)
+    # 射线未命中：投放区移到场景外
+    _, why = aug.sample_s1(np.random.default_rng(0), fA[0], o, a2(fixture_bias=0.0, drop_lo=[50.0, 50.0], drop_hi=[50.0, 50.0]))
+    rec("射线未命中（投放点 (50, 50) 米）", kA, o, "ray_miss", why)
+    # 射线落在机械臂上：投放点取第 0 帧的末端正下方
+    e0 = dA["eef_pos"][0]
+    _, why = aug.sample_s1(np.random.default_rng(0), fA[0], o, a2(fixture_bias=0.0, drop_lo=e0[:2].tolist(), drop_hi=e0[:2].tolist()))
+    rec("射线落在机械臂上（投放点 = 第 0 帧末端的 xy）", kA, o, "ray_robot", why)
+    # 一个正常的 S1 姿态（供下面几项）
+    pose = None
+    for k in range(50):
+        pose, _ = aug.sample_s1(np.random.default_rng([11, k]), fA[0], o, args)
+        if pose is not None:
+            break
+    # 放不稳：放稳步数上限 100（至少 100 步才能判静止）
+    W.qacc_warmstart[:] = 0.0
+    _, why, _ = aug.settle(fA[0], o, pose, 100)
+    rec("放不稳（settle_max = 100）", kA, o, "not_settled", why)
+    # 放稳时发散：深埋进设施 / 桌面，找第一个发散的
+    got, where = None, None
+    cands = [(name, np.concatenate([np.array(aug.sim.data.body_xpos[r_]), pose[3:]])) for name, r_ in aug.fixture_root.items()]
+    cands += [(f"原位下沉 {dz} 米", orig(dA, 0, o) - np.array([0, 0, dz, 0, 0, 0, 0])) for dz in (0.05, 0.1, 0.2)]
+    for name, p in cands:
+        aug._set(fA[0])
+        W.qacc_warmstart[:] = 0.0
+        _, why, _ = aug.settle(fA[0], o, p, args.settle_max)
+        if why == "unstable":
+            got, where = why, name
+            break
+    rec("放稳时发散（姿态深埋进设施或桌面）", kA, o, "unstable", got, {"where": where})
+    # 掉下桌面：投放在桌子外面
+    W.qacc_warmstart[:] = 0.0
+    _, why, _ = aug.settle(fA[0], o, np.concatenate([[0.0, 1.5, 1.0], pose[3:]]), args.settle_max)
+    rec("掉下桌面（xy = (0, 1.5) 米，高 1 米）", kA, o, ["fell_off"], why)
+    # 无支撑：暂时关掉重力，姿态抬高 30 厘米
+    grav = aug.scene.physics.mj_model.opt.gravity.copy()
+    aug.scene.physics.mj_model.opt.gravity[:] = 0.0
+    W.qacc_warmstart[:] = 0.0
+    _, why, _ = aug.settle(fA[0], o, pose + np.array([0, 0, 0.3, 0, 0, 0, 0]), args.settle_max)
+    aug.scene.physics.mj_model.opt.gravity[:] = grav
+    rec("无支撑（暂时关掉重力，抬高 30 厘米）", kA, o, "no_support", why)
+    # 放稳后碰机械臂：放在机械臂上方，找第一个停在机械臂上的
+    got, where = None, None
+    robot_bodies = sorted(aug.robot)
+    for ob in ("cream_cheese_1", "plate_1", "akita_black_bowl_1", "wine_bottle_1"):
+        for b in robot_bodies:
+            for dz in (0.08, 0.15):
+                aug._set(fA[0])
+                p = np.concatenate([np.array(aug.sim.data.body_xpos[b]) + [0, 0, dz], orig(dA, 0, ob)[3:]])
+                W.qacc_warmstart[:] = 0.0
+                _, why, _ = aug.settle(fA[0], ob, p, args.settle_max)
+                if why == "settle_robot":
+                    got, where = why, f"{ob} 放在 {aug.model.body_id2name(b)} 上方 {dz} 米"
+                    break
+            if got:
+                break
+        if got:
+            break
+    rec("放稳后碰机械臂（放在机械臂某个刚体上方）", kA, "（见 where）", "settle_robot", got, {"where": where})
+    # 逐帧检查：机械臂接触（放在片段中途的末端位置）
+    t = TA // 2
+    r = aug.check(fA, 0, TA, TA, o, np.concatenate([dA["eef_pos"][t], orig(dA, 0, o)[3:]]), gA)
+    rec("机械臂接触（放在片段中途的末端位置）", kA, o, "robot_contact", primary_of(r), {"flags": r["flags"], "partners": r["partners"]})
+    # 目标谓词：不换物体，目标改成中层抽屉打开（O 里没有打开）
+    r = aug.check(fA, 0, TA, TA, "plate_1", None, [["open", "wooden_cabinet_1_middle_region"]])
+    rec("目标谓词（不换物体，目标改成中层抽屉打开）", kA, "plate_1", "goal_predicate", primary_of(r), {"flags": r["flags"]})
+    # #2 的示教：放稳后碰物体（奶酪放在盘子上方）、物体接触（奶酪与盘子重叠）、设施部件接触与支撑件移动（抽屉在 O 的帧上逐步拉开）
+    aug = sc.get(sB, iB, fresh=True)
+    W = aug.scene.physics.mj_data
+    o = "cream_cheese_1"
+    W.qacc_warmstart[:] = 0.0
+    _, why, _ = aug.settle(fB[0], o, np.concatenate([orig(dB, 0, "plate_1")[:3] + [0, 0, 0.06], orig(dB, 0, o)[3:]]), args.settle_max)
+    rec("放稳后碰物体（奶酪放在盘子上方 6 厘米）", kB, o, "settle_object", why)
+    r = aug.check(fB, 0, TB, TB, o, np.concatenate([orig(dB, 0, "plate_1")[:3] + [0, 0, 0.01], orig(dB, 0, o)[3:]]), gB)
+    rec("物体接触（奶酪与盘子重叠）", kB, o, "object_contact", primary_of(r), {"flags": r["flags"], "partners": r["partners"]})
+    lo, hi, _ = g2f_range_train()
+    from cerebel.envs.libero.specs import JOINTS
+    m_ = aug.model
+
+    def ramp(joint):                                                # O 的帧上让抽屉从原值线性拉到最开（A′ 范围的端点）
+        fl = fB.copy()
+        jid = m_.joint_name2id(joint)
+        qa, va = 1 + int(m_.jnt_qposadr[jid]), 1 + m_.nq + int(m_.jnt_dofadr[jid])
+        q0, q1 = fl[0, qa], float(lo[JOINTS.index(joint)])
+        fl[:, qa] = q0 + (q1 - q0) * np.arange(len(fl)) / (len(fl) - 1)
+        fl[:, va] = 0.0
+        return fl
+    # 设施部件接触：中层抽屉拉开后会占据、关着时空着的位置（与单元测试相同的找法）
+    flm = ramp("wooden_cabinet_1_middle_level")
+    aug._set(flm[TB])
+    site_open = np.array(aug.sim.data.site_xpos[aug.model.site_name2id("wooden_cabinet_1_middle_region")])
+    q = orig(dB, 0, o)[3:]
+    p_fc = None
+    for dz in np.arange(0.0, -0.15, -0.005):
+        cand = np.concatenate([site_open + [0, 0, dz], q])
+        aug._set(aug.placed(flm[0], o, cand))
+        p0 = aug.partners(o)
+        aug._set(aug.placed(flm[TB], o, cand))
+        p1 = aug.partners(o)
+        if not p0 and any(aug.label(b).startswith("wooden_cabinet_1") for b in p1):
+            p_fc = cand
+            break
+    if p_fc is not None:
+        r = aug.check(flm, 0, TB, TB, o, p_fc, gB)
+        rec("设施部件接触（中层抽屉在 O 的帧上逐步拉开，撞上奶酪）", kB, o, ["fixture_contact", "robot_contact", "object_contact"], primary_of(r),
+            {"flags": r["flags"], "partners": r["partners"], "fixture_contact_flag": r["flags"]["fixture_contact"]})
+        out[-1]["ok"] = bool(r["flags"]["fixture_contact"])
+    else:
+        rec("设施部件接触", kB, o, "fixture_contact", None, {"note": "找不到只在抽屉拉开后才接触的位置"})
+    # 支撑件移动：奶酪放在关着的上层抽屉里，上层抽屉在 O 的帧上逐步拉开
+    flt = ramp("wooden_cabinet_1_top_level")
+    aug._set(flt[0])
+    site = np.array(aug.sim.data.site_xpos[aug.model.site_name2id("wooden_cabinet_1_top_region")])
+    p_sm = None
+    for dz in np.arange(0.0, -0.15, -0.002):
+        cand = np.concatenate([site + [0, 0, dz], q])
+        aug._set(aug.placed(flt[0], o, cand))
+        pp = {aug.label(b) for b in aug.partners(o)}
+        if pp and all(x.startswith("wooden_cabinet_1:wooden_cabinet_1_cabinet_top") for x in pp):
+            p_sm = cand
+            break
+    if p_sm is not None:
+        r = aug.check(flt, 0, TB, TB, o, p_sm, gB)
+        rec("支撑件移动（奶酪放在关着的上层抽屉里，抽屉逐步拉开）", kB, o, ["support_moved", "fixture_contact", "robot_contact", "object_contact"], primary_of(r),
+            {"flags": r["flags"], "support_move": r["support_move"], "support": r["support"]})
+        out[-1]["ok"] = bool(r["flags"]["support_moved"])
+    else:
+        rec("支撑件移动", kB, o, "support_moved", None, {"note": "找不到只接触上层抽屉的高度"})
+    sc.close()
+    for x in out:
+        print(f"  [构造] {x['case']}：预期 {x['expect']}，实际 {x['got']}，{'符合' if x['ok'] else '**不符**'}", flush=True)
+    return out
+
+
+def primary_of(r):
+    from cerebel.demogen.objaug import primary
+    return primary(r["flags"])
+
+
+def g2o_write(cli):
+    """步 5 的合并核对与步 6：小样本与全量里同一批键逐位相同；写出 data/cerebel/demogen/g2_obj.hdf5 与同名 _stats.json，回读逐位核对，记 SHA-256；报告。"""
+    from collections import Counter, defaultdict
+    import h5py
+    from cerebel import provenance as Pv
+    from cerebel.config import Config
+    from cerebel.data.libero_goal import split_manifest
+    from cerebel.demogen.objaug import REASONS, SAMPLE_FAIL, ZH
+    d = G2O_DIR
+    stats_path = Path(str(G2O_H5).replace(".hdf5", "_stats.json"))
+    if G2O_H5.exists() or stats_path.exists() or (d / "report.md").exists():
+        raise SystemExit("g2_obj.hdf5、_stats.json 或报告已存在，不覆盖")
+    P = [json.load(open(f)) for f in sorted((d / "parts").glob("part*of*.json"))]
+    if any(p.get("stopped") for p in P):
+        raise SystemExit("有中途停下的份，停下")
+    recs = sorted((x for p in P for x in p["demos"]), key=lambda x: (x["i"], x["j"]))
+    targets, bnd = g2f_targets()
+    if [x["key"] for x in recs] != [k for _, _, k in targets]:
+        raise SystemExit(f"全量的键与 1119 条非边界生成示教不一致（{len(recs)}），停下")
+    if not all(x["dual_equal"] and x["goal_ok"] and not x["o_moved"] for x in recs):
+        raise SystemExit("有与 g2_dual 不一致、原片段起止谓词异常或非目标物体在 O 上动了的示教，停下")
+    vdir = d / "parts" / "variants"
+    # 小样本与全量逐位相同（记录与变体数组）
+    S = json.load(open(d / "sample" / "sample.json"))
+    by = {x["key"]: x for x in recs}
+    cons = []
+    for x in S["demos"]:
+        y = by[x["key"]]
+        names = sorted(f.name for f in (d / "sample" / "variants").glob(f"{x['key']}__*.npz"))
+        names_full = sorted(f.name for f in vdir.glob(f"{x['key']}__*.npz"))
+        same_arr = names == names_full and all(
+            all(p4b_same(np.load(d / "sample" / "variants" / n)[k_], np.load(vdir / n)[k_]) for k_ in ("obj_pos", "obj_quat")) for n in names)
+        cons.append({"key": x["key"], "record": x == y, "variants": same_arr, "n_variants": len(names)})
+    if not all(c["record"] and c["variants"] for c in cons):
+        raise SystemExit(f"小样本与全量不同（{cons}），停下")
+    st_struct, sources, args = g2o_ctx()
+    train, val, instructions, cfg = train_split()
+    manifest = split_manifest(cfg, train, val, instructions)
+    T_of = {x["key"]: x["T"] for x in recs}
+    prov = json.dumps(Pv.collect(out_dir=d), ensure_ascii=False)
+    written = {}
+    with h5py.File(G2O_H5, "x") as f:
+        f.attrs["description"] = ("G2 物体增强 B：只对 G1 共同合格的生成示教（g2_dual.hdf5 的 1122 条里非边界的 1119 条）做；规则沿用原物体增强（非目标物体、"
+                                  "每个（示教, 非目标物体）2 个名额、S1 投放 / S2 其他技能终态、物理放稳、逐帧检查五项、只存 obj_pos 与 obj_quat 的前 T 帧，其余取 O）；"
+                                  "范围与来源只由原始训练集决定；放稳从 O 的第 0 帧开始；不叠加设施增强 F；变体的键 = 生成示教的键 + 物体 + 名额；两种动作表示共享同一份变体，"
+                                  "标签不变。3 条终态边界示教不产生变体。原始数据的物体变体继续用 libero_goal_states_objaug.hdf5。")
+        f.attrs["generation_config"] = json.dumps({
+            "args": vars(args), "rng": "每个名额 numpy.random.default_rng([2026, 3, i, j, m, s])：i = G1 来源序号，j = 尝试号，m = 物体在 OBJECTS 里的下标，s = 名额",
+            "warmstart": "每次放稳前把 MuJoCo 的 qacc_warmstart 置 0（与历史无关）；原物体增强不复位", "objects": OBJECTS_LIST(),
+            "non_target": {SHORT[t]: st_struct["non_target"][t] for t in (I1, I7, I2)}, "sources": st_struct["sources"],
+            "source_skipped": st_struct["source_skipped"], "end_frame": "s_T（O 的第 T 帧）", "start_frame": "O 的第 0 帧（O 的设施状态）"}, ensure_ascii=False)
+        f.attrs["g2_dual_sha256"] = Pv.sha256_file(G2D_H5)
+        f.attrs["g1_common_sha256"] = Pv.sha256_file(DATA_OUT / "g1_common.hdf5")
+        f.attrs["objaug_sha256"] = Pv.sha256_file(G2O_OLD)
+        f.attrs["extracted_sha256"] = Pv.sha256_file(Config().states_path)
+        f.attrs["split"] = json.dumps({"n_val_demos": 2, "split_seed": 42})
+        f.attrs["split_manifest_sha256"] = Pv.sha256_bytes(manifest.encode("utf-8"))
+        f.attrs["boundary_skipped"] = json.dumps([k for _, _, k in bnd])
+        f.attrs["provenance"] = prov
+        gd = f.create_group("demos")
+        for x in recs:
+            g = gd.create_group(x["key"])
+            acc = [r for r in x["slots"] if r["accepted"]]
+            g.attrs.update(instruction=x["text"], start=0, length=x["T"], end=x["T"], non_target=json.dumps(x["non_target"]), eligible=json.dumps(x["eligible"]),
+                           n_variants=len(acc))
+            for r in acc:
+                z = np.load(vdir / f"{x['key']}__{r['object']}__s{r['slot']}.npz")
+                v = g.require_group(r["object"]).create_group(f"s{r['slot']}")
+                v.create_dataset("obj_pos", data=z["obj_pos"])
+                v.create_dataset("obj_quat", data=z["obj_quat"])
+                at = {"generated_key": x["key"], "object": r["object"], "object_index": r["object_index"], "slot": r["slot"], "sampler": r["sampler"],
+                      "seed": json.dumps(r["seed"]), "support": json.dumps(r["support"]), "source": r["source"], "settled_pose": np.array(r["settled_pose"]),
+                      "height": r["height"], "tilt_deg": r["tilt_deg"]}
+                v.attrs.update(at)
+                written[f"{x['key']}/{r['object']}/s{r['slot']}"] = (z["obj_pos"], z["obj_quat"], at)
+    # 回读
+    rb = {"variants": 0, "arrays_equal": 0, "attrs_equal": 0}
+    eqa = lambda a, b: p4b_same(a, b) if isinstance(b, np.ndarray) else a == b
+    with h5py.File(G2O_H5, "r") as f:
+        rb["demo_keys_equal"] = set(f["demos"].keys()) == {x["key"] for x in recs}
+        found = []
+        f["demos"].visititems(lambda name, obj: found.append(name) if isinstance(obj, h5py.Group) and name.count("/") == 2 else None)
+        rb["variant_keys_equal"] = set(found) == set(written)
+        for name, (a_, b_, at) in written.items():
+            v = f["demos"][name]
+            rb["variants"] += 1
+            rb["arrays_equal"] += int(p4b_same(v["obj_pos"][()], a_) and p4b_same(v["obj_quat"][()], b_))
+            rb["attrs_equal"] += int(set(v.attrs) == set(at) and all(eqa(v.attrs[k_], at[k_]) for k_ in at))
+        rb["T_frames"] = all(f["demos"][n]["obj_pos"].shape[0] == T_of[n.split("/")[0]] for n in written)
+        rb["group_attrs"] = all(int(f["demos"][x["key"]].attrs["n_variants"]) == sum(r["accepted"] for r in x["slots"]) for x in recs)
+    rb["ok"] = rb["demo_keys_equal"] and rb["variant_keys_equal"] and rb["arrays_equal"] == rb["attrs_equal"] == rb["variants"] == len(written) \
+        and rb["T_frames"] and rb["group_attrs"]
+    sha = Pv.sha256_file(G2O_H5)
+    # 统计：指令 × 物体 × 采样方式（计数方式同旧脚本）
+    texts = (I1, I7, I2)
+    stats = defaultdict(g2o_new_stat)
+    for x in recs:
+        for r in x["slots"]:
+            g2o_tally(stats[(x["text"], r["object"], r["sampler"])], r["tries"], r["support"] if r["accepted"] else None)
+    _, per_instr = g2o_stats_json(stats)
+    old_st = json.load(open(str(G2O_OLD).replace(".hdf5", "_stats.json")))
+    # 越出范围：接收变体的放稳位姿 xy 在 [drop_lo, drop_hi] 之外；旧文件按同一口径重算
+    lo_, hi_ = np.array(args.drop_lo), np.array(args.drop_hi)
+    out_of = lambda p: bool(np.any(np.asarray(p[:2]) < lo_) or np.any(np.asarray(p[:2]) > hi_))
+    oor = {"new": {}, "old": {}}
+    for x in recs:
+        for r in x["slots"]:
+            if r["accepted"]:
+                c = oor["new"].setdefault(f"{SHORT[x['text']]}|{r['object']}|{r['sampler']}", [0, 0])
+                c[0] += out_of(r["settled_pose"])
+                c[1] += 1
+    with h5py.File(G2O_OLD, "r") as fo:
+        oa = json.loads(fo.attrs["args"])
+        olo, ohi = np.array(oa["drop_lo"]), np.array(oa["drop_hi"])
+        for task in fo:
+            for demo in fo[task]:
+                for sg in fo[task][demo].values():
+                    for v in sg.values():
+                        p = np.array(v.attrs["settled_pose"])
+                        c = oor["old"].setdefault(f"{sg.attrs['instruction']}|{v.attrs['object']}|{v.attrs['sampler']}", [0, 0])
+                        c[0] += bool(np.any(p[:2] < olo) or np.any(p[:2] > ohi))
+                        c[1] += 1
+    oor_sum = {k: {smp: [sum(v[0] for kk, v in oor[k].items() if kk.endswith("|" + smp)), sum(v[1] for kk, v in oor[k].items() if kk.endswith("|" + smp))]
+                   for smp in ("S1", "S2")} for k in oor}
+    # 覆盖
+    nt = {t: st_struct["non_target"][t] for t in texts}
+    cov, wcov = {}, {}
+    w_all = 108356
+    for t in texts:
+        X = [x for x in recs if x["text"] == t]
+        has = lambda x, o=None: any(r["accepted"] and (o is None or r["object"] == o) for r in x["slots"])
+        cov[SHORT[t]] = {"demos": len(X), "with_variant": sum(has(x) for x in X), **{o: sum(has(x, o) for x in X) for o in nt[t]}}
+        wcov[SHORT[t]] = {"windows": sum(x["T"] - 7 for x in X), "with_variant": sum(x["T"] - 7 for x in X if has(x)),
+                          **{o: sum(x["T"] - 7 for x in X if has(x, o)) for o in nt[t]}}
+    w_bnd = st_struct["boundary_windows"]
+    w_cov = sum(v["with_variant"] for v in wcov.values())
+    by_obj = {}
+    for o in OBJECTS_LIST():
+        D_ = [x for x in recs if o in x["non_target"]]
+        if D_:
+            by_obj[o] = {"demos": len(D_), "with_variant": sum(any(r["accepted"] and r["object"] == o for r in x["slots"]) for x in D_),
+                         "windows_with_variant": sum(x["T"] - 7 for x in D_ if any(r["accepted"] and r["object"] == o for r in x["slots"]))}
+    slots_n = sum(len(x["slots"]) for x in recs)
+    filled = sum(r["accepted"] for x in recs for r in x["slots"])
+    attempts = sum(len(r["tries"]) for x in recs for r in x["slots"])
+    st = {"slots": slots_n, "filled": filled, "attempts": attempts, "per_instruction": per_instr, "out_of_range": oor, "out_of_range_by_sampler": oor_sum,
+          "coverage": cov, "window_coverage": wcov, "window_coverage_total": {"covered": w_cov, "all": w_all, "boundary": w_bnd}, "by_object": by_obj,
+          "boundary_skipped": [k for _, _, k in bnd], "o_moved": [], "disp": st_struct["disp"], "sample_consistency": cons, "readback": rb, "sha256": sha,
+          "seconds_parts": sum(p.get("seconds", 0) for p in P), "variants_per_demo": np.bincount([sum(r["accepted"] for r in x["slots"]) for x in recs]).tolist()}
+    with open(stats_path, "x") as fp:
+        json.dump(st, fp, ensure_ascii=False, indent=1, default=float)
+    if not rb["ok"]:
+        raise SystemExit(f"回读不符（{rb}），停下")
+    # 报告
+    zo = {"akita_black_bowl_1": "碗", "cream_cheese_1": "奶酪", "wine_bottle_1": "酒瓶", "plate_1": "盘子"}
+    lg = json.load(open(d / "legacy" / "legacy.json"))
+    sj = st_struct
+    smp_l = json.load(open(d / "sample" / "sample.json"))
+    ex = smp_l["extra"]
+    L = ["# 示教生成 v2 · G2 物体增强 B\n",
+         "设计见 docs/demogen/g2.md（开跑前提交）。只对生成示教做；原始数据的物体变体继续用 libero_goal_states_objaug.hdf5。只生成、核验、报告：不拟合归一化、"
+         "不改采样器、不训练；G1、g2_dual、g2_fix 不变。只描述，不设新门；不进入 G3。\n",
+         "## 1. 第一关、结构核对与与历史无关的检查\n"]
+    sm = lg["summary"]
+    L.append(f"- 第一关（旧模式全量等价，`legacy/`）：528 个原始训练片段，跳过 {len(sm['skipped'])} 段（" + "、".join(sm["skipped"]) + f"），{sm['groups']} 组，"
+             f"{sm['variants']} 个变体；S1 填入 {sm['S1']['filled']}/{sm['S1']['slots']}、试 {sm['S1']['attempts']} 次，S2 填入 {sm['S2']['filled']}/{sm['S2']['slots']}、"
+             f"试 {sm['S2']['attempts']} 次；与 libero_goal_states_objaug.hdf5 的键、形状、dtype、数组、业务属性逐位相同（{lg['compare']['n_items']} 项、"
+             f"{lg['compare']['n_datasets']} 个数组）；统计与旧 _stats.json 相同：" + "、".join(f"{k} {v}" for k, v in lg["stats_equal_old"].items()) + "。")
+    L.append(f"- 结构核对：非目标清单与旧文件相同 {sj['non_target_equal']}；投放区端点逐位相同 {sj['drop_equal']}（x {sj['drop_lo'][0]!r}~{sj['drop_hi'][0]!r}，"
+             f"y {sj['drop_lo'][1]!r}~{sj['drop_hi'][1]!r}）；S2 终态池 " + "、".join(f"{zo[o]} {n}" for o, n in sj["sources"].items())
+             + f"，跳过的终态与旧文件相同 {sj['source_skipped_equal']}，来源列表与旧模式相同 {sj['source_order_equal_legacy']}；1119 条与 g2_dual 逐位相同 {sj['dual_equal']}；"
+             f"原片段起止谓词不成立的恰好是 3 条边界示教 {sj['goal_false'] == sj['boundary']}；非目标物体在 O 上动了 ≥ 1 厘米 {len(sj['o_moved'])} 条；名额 "
+             + "、".join(f"{k} {v}" for k, v in sj["slots"].items()) + f"，合计 {sj['slots_total']}；边界示教 {sj['boundary_windows']} 个窗口；全体 {sj['all_windows']} 个窗口。")
+    h = ex["history"]
+    L.append(f"- 与历史无关：倒序重跑 {sum(h['reverse'].values())}/{len(h['reverse'])} 条、每条新建场景单独跑 {sum(h['solo'].values())}/{len(h['solo'])} 条与正序逐位相同；"
+             f"{h['slot']['key']} 的{zo[h['slot']['object']]}：名额 0 原来试 {h['slot']['slot0_tries']} 次，换种子后试 {h['slot']['alt_tries']} 次，之后的名额 1 与全量里的"
+             f"逐位相同 {h['slot']['after_alt_vs_full']}，单独跑名额 1 也相同 {h['slot']['alone_vs_full']}。热启动在生成模式里每次放稳前置 0。")
+    L.append("\n## 2. 按指令 × 物体 × 采样方式\n")
+    L.append("| 指令 | 物体 | 采样 | 填入 / 名额 | 接收 / 尝试 | 放稳阶段的原因 | 逐帧检查主原因 | 逐帧检查全部命中 | 接触对象 | 支撑集 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|")
+    fmtc = lambda c: "、".join(f"{ZH.get(k, k)} {v}" for k, v in sorted(c.items(), key=lambda kv: -kv[1]) if v) or "—"
+    for t in texts:
+        for o in nt[t]:
+            for smp in ("S1", "S2"):
+                v = per_instr.get(f"{t}|{o}|{smp}")
+                if v is None:
+                    continue
+                ss = {k: c for k, c in v["reasons"].items() if k in SAMPLE_FAIL}
+                pr = {k: c for k, c in v["reasons"].items() if k in REASONS}
+                L.append(f"| {SHORT[t]} | {zo[o]} | {smp} | {v['filled']}/{v['slots']} | {v['accepted']}/{v['attempts']} = {100 * v['accepted'] / max(v['attempts'], 1):.0f}% | "
+                         f"{fmtc(ss)} | {fmtc(pr)} | {fmtc(v['flags'])} | " + ("、".join(f"{k} {c}" for k, c in sorted(v["partners"].items(), key=lambda kv: -kv[1])) or "—")
+                         + " | " + ("、".join(f"{k} {c}" for k, c in sorted(v["support"].items(), key=lambda kv: -kv[1])) or "—") + " |")
+    L.append(f"\n- 合计：名额 {slots_n}，填入 {filled}（{100 * filled / slots_n:.1f}%），尝试 {attempts}，接收 / 尝试 {100 * filled / attempts:.1f}%。")
+    L.append("\n**对照：原始数据的物体增强，同一指令 × 物体**（libero_goal_states_objaug_stats.json，只描述）\n")
+    L.append("| 指令 | 物体 | 采样 | 填入 / 名额 | 接收 / 尝试 | 放稳阶段的原因 | 逐帧检查主原因 | 支撑集 |")
+    L.append("|---|---|---|---|---|---|---|---|")
+    for t in texts:
+        for o in nt[t]:
+            for smp in ("S1", "S2"):
+                v = old_st["per_instruction"].get(f"{t}|{o}|{smp}")
+                if v is None:
+                    continue
+                ss = {k: c for k, c in v["reasons"].items() if k in SAMPLE_FAIL}
+                pr = {k: c for k, c in v["reasons"].items() if k in REASONS}
+                L.append(f"| {SHORT[t]} | {zo[o]} | {smp} | {v['filled']}/{v['slots']} | {v['accepted']}/{v['attempts']} | {fmtc(ss)} | {fmtc(pr)} | "
+                         + ("、".join(f"{k} {c}" for k, c in sorted(v["support"].items(), key=lambda kv: -kv[1])) or "—") + " |")
+    L.append("\n## 3. 越出范围\n")
+    L.append(f"- 接收的变体里，放稳后 xy 越出投放区 [drop_lo, drop_hi]：S1 {oor_sum['new']['S1'][0]}/{oor_sum['new']['S1'][1]}，S2 {oor_sum['new']['S2'][0]}/{oor_sum['new']['S2'][1]}。"
+             f"旧文件按同一口径（settled_pose 的 x 或 y 在范围外）重算：S1 {oor_sum['old']['S1'][0]}/{oor_sum['old']['S1'][1]}，S2 {oor_sum['old']['S2'][0]}/{oor_sum['old']['S2'][1]}"
+             f"（objects.md 记的是 S1 193/1349、S2 79/1303）。")
+    L.append("- 按指令 × 物体 × 采样（越出 / 接收）：" + "；".join(f"{k} {v[0]}/{v[1]}" for k, v in oor["new"].items()) + "。")
+    oreg = {f"{SHORT[t]}|{o}": per_instr.get(f"{t}|{o}|S1", {"reasons": {}})["reasons"].get("out_of_region", 0) for t in texts for o in nt[t]}
+    L.append(f"- S1 抽点失败（设施附近抽不到投放区内的点）：合计 {sum(oreg.values())} 次；" + "、".join(f"{k} {v}" for k, v in oreg.items()) + "。")
+    L.append("\n## 4. 覆盖\n")
+    L.append("| 指令 | 非边界生成示教 | 至少 1 个 B 变体 | 按物体（有该物体变体的示教） | 窗口（有变体的 / 该指令全部） |")
+    L.append("|---|---|---|---|---|")
+    for t in texts:
+        c_, w_ = cov[SHORT[t]], wcov[SHORT[t]]
+        L.append(f"| {SHORT[t]} | {c_['demos']} | {c_['with_variant']}（{100 * c_['with_variant'] / c_['demos']:.1f}%） | "
+                 + "、".join(f"{zo[o]} {c_[o]}（{100 * c_[o] / c_['demos']:.1f}%）" for o in nt[t]) + f" | {w_['with_variant']} / {w_['windows']} |")
+    L.append(f"\n- 按窗口加权（分母为全体共同合格 {w_all} 个窗口，按 T − 7）：有 B 变体的示教占 {w_cov} 个窗口 = {100 * w_cov / w_all:.1f}%；按物体："
+             + "；".join(f"{zo[o]} {v['windows_with_variant']} = {100 * v['windows_with_variant'] / w_all:.1f}%（{v['with_variant']}/{v['demos']} 条示教）" for o, v in by_obj.items())
+             + f"。3 条边界示教 {w_bnd} 个窗口（{100 * w_bnd / w_all:.2f}%）不产生变体：" + "、".join(k for _, _, k in bnd) + "。")
+    L.append(f"- 变体合计 {filled} 个；每条示教的变体数分布 {st['variants_per_demo']}（下标 = 变体数）。")
+    L.append("\n## 5. 非目标物体在 O 上的位移\n")
+    L.append("| 指令 | 物体 | 示教数 | 最大（毫米） | ≥ 1 毫米 | ≥ 1 厘米 |")
+    L.append("|---|---|---|---|---|---|")
+    for t in texts:
+        for o in nt[t]:
+            v = sj["disp"][f"{SHORT[t]}|{o}|non_boundary"]
+            L.append(f"| {SHORT[t]} | {zo[o]} | {v['n']} | {v['max_mm']:.2f} | {v['ge_1mm']} | {v['ge_1cm']} |")
+    L.append("\n- 含 3 条边界示教（1122 条）时：" + "；".join(f"{SHORT[t]} {zo[o]} 最大 {sj['disp'][f'{SHORT[t]}|{o}|all_1122']['max_mm']:.2f} 毫米、≥ 1 毫米 "
+                                                       f"{sj['disp'][f'{SHORT[t]}|{o}|all_1122']['ge_1mm']} 条" for t in texts for o in nt[t]) + "。")
+    L.append("- ≥ 8 毫米的（接近 9 毫米，只列出）：" + ("；".join(f"{k} {zo[o]} {mm:.2f}" for k, o, mm in sj["near_9mm"]) or "无") + "。")
+    L.append("\n## 6. 小样本、拒绝路径、一致性与成本\n")
+    L.append("- 小样本（与 F 相同的 6 条）与全量里同一批键：" + "；".join(f"{c_['key'].split('__', 1)[1]} {'相同' if c_['record'] and c_['variants'] else '**不同**'}"
+                                                              f"（{c_['n_variants']} 个变体）" for c_ in cons) + "。")
+    L.append(f"- 边界示教 {ex['boundary']['key']}：原片段起止谓词成立 {ex['boundary']['goal_ok']}，名额 {ex['boundary']['slots']}、变体 {ex['boundary']['variants']}（按规则跳过）。")
+    L.append("- 小样本里自然出现的拒绝路径：" + "、".join(f"{ZH.get(k, k)} {v}" for k, v in sorted(ex["natural"].items()) if not k.startswith("flag:")) + "。")
+    L.append("- 构造的拒绝路径（生成示教上，同一套函数）：")
+    for c_ in ex["constructed"]:
+        L.append(f"  - {c_['case']}（{c_['key'].split('__', 1)[1]}）：预期 {c_['expect']}，实际 {c_['got']}，{'符合' if c_['ok'] else '**不符**'}"
+                 + (f"；{c_['where']}" if c_.get("where") else "") + (f"；{c_['note']}" if c_.get("note") else ""))
+    full_nat = Counter()
+    for x in recs:
+        for r in x["slots"]:
+            for t_ in r["tries"]:
+                if t_["reason"] is not None:
+                    full_nat[t_["reason"]] += 1
+    L.append("- 全量里出现的各种原因（次数）：" + "、".join(f"{ZH.get(k, k)} {v}" for k, v in full_nat.most_common()) + "。")
+    L.append(f"- 回读：示教键 {rb['demo_keys_equal']}、变体键 {rb['variant_keys_equal']}，{rb['arrays_equal']}/{rb['variants']} 个变体的数组、{rb['attrs_equal']}/{rb['variants']} 的属性逐位相同；"
+             f"都是前 T 帧 {rb['T_frames']}；示教组的变体数 {rb['group_attrs']}。`data/cerebel/demogen/g2_obj.hdf5` 的 SHA-256 `{sha}`。")
+    L.append(f"- 成本：全量 {len(P)} 份的墙钟合计 {st['seconds_parts']:.0f} 秒（并行前）；第一关 {lg['seconds']:.0f} 秒；结构核对 {sj['seconds']:.0f} 秒；小样本 {smp_l['seconds']:.0f} 秒。")
+    L.append("\n口径：只描述；不设新门；不进入 G3。")
+    st["full_reasons"] = dict(full_nat)
+    write(d, L, st)
+
+
+def OBJECTS_LIST():
+    from cerebel.envs.libero.specs import OBJECTS
+    return list(OBJECTS)
+
+
+def cmd_g2o(args):
+    if args.legacy:
+        return g2o_legacy(args)
+    if args.struct:
+        return g2o_struct(args)
+    if args.write:
+        return g2o_write(args)
+    return g2o_part(args)
+
+
 def cmd_g1(args):
     step = args.step
     if step == "requests":
@@ -7323,7 +8325,7 @@ def cmd_p25(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4", "p4b", "g1", "g2a", "g2b", "g0c", "g2d", "g2f"))
+    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4", "p4b", "g1", "g2a", "g2b", "g0c", "g2d", "g2f", "g2o"))
     ap.add_argument("--force", action="store_true")                 # 覆盖已有报告（只在核对代码时用）
     ap.add_argument("--group", default=None)                        # p25：A / B / C / D
     ap.add_argument("--report", action="store_true")                # p25 / p26：合并、出报告
@@ -7347,11 +8349,12 @@ def main():
     ap.add_argument("--legacy", action="store_true")                # g2f：旧模式全量等价
     ap.add_argument("--struct", action="store_true")                # g2f：结构预期
     ap.add_argument("--sample", action="store_true")                # g2f：小样本
-    ap.add_argument("--write", action="store_true")                 # g2f：写出变体文件、回读、报告                  # g2a：建立输出目录（已存在时拒绝）
+    ap.add_argument("--write", action="store_true")                 # g2f / g2o：写出变体文件、回读、报告                  # g2a：建立输出目录（已存在时拒绝）
+    ap.add_argument("--tasks", default=None)                        # g2o --legacy：只处理这些任务（逗号分隔；暂存目录里的冒烟用）
     ap.add_argument("--tag", default="")                            # g1 --step regression / regression_merge：输出文件名的后缀（默认无）
     args = ap.parse_args()
     {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25, "p26": cmd_p26, "p26b": cmd_p26b, "p26c": cmd_p26c, "p4": cmd_p4,
-     "p4b": cmd_p4b, "g1": cmd_g1, "g2a": cmd_g2a, "g2b": cmd_g2b, "g0c": cmd_g0c, "g2d": cmd_g2d, "g2f": cmd_g2f}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
+     "p4b": cmd_p4b, "g1": cmd_g1, "g2a": cmd_g2a, "g2b": cmd_g2b, "g0c": cmd_g0c, "g2d": cmd_g2d, "g2f": cmd_g2f, "g2o": cmd_g2o}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
 
 
 if __name__ == "__main__":
