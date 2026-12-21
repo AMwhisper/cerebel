@@ -3215,7 +3215,7 @@ def p4b_report(args):
     rp_ = [r for r in rsr if r["common"]]
     if rp_:
         L.append(f"- 第 5 步：恢复的 {len(rp_)} 条增量重放全部终态成功，TCP 与绝对模式之差每条最大值的最大 "
-                 f"{max(r['delta_replay']['tcp_dev_mm_max'] for r in rp_):.4f} 毫米（排查线 0.1）。")
+                 f"{max(r['delta_replay']['tcp_dev_mm_max'] for r in rp_):.2g} 毫米（排查线 0.1）。")
 
     # ---------------- 1. 主结果 ----------------
     L.append("\n## 1. 主结果\n")
@@ -3315,8 +3315,8 @@ def p4b_report(args):
         gg = [r for r in rsr if grp(r) == g]
         L.append(f"  - {g}：暂停 W1 {sum(r['pause']['n_pause_w1'] for r in gg)}、W2 {sum(r['pause']['n_pause_w2'] for r in gg)}；"
                  f"补救失败 {sum(bool(r['pause']['failed']) for r in gg)}/{len(gg)}（"
-                 + "、".join(f"{k} {v}" for k, v in sorted({x: sum((r['pause']['failed'] or {}).get('reason') == x for r in gg) for x in FAIL_ORDER}.items()) if v)
-                 + "）。")
+                 + ("、".join(f"{k} {v}" for k, v in sorted({x: sum((r['pause']['failed'] or {}).get('reason') == x for r in gg) for x in FAIL_ORDER}.items()) if v)
+                    or "无") + "）。")
     # 补救失败与附表风险列
     fl_rows = [r for r in rsr if r["pause"]["failed"]]
     fixed = [r for r in fl_rows if r["pause"]["failed"]["reason"] == "固定步越界"]
@@ -3387,7 +3387,7 @@ def p4b_report(args):
     L.append("\n## 7. 增量重放（恢复的示教）\n")
     if rec_:
         dv = [r["delta_replay"]["tcp_dev_mm_max"] for r in rec_]
-        L.append(f"- 终态成功 {sum(r['delta_replay']['success'] for r in rec_)}/{nrec}；TCP 与绝对模式之差（每条的最大值）中位 {np.median(dv):.4f}、最大 {max(dv):.4f} 毫米。")
+        L.append(f"- 终态成功 {sum(r['delta_replay']['success'] for r in rec_)}/{nrec}；TCP 与绝对模式之差（每条的最大值）中位 {np.median(dv):.2g}、最大 {max(dv):.2g} 毫米。")
     else:
         L.append("- 没有恢复的示教。")
 
