@@ -29,6 +29,10 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest tests/test_augment_objects.py -s        
   （支撑集里的刚体在片段中位移 ≥ 1 毫米）、目标谓词（第一帧为真或结束帧为假，同 A′）。
 - 变体存每帧重新读出的 `obj_pos`、`obj_quat`（与提取同一套读法），其余原始量和动作取原片段；接入训练同 A′（`--aug` 可以给多个文件）。
 
+- **代码位置的更新（2026-12-21，G2 物体增强 B）**：核心（ObjectAugmenter、segment_end、primary、collect_sources 与常量、两个四元数换算、tilt_deg）原样搬到 `src/cerebel/demogen/objaug.py`，
+  `scripts/augment_objects.py` 改为从这里导入（名字不变；collect_sources 用到的 h5py、LIBERO 场景、OBJ_UNMOVED_TOL 改在函数里导入）。重构后的旧脚本重新生成的变体文件，
+  与 libero_goal_states_objaug.hdf5 的键、形状、dtype、数组、业务属性逐位相同，_stats.json（除输出路径与耗时外）也相同；见 [G2 的物体增强 B](../demogen/g2.md)。
+
 **测试**（`tests/test_augment_objects.py`，9 项通过）：不换物体时与原提取逐位相同；S2 换算后酒瓶相对酒架标记点的位置与源示教相同
 （两边的标记点只用 XML 文本算，差 0.000000 毫米）；酒瓶放稳在酒架上的变体经 LIBERO 完整重读逐位相同；机械臂接触、拉开抽屉撞上
 （设施部件接触）、物体接触、谓词改变、支撑件移动五种拒绝；`variant_obs` 只改该物体的 9 维，A′ 与物体变体合并读取时 A′ 部分不变。

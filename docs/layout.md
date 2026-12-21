@@ -12,7 +12,7 @@ cerebel/
 │   ├── protocols.py         # 接口（只依赖 numpy）：State / StateSpec / ControlSpec、动作命令 PolicyAction / EefDelta / EefTarget、Event / Command、MiddleStatus；Scene / Planner / MiddleLayer 协议（见"分层与接口"）
 │   ├── control.py           # 控制适配层 ControlAdapter：中间层的动作命令 → 环境的控制命令；LIBERO_OSC_ACTIONS（增量动作）、EEF_TARGET_ACTIONS（基座系目标）
 │   ├── actions.py           # 动作表示的换算（只依赖 numpy）：增量 → 控制器目标（OSC_POSE 的公式）、世界系 ↔ 基座系、四元数 / 轴角 / 6D、10 维目标标签
-│   ├── demogen/             # 示教生成 v2（见"示教生成 v2"）：design.py（冻结的设计：事件、过渡窗口、偏移轨迹）、stats.py（P1 的统计）、sources.py（来源示教，P3）、labels.py（命令与两种标签）、replay.py（闭环重放与筛选，P2、P4；P2.6-C 的截段起点与完整快照；P4b 的逐步决定命令的重放；G1 的接触边界 k）、fidelity.py（P2.5 忠实度对照）、onestep.py（P2.6 第二轮的单步检验）、pause.py（P4b 的暂停式推进）、fixaug.py（反事实设施增强 A′ 的核心，augment_fixtures.py 与 G2 的设施增强 F 共用）
+│   ├── demogen/             # 示教生成 v2（见"示教生成 v2"）：design.py（冻结的设计：事件、过渡窗口、偏移轨迹）、stats.py（P1 的统计）、sources.py（来源示教，P3）、labels.py（命令与两种标签）、replay.py（闭环重放与筛选，P2、P4；P2.6-C 的截段起点与完整快照；P4b 的逐步决定命令的重放；G1 的接触边界 k）、fidelity.py（P2.5 忠实度对照）、onestep.py（P2.6 第二轮的单步检验）、pause.py（P4b 的暂停式推进）、fixaug.py（反事实设施增强 A′ 的核心，augment_fixtures.py 与 G2 的设施增强 F 共用）、objaug.py（物体状态增强的核心，augment_objects.py 与 G2 的物体增强 B 共用）
 │   ├── provenance.py        # 训练产物的来源信息（只用标准库）：git 提交号、未提交改动的 diff 与哈希、environment.yml 的哈希、命令行；数据文件的哈希、划分清单的哈希
 │   ├── runtime/             # 运行时：中间层与运行循环（不依赖上层）；公开名字都从 cerebel.runtime 导入；python -m cerebel.runtime 自检
 │   │   ├── middle.py        # 中间层 Cerebel（满足 MiddleLayer：act → 动作命令、observe → 事件、status() 快照、check_first）
@@ -76,7 +76,7 @@ cerebel/
 │   ├── augment_object_states.py  # 物体增强的第一版（开环重放原动作，输出 LIBERO 格式），只作参考；流水线用 augment_objects.py（开环重放会累积误差）
 │   ├── filter_object_variants.py  # 从物体变体文件里删掉一类变体（留一法），其余原样复制并逐个核对
 │   ├── train_pusht.py       # Push-T 训练（warm-up + 余弦学习率、EMA、梯度裁剪、可选环境评估；Push-T 遗留）
-│   ├── demogen.py           # 示教生成 v2 的各阶段（p1 / p3 / p2 / p25 / p26 / p26b / p26c / p4 / p4b / g1 / g2a / g2b / g0c / g2d / g2f）→ runs/demogen/<阶段>/（g2a → g2_audit/，g2b → g2_bowl/，g0c → g2_proxy/，g2d → g2_dual/，g2f → g2_fix/）
+│   ├── demogen.py           # 示教生成 v2 的各阶段（p1 / p3 / p2 / p25 / p26 / p26b / p26c / p4 / p4b / g1 / g2a / g2b / g0c / g2d / g2f / g2o）→ runs/demogen/<阶段>/（g2a → g2_audit/，g2b → g2_bowl/，g0c → g2_proxy/，g2d → g2_dual/，g2f → g2_fix/，g2o → g2_obj/）
 │   ├── eval_ckpt.py         # 用更多回合单独评估 Push-T checkpoint（从同目录导入 train_pusht，脚本之间仅剩的一处导入；Push-T 遗留）
 │   └── refactor/            # 结构重构的核对工具（见"重构核对工具"）：run_golden.sh、check_golden.sh、trace_diff.py、train_smoke.sh、train_trace_diff.py
 ├── tests/                   # 单元测试：python tests/<文件>.py 或 pytest tests/
