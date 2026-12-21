@@ -5590,6 +5590,452 @@ def cmd_g2a(args):
     return g2a_part(args)
 
 
+# ======================================================================
+# G2 第 0 步之二：#7 碗的运动审计（设计见 docs/demogen/g2.md；只读，不改 G1 与 g2_audit 的结果）
+# ======================================================================
+G2B_DIR = OUT / "g2_bowl"
+G2B_BOWL = "akita_black_bowl_1"
+G2B_THR = (2.0, 5.0, 10.0)                       # 毫米；10 是复审的触发线，2、5 只作描述
+G2B_TOUCH_ZH = {"palm": "手掌", "finger_l": "左指", "finger_r": "右指", "cream_cheese_1": "奶酪", "arm": "手臂"}
+G2B_SEGS = ("[0,t_c)", "[t_c,t_lift)", "[t_lift,t_r)", "[t_r,T)")
+
+
+def g2b_zaxis(q):
+    """四元数（wxyz，单位）→ 旋转矩阵的第三列（刚体的 z 轴，世界系）。"""
+    w, x, y, z = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
+    return np.stack([2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)], axis=-1)
+
+
+def g2b_mj_normalize4(v):
+    """MuJoCo 的 mju_normalize4（xquat 由自由关节的 qpos 四元数这样得到）：模长与 1 差 ≤ mjMINVAL（1e-15）时原样，否则乘以 1 / 模长。"""
+    n = np.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3])
+    if n < 1e-15:
+        return np.array([1.0, 0.0, 0.0, 0.0])
+    if abs(n - 1) <= 1e-15:
+        return np.array(v, dtype=np.float64)
+    inv = 1 / n
+    return np.array([v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv])
+
+
+def g2b_metrics(rec, step0, T, s):
+    """碗在正式重放全部子步上的运动与接触（时间轴用来源的 t_c、t_lift、t_r）。→ (指标 dict, 序列 dict)。
+    位移相对正式重放第 0 步第 0 个子步；倾角 = 碗的 z 轴与参照时刻 z 轴的夹角。接触只算与碗的、排除支撑面（第 0 步第 0 个子步时与碗接触的非机器人类别）。"""
+    from cerebel.demogen.replay import ROBOT, class_ids
+    from cerebel.envs.libero.specs import OBJECTS
+    from cerebel.envs.libero.substeps import KINDS
+    meta = rec["meta"]
+    rep = np.where(meta[:, 2] == KINDS.index("step"))[0]
+    st, su = meta[rep, 0] - step0, meta[rep, 1]
+    ib, ic = OBJECTS.index(G2B_BOWL), OBJECTS.index(s["obj"])
+    P, Q = rec["obj_pos"][rep, ib], rec["obj_quat"][rep, ib]
+    d3 = 1000 * np.linalg.norm(P - P[0], axis=1)
+    dh = 1000 * np.linalg.norm(P[:, :2] - P[0, :2], axis=1)
+    zz = g2b_zaxis(Q)
+    tilt = np.degrees(np.arccos(np.clip(zz @ zz[0], -1.0, 1.0)))
+    tc, tl, tr = s["t_c"], s["t_lift"], s["t_r"]
+    seg = {}
+    for name, a, b in zip(G2B_SEGS, (0, tc, tl, tr), (tc, tl, tr, T)):
+        m = (st >= a) & (st < b)
+        if m.any():
+            e = np.where(m)[0][-1]
+            seg[name] = {"d3_max": float(d3[m].max()), "dh_max": float(dh[m].max()), "tilt_max": float(tilt[m].max()),
+                         "d3_end": float(d3[e]), "dh_end": float(dh[e]), "tilt_end": float(tilt[e])}
+    pre = st < tr
+    out = {"review_d3": float(d3[pre].max()), "review_dh": float(dh[pre].max()), "review_tilt": float(tilt[pre].max()), "segments": seg,
+           "full_d3": float(d3.max())}
+    fr = su == 0                                     # 帧 s_t（t = 0…T − 1）
+    cz = rec["obj_pos"][rep, ic, 2][fr]
+    up = np.where(cz - cz[0] >= 0.02)[0]
+    out["gen_lift"] = int(st[fr][up[0]]) if len(up) else None
+    # 接触
+    cls = list(rec["classes"])
+    bci = cls.index(G2B_BOWL)
+    cc, sub = rec["contact_class"], rec["contact_sub"]
+    pos_of = np.full(len(meta), -1)
+    pos_of[rep] = np.arange(len(rep))
+    has_b = (cc == bci).any(axis=1) & (pos_of[sub] >= 0)
+    other = np.where(cc[:, 0] == bci, cc[:, 1], cc[:, 0])
+    rob = set(class_ids(rec, ROBOT))
+    sup = {int(other[j]) for j in np.where(has_b & (sub == rep[0]))[0]} - rob
+    cheese = cls.index(s["obj"])
+    rel = has_b & ~np.isin(other, list(sup)) & (other != bci)
+    out["support"] = sorted(cls[k] for k in sup)
+    ft = None
+    if rel.any():
+        jj = np.where(rel)[0]
+        p0 = int(pos_of[sub[jj]].min())
+        who = sorted({cls[int(other[j])] for j in jj if pos_of[sub[j]] == p0})
+        ft = {"pos": p0, "step": int(st[p0]), "substep": int(su[p0]), "who": who}
+    out["first_touch"] = ft
+    cbj = np.where(has_b & (other == cheese))[0]
+    cb = None
+    if len(cbj):
+        p0 = int(pos_of[sub[cbj]].min())
+        cb = {"pos": p0, "step": int(st[p0]), "substep": int(su[p0])}
+    out["first_cheese_bowl"] = cb
+    out["before_cheese_bowl_d3"] = (float(d3[:cb["pos"]].max()) if cb["pos"] > 0 else 0.0) if cb else out["review_d3"]
+    cr = {}
+    for thr in G2B_THR:
+        ix = np.where(d3 >= thr)[0]
+        if not len(ix):
+            cr[f"{thr:g}"] = None
+            continue
+        p = int(ix[0])
+        rel_t = "没有触碰" if ft is None else ("越线早于触碰" if p < ft["pos"] else ("同一子步" if p == ft["pos"] else "越线晚于触碰"))
+        cr[f"{thr:g}"] = {"pos": p, "step": int(st[p]), "substep": int(su[p]), "vs_touch": rel_t, "vs_close": "早于闭合" if st[p] < tc else "不早于闭合"}
+    out["crossing"] = cr
+    dur = {}
+    for k in sorted({int(other[j]) for j in np.where(rel)[0]} | ({cheese} if len(cbj) else set())):
+        jj = np.where(has_b & (other == k))[0]
+        rows = np.unique(pos_of[sub[jj]])
+        dur[cls[k]] = {name: 2.0 * int(((st[rows] >= a) & (st[rows] < b)).sum()) for name, a, b in zip(G2B_SEGS, (0, tc, tl, tr), (tc, tl, tr, T))}
+        dur[cls[k]]["first"] = [int(st[rows[0]]), int(su[rows[0]])]
+    out["durations_ms"] = dur
+    return out, {"d3": d3.astype(np.float32), "dh": dh.astype(np.float32), "tilt": tilt.astype(np.float32)}
+
+
+def g2b_init(args):
+    if G2B_DIR.exists():
+        raise SystemExit(f"{G2B_DIR} 已存在，不覆盖")
+    for sub in ("parts", "series", "curves"):
+        (G2B_DIR / sub).mkdir(parents=True)
+    print(f"建立 {G2B_DIR}")
+
+
+def g2b_part(args):
+    """一份（#7 的来源，按来源分份）：用 g2a 的原路径复现 #7 全部物理接受的示教与零偏移参照（g1_source_ctx、g1_attempt），同轨核对，量碗的运动与接触。"""
+    import time
+    if not G2B_DIR.exists():
+        raise SystemExit(f"{G2B_DIR} 不存在：先跑 g2b --init")
+    path = G2B_DIR / "parts" / f"part{args.part}of{args.nparts}.json"
+    if path.exists():
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    reqs, h = g1_load_requests()
+    srcs = g1_sources()
+    byij = {(q["i"], q["j"]): q for q in reqs["requests"]}
+    g1rows = json.load(open(G1_DIR / "results.json"))["rows"]
+    acc = {}
+    for r in g1rows:
+        if r["text"] == I7 and r["category"] in (G1_COMMON, G1_ABS):
+            acc.setdefault(r["i"], []).append(r)
+    audit = {}
+    for line in open(G2A_DIR / "contacts.jsonl"):
+        x = json.loads(line)
+        if x["text"] == I7:
+            audit[(x["task"], x["demo"], x["j"])] = x
+    g1src = g1_done_records()
+    idx7 = [i for i, s in enumerate(srcs) if s["text"] == I7]
+    ctx = G1Ctx()
+    out = {"sources": [], "demos": []}
+    for k, i in enumerate(idx7):
+        if k * args.nparts // len(idx7) != args.part:
+            continue
+        t0 = time.perf_counter()
+        s = srcs[i]
+        sc = g1_source_ctx(ctx, s)
+        rec0 = g1src[i]
+        chk = {"faithful": sc["faithful"] == rec0["faithful"], "grasp": sc["grasp"] == rec0["grasp"], "fallback": sc["fallback"] == rec0["fallback"]}
+        T, tl = s["T"], s["t_lift"]
+        z = sc["z"]
+        st0z = g2a_align(z["rec"], T)
+        zm, zs = g2b_metrics(z["rec"], st0z, T, s)
+        np.savez_compressed(G2B_DIR / "series" / f"zero__{s['task']}__{s['demo']}.npz", **zs)
+        bn = sc["rp"].scene.physics.model.body_id2name
+        m_ = sc["rp"].scene.physics.model
+        qa, _ = sc["rp"].scene.physics._free_joint(G2B_BOWL)
+        jid = int(m_.body_jntadr[m_.body_name2id(sc["rp"].scene.physics.object_root_body(G2B_BOWL))])
+        joint_ok = int(m_.jnt_type[jid]) == 0 and int(m_.jnt_qposadr[jid]) == qa and m_.body_id2name(int(m_.jnt_bodyid[jid])) == f"{G2B_BOWL}_main"
+        out["sources"].append({"i": i, "task": s["task"], "demo": s["demo"], "checks": chk, "joint_ok": joint_ok, "bowl_qposadr": qa, "zero": zm,
+                               "n_accepted": len(acc.get(i, []))})
+        if not all(chk.values()) or not joint_ok:
+            path.write_text(json.dumps({**out, "stopped": True}, ensure_ascii=False, default=float))
+            raise SystemExit(f"来源 {i}：零偏移参照或碗的关节核对不符（{chk}，关节 {joint_ok}），停下")
+        cmap = z["cmap"]
+        for r in sorted(acc.get(i, []), key=lambda x: x["j"]):
+            j = r["j"]
+            q = byij[(i, j)]
+            row, arr = g1_attempt(ctx, sc, q["offset"], j, {"i": i, "j": j, "seed": q["seed"], "r": q["r"], "theta": q["theta"]})
+            rec = ctx.rp.scene.substeps.arrays()
+            sub_ = "common" if r["category"] == G1_COMMON else "absolute_only"
+            zf = np.load(G1_DIR / "npz" / sub_ / f"{s['task']}__{s['demo']}__{j:02d}.npz")
+            c = {"all_arrays": all(p4b_same(arr[k_], zf[k_]) for k_ in zf.files), "category": row["category"] == r["category"],
+                 "L_act": [row["L1_act"], row["L2_act"]] == [r["L1_act"], r["L2_act"]]}
+            st0 = g2a_align(rec, T)
+            rep_f = np.where((rec["meta"][:, 0] >= st0) & (rec["meta"][:, 1] == 0))[0]      # 每个正式步第 0 个子步 = 帧 s_t
+            from cerebel.envs.libero.specs import OBJECTS
+            ib = OBJECTS.index(G2B_BOWL)
+            c["bowl_pos_eq_qpos"] = p4b_same(rec["obj_pos"][rep_f, ib], arr["flats"][:T, 1 + qa:1 + qa + 3])
+            qq = arr["flats"][:T, 1 + qa + 3:1 + qa + 7]
+            c["bowl_quat_eq_mj_normalized_qpos"] = p4b_same(rec["obj_quat"][rep_f, ib], np.array([g2b_mj_normalize4(v) for v in qq]))
+            quat_raw_equal = int((rec["obj_quat"][rep_f, ib] == qq).all(axis=1).sum())    # 只作记录：qpos 模长与 1 差 > 1e-15 的帧，xquat 是归一化后的值
+            L1, L2 = row["L1_act"], row["L2_act"]
+            mg, mz = g2a_masks(rec, st0, tl, L1, L2), g2a_masks(z["rec"], st0z, tl, L1, L2)
+            ap = g2a_compare(g2a_contacts(rec, st0, mg, cmap, G2A_ARMPALM, bn), g2a_contacts(z["rec"], st0z, mz, cmap, G2A_ARMPALM, bn))
+            fg = g2a_compare(g2a_contacts(rec, st0, mg, cmap, ("finger_l", "finger_r"), bn),
+                             g2a_contacts(z["rec"], st0z, mz, cmap, ("finger_l", "finger_r"), bn))
+            ref = audit[(s["task"], s["demo"], j)]
+            rt = lambda x: json.loads(json.dumps(x, default=float))
+            c["audit_contacts"] = rt(ap) == ref["armpalm"] and rt(fg) == ref["fingers"]
+            gm, gs = g2b_metrics(rec, st0, T, s)
+            np.savez_compressed(G2B_DIR / "series" / f"{s['task']}__{s['demo']}__{j:02d}.npz", **gs)
+            out["demos"].append({"i": i, "j": j, "task": s["task"], "demo": s["demo"], "category": r["category"], "achieved": r["achieved"],
+                                 "quat_raw_equal_frames": [quat_raw_equal, T],
+                                 "requested": r["requested"], "flag": (r.get("delta_check") or {}).get("flag"),
+                                 "t_c": s["t_c"], "t_lift": tl, "t_r": s["t_r"], "T": T, "checks": c, "gen": gm})
+            if not all(c.values()):
+                path.write_text(json.dumps({**out, "stopped": True}, ensure_ascii=False, default=float))
+                raise SystemExit(f"{SHORT[s['text']]} {s['demo']} 尝试 {j}：同轨核对不符（{[k_ for k_, v in c.items() if not v]}），停下")
+        out["sources"][-1]["wall"] = time.perf_counter() - t0
+        print(f"[G2b {i:03d} #7 {s['demo']}] 复现 {len(acc.get(i, []))} 条，同轨核对全部相同；零偏移 step < t_r 最大三维位移 {zm['review_d3']:.2f} 毫米"
+              f"（{time.perf_counter() - t0:.0f} 秒）", flush=True)
+    ctx.close()
+    out["cost"] = ctx.cost
+    path.write_text(json.dumps(out, ensure_ascii=False, default=float))
+    print(f"写入 {path}")
+
+
+def g2b_report(args):
+    """合并、交叉检查、出报告：runs/demogen/g2_bowl/report.md、results.json、bowl_table.jsonl（逐条表）、sametrack.json、curves/。"""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    d = G2B_DIR
+    if (d / "report.md").exists():
+        raise SystemExit(f"{d}/report.md 已存在，不覆盖")
+    P = [json.load(open(f)) for f in sorted((d / "parts").glob("part*of*.json"))]
+    if any(p.get("stopped") for p in P):
+        raise SystemExit("有中途停下的份，停下")
+    srcs_out = sorted((x for p in P for x in p["sources"]), key=lambda x: x["i"])
+    demos = sorted((x for p in P for x in p["demos"]), key=lambda x: (x["i"], x["j"]))
+    g1rows = json.load(open(G1_DIR / "results.json"))["rows"]
+    want = {(r["task"], r["demo"], r["j"]) for r in g1rows if r["text"] == I7 and r["category"] in (G1_COMMON, G1_ABS)}
+    if {(x["task"], x["demo"], x["j"]) for x in demos} != want or len(demos) != len(want) or len(srcs_out) != 43:
+        raise SystemExit(f"复现不完整（来源 {len(srcs_out)}、示教 {len(demos)}/{len(want)}），停下")
+    zero = {(x["task"], x["demo"]): x["zero"] for x in srcs_out}
+    # 第 0 步审计里的"81 条"
+    f81 = set()
+    for line in open(G2A_DIR / "contacts.jsonl"):
+        x = json.loads(line)
+        if x["text"] == I7 and x["category"] == G1_COMMON and any((v["diff_mm"] or 0) > 1.0 for p in x["armpalm"] for v in p["stages"].values()):
+            f81.add((x["task"], x["demo"], x["j"]))
+    if len(f81) != 81:
+        raise SystemExit(f"第 0 步审计里的 #7 深度差 > 1 毫米的共同合格是 {len(f81)} 条，不是 81，停下")
+    key = lambda x: (x["task"], x["demo"], x["j"])
+    # 交叉检查：共同集合 NPZ 的 flats[0 : t_lift + 1]（含来源 t_lift 那一帧），碗相对第 0 帧的最大水平位移；碗自由关节的 qpos 起点取各份核对过的值
+    qas = {x["bowl_qposadr"] for x in srcs_out}
+    if len(qas) != 1:
+        raise SystemExit(f"碗自由关节的 qpos 起点不唯一（{qas}），停下")
+    qa = qas.pop()
+    hmax = {}
+    for x in demos:
+        if x["category"] != G1_COMMON:
+            continue
+        fl = np.load(G1_DIR / "npz" / "common" / f"{x['task']}__{x['demo']}__{x['j']:02d}.npz")["flats"]
+        p = fl[:x["t_lift"] + 1, 1 + qa:1 + qa + 2]
+        hmax[key(x)] = float(1000 * np.linalg.norm(p - p[0], axis=1).max())
+    over = [k_ for k_, v in hmax.items() if v > 10.0]
+    over_not81 = [k_ for k_ in over if k_ not in f81]
+    v14 = hmax[("put_the_cream_cheese_in_the_bowl", "demo_14", 32)]
+    xcheck = {"over10": len(over), "over10_not81": len(over_not81), "demo_14_j32_mm": round(v14, 2), "cases": [f"{k_[1]} j{k_[2]}" for k_ in sorted(over)]}
+    ok_x = xcheck["over10"] == 14 and xcheck["over10_not81"] == 12 and xcheck["demo_14_j32_mm"] == 35.85
+    (d / "crosscheck.json").write_text(json.dumps({**xcheck, "values": {f"{k_[1]} j{k_[2]}": hmax[k_] for k_ in sorted(over)}, "ok": ok_x}, ensure_ascii=False, indent=1))
+    if not ok_x:
+        raise SystemExit(f"交叉检查与预期不同（{xcheck}），取法可能有误，停下")
+    # 逐条表
+    for x in demos:
+        x["zero"] = zero[(x["task"], x["demo"])]
+        x["in81"] = key(x) in f81
+        x["sector"] = g1_sector(x["achieved"])
+        x["g10"], x["z10"] = x["gen"]["review_d3"] >= 10.0, x["zero"]["review_d3"] >= 10.0
+    com = [x for x in demos if x["category"] == G1_COMMON]
+    abs_ = [x for x in demos if x["category"] == G1_ABS]
+    L = ["# 示教生成 v2 · G2 第 0 步之二：#7 碗的运动审计\n",
+         "设计、判据与预测见 docs/demogen/g2.md（开跑前提交）。只读复现与统计：不改 G1 与 g2_audit 的结果，不剔除、不设新门槛。"
+         "10 毫米只是复审的触发线，2、5 毫米只作描述。只描述，不做假设检验。\n"]
+    data = {}
+    nc = {k_: sum(x["checks"][k_] for x in demos) for k_ in demos[0]["checks"]}
+    L.append("## 1. 同轨核对与交叉检查\n")
+    L.append(f"- #7 物理接受的 {len(demos)} 条（共同合格 {len(com)}、只在绝对模式下合格 {len(abs_)}）：与 G1 存档的 NPZ 全部数组逐位相同 {nc['all_arrays']}；类别相同 {nc['category']}；"
+             f"实际窗口相同 {nc['L_act']}；重算的掌 / 臂与两指接触表（生成与零偏移两边）与 g2_audit 的 contacts.jsonl 逐位相同 {nc['audit_contacts']}；"
+             f"每个正式步第 0 个子步碗的 xpos 与 flats 里自由关节的 qpos 逐位相同 {nc['bowl_pos_eq_qpos']}，xquat 与按 MuJoCo 公式归一化后的 qpos 四元数逐位相同 "
+             f"{nc['bowl_quat_eq_mj_normalized_qpos']}（不归一化时逐位相同的帧 {sum(x['quat_raw_equal_frames'][0] for x in demos)}/{sum(x['quat_raw_equal_frames'][1] for x in demos)}）。")
+    L.append(f"- 零偏移参照 {len(srcs_out)} 条：与 group_DG.json 相同（不同时 g1_source_ctx 已停下），零偏移忠实、有效抓取、P95 回退与 G1 的来源记录相同 "
+             f"{sum(all(x['checks'].values()) for x in srcs_out)}；碗根刚体上的关节是自由关节、qpos 起点一致 {sum(x['joint_ok'] for x in srcs_out)}。全部记录对齐（落稳 10 步 + 正式重放 T 步，每步 25 个子步）。")
+    L.append(f"- 交叉检查（共同集合 NPZ 的 flats[0 : t_lift + 1]，碗相对第 0 帧的最大水平位移）：严格 > 10 毫米 {xcheck['over10']} 条（预期 14），"
+             f"其中不在 81 条里的 {xcheck['over10_not81']} 条（预期 12），demo_14 尝试 32 为 {xcheck['demo_14_j32_mm']} 毫米（预期 35.85）——相同。")
+    data["sametrack"] = {"demos": nc, "n": len(demos), "sources": len(srcs_out)}
+    data["crosscheck"] = xcheck
+    (d / "sametrack.json").write_text(json.dumps({"demos": [{k_: x[k_] for k_ in ("i", "j", "task", "demo", "category", "checks")} for x in demos],
+                                                  "sources": [{k_: x[k_] for k_ in ("i", "task", "demo", "checks", "joint_ok")} for x in srcs_out]},
+                                                 ensure_ascii=False, indent=1))
+    # 2. 四格表
+    L.append("\n## 2. 四格表（step < t_r 的碗最大三维位移；生成 ≥ 10 毫米 × 同源零偏移 ≥ 10 毫米）\n")
+    L.append("| 类别 | 生成 ≥ 10、零偏移 ≥ 10 | 生成 ≥ 10、零偏移 < 10（新增越线） | 生成 < 10、零偏移 ≥ 10 | 生成 < 10、零偏移 < 10 |")
+    L.append("|---|---|---|---|---|")
+    four = {}
+    for name, S_ in (("共同合格", com), ("只在绝对模式下合格", abs_), ("合计", demos)):
+        c4 = [sum(x["g10"] and x["z10"] for x in S_), sum(x["g10"] and not x["z10"] for x in S_), sum(not x["g10"] and x["z10"] for x in S_),
+              sum(not x["g10"] and not x["z10"] for x in S_)]
+        four[name] = c4
+        L.append(f"| {name}（{len(S_)}） | " + " | ".join(map(str, c4)) + " |")
+    zr = [x["zero"]["review_d3"] for x in srcs_out]
+    L.append(f"\n- 零偏移参照（{len(srcs_out)} 条来源）的 step < t_r 最大三维位移：中位 {np.median(zr):.2f}、最大 {max(zr):.2f} 毫米；≥ 10 毫米的来源 {sum(v >= 10 for v in zr)} 条。")
+    data["four"] = four
+    # 3. 新增越线
+    fmt_ft = lambda ft: "—" if ft is None else f"{'、'.join(G2B_TOUCH_ZH.get(w, w) for w in ft['who'])}（{ft['step']}, {ft['substep']}）"
+    def fmt_cr(c):
+        return "—" if c is None else f"{c['step']}, {c['substep']}（{c['vs_touch']}，{c['vs_close']}）"
+    newx = [x for x in demos if x["g10"] and not x["z10"]]
+    L.append(f"\n## 3. 新增越线（生成 ≥ 10 毫米、同源零偏移 < 10 毫米）：{len(newx)} 条\n")
+    if newx:
+        L.append("| 示教 | 类别 | 实测偏移（毫米，扇区） | step < t_r 最大三维 / 水平（零偏移） | 各段最大三维位移 / 倾角（[0,t_c) · [t_c,t_lift) · [t_lift,t_r)） | 第一个碰碗者（步, 子步） | 越过 10 毫米（步, 子步） | 首次奶酪–碗（步, 子步）与之前的最大位移 | 在 81 条里 | 联合标记 |")
+        L.append("|---|---|---|---|---|---|---|---|---|---|")
+        for x in sorted(newx, key=lambda x: -x["gen"]["review_d3"]):
+            g = x["gen"]
+            segs = " · ".join(f"{g['segments'][n]['d3_max']:.1f} / {g['segments'][n]['tilt_max']:.1f}°" if n in g["segments"] else "—" for n in G2B_SEGS[:3])
+            cb = g["first_cheese_bowl"]
+            cbs = "—" if cb is None else f"{cb['step']}, {cb['substep']}"
+            L.append(f"| #7 {x['demo']} j{x['j']} | {'共同' if x['category'] == G1_COMMON else '绝对'} | "
+                     f"{1000 * np.hypot(*x['achieved']):.1f}（S{x['sector']}） | {g['review_d3']:.2f} / {g['review_dh']:.2f}（{x['zero']['review_d3']:.2f}） | {segs} | "
+                     f"{fmt_ft(g['first_touch'])} | {fmt_cr(g['crossing']['10'])} | "
+                     f"{cbs}；{g['before_cheese_bowl_d3']:.2f} | "
+                     f"{'是' if x['in81'] else '否'} | {'是' if x['flag'] else ('否' if x['flag'] is False else '—')} |")
+    both = sorted([x for x in demos if x["g10"] and x["z10"]], key=lambda x: -(x["gen"]["review_d3"] - x["zero"]["review_d3"]))
+    L.append(f"\n两边都 ≥ 10 毫米的 {len(both)} 条" + ("，生成与零偏移之差最大的几条：" if both else "。"))
+    for x in both[:5]:
+        L.append(f"- #7 {x['demo']} j{x['j']}（{'共同' if x['category'] == G1_COMMON else '绝对'}）：生成 {x['gen']['review_d3']:.2f}、零偏移 {x['zero']['review_d3']:.2f}，"
+                 f"差 {x['gen']['review_d3'] - x['zero']['review_d3']:+.2f} 毫米；第一个碰碗者 {fmt_ft(x['gen']['first_touch'])}。")
+    data["new_cross"] = [{"case": f"#7 {x['demo']} j{x['j']}", "category": x["category"], "achieved": x["achieved"], "sector": x["sector"], "in81": x["in81"],
+                          "flag": x["flag"], "gen": x["gen"], "zero_review_d3": x["zero"]["review_d3"]} for x in newx]
+    data["both10"] = [{"case": f"#7 {x['demo']} j{x['j']}", "gen": x["gen"]["review_d3"], "zero": x["zero"]["review_d3"]} for x in both]
+    # 4. 分布
+    def dist_row(name, S_):
+        v = np.array([x["gen"]["review_d3"] for x in S_])
+        if not len(v):
+            return None
+        return {"n": len(v), "median": float(np.median(v)), "p90": float(np.percentile(v, 90)), "p99": float(np.percentile(v, 99)), "max": float(v.max()),
+                **{f"ge{t:g}": int((v >= t).sum()) for t in G2B_THR}}
+    L.append("\n## 4. 分布（step < t_r 的碗最大三维位移，毫米）\n")
+    L.append("| 分组 | 条数 | 中位 | P90 | P99 | 最大 | ≥ 2 | ≥ 5 | ≥ 10 |")
+    L.append("|---|---|---|---|---|---|---|---|---|")
+    dist = {}
+    groups = [("全部", demos), ("共同合格", com), ("只在绝对模式下合格", abs_), ("共同合格·在 81 条里", [x for x in com if x["in81"]]),
+              ("共同合格·不在 81 条里", [x for x in com if not x["in81"]])]
+    groups += [(f"扇区 S{k_}", [x for x in demos if x["sector"] == k_]) for k_ in range(8)]
+    for name, S_ in groups:
+        r_ = dist_row(name, S_)
+        if r_:
+            dist[name] = r_
+            L.append(f"| {name} | {r_['n']} | {r_['median']:.2f} | {r_['p90']:.2f} | {r_['p99']:.2f} | {r_['max']:.2f} | {r_['ge2']} | {r_['ge5']} | {r_['ge10']} |")
+    L.append("\n**按来源**（零偏移的值在括号里）\n")
+    L.append("| 来源 | 条数 | 中位 | 最大 | ≥ 2 | ≥ 5 | ≥ 10 | 零偏移 |")
+    L.append("|---|---|---|---|---|---|---|---|")
+    for so in srcs_out:
+        S_ = [x for x in demos if (x["task"], x["demo"]) == (so["task"], so["demo"])]
+        r_ = dist_row(so["demo"], S_)
+        if r_:
+            dist[f"来源 {so['demo']}"] = {**r_, "zero": so["zero"]["review_d3"]}
+            L.append(f"| {so['demo']} | {r_['n']} | {r_['median']:.2f} | {r_['max']:.2f} | {r_['ge2']} | {r_['ge5']} | {r_['ge10']} | {so['zero']['review_d3']:.2f} |")
+    data["dist"] = dist
+    # 5. 第一个碰碗者
+    def tcat(ft):
+        if ft is None:
+            return "没有触碰"
+        w = ft["who"]
+        if len(w) > 1:
+            return "同时（" + "、".join(G2B_TOUCH_ZH.get(v, v) for v in w) + "）"
+        return {"palm": "手掌", "finger_l": "左指", "finger_r": "右指", "cream_cheese_1": "奶酪"}.get(w[0], f"其他（{w[0]}）")
+    L.append("\n## 5. 第一个碰碗者（排除支撑面）\n")
+    L.append("| 分组 | " + "、".join(["手掌", "左指", "右指", "奶酪", "其他 / 同时 / 没有"]) + " |")
+    L.append("|---|---|")
+    ftc = {}
+    for name, S_ in (("越线（≥ 10）", [x for x in demos if x["g10"]]), ("新增越线", newx), ("不越线（< 10）", [x for x in demos if not x["g10"]])):
+        cnt = {}
+        for x in S_:
+            c_ = tcat(x["gen"]["first_touch"])
+            cnt[c_] = cnt.get(c_, 0) + 1
+        ftc[name] = cnt
+        L.append(f"| {name}（{len(S_)}） | " + "；".join(f"{k_} {v}" for k_, v in sorted(cnt.items(), key=lambda kv: -kv[1])) + " |")
+    zc = {}
+    for so in srcs_out:
+        c_ = tcat(so["zero"]["first_touch"])
+        zc[c_] = zc.get(c_, 0) + 1
+    L.append(f"\n- 零偏移参照（{len(srcs_out)} 条来源）：" + "；".join(f"{k_} {v}" for k_, v in sorted(zc.items(), key=lambda kv: -kv[1])) + "。")
+    data["first_touch"] = {**ftc, "零偏移参照": zc}
+    # 6. 曲线
+    pick = {key(x) for x in demos if x["g10"]}
+    for name, S_ in (("共同合格", com), ("只在绝对模式下合格", abs_)):
+        for x in sorted([x for x in S_ if not x["g10"]], key=lambda x: -x["gen"]["review_d3"])[:3]:
+            pick.add(key(x))
+    n_curves = 0
+    for x in demos:
+        if key(x) not in pick:
+            continue
+        gs = np.load(d / "series" / f"{x['task']}__{x['demo']}__{x['j']:02d}.npz")
+        zs = np.load(d / "series" / f"zero__{x['task']}__{x['demo']}.npz")
+        tt = np.arange(len(gs["d3"])) / 25.0
+        fig, ax = plt.subplots(figsize=(9, 4.2))
+        ax.plot(tt, gs["d3"], color="#1f5fa8", lw=1.6, label="generated (O)")
+        ax.plot(np.arange(len(zs["d3"])) / 25.0, zs["d3"], color="#a0a0a0", lw=1.2, ls="--", label="zero-offset ref")
+        g = x["gen"]
+        marks = [(x["t_c"], "t_c", "#444444", "-"), (x["t_lift"], "t_lift (src)", "#444444", "--"), (x["t_r"], "t_r", "#444444", ":")]
+        if g["gen_lift"] is not None:
+            marks.append((g["gen_lift"], "lift (gen)", "#2e8b57", "--"))
+        if g["first_touch"]:
+            marks.append((g["first_touch"]["step"] + g["first_touch"]["substep"] / 25.0, "first touch: " + "+".join(g["first_touch"]["who"]), "#c0392b", "-"))
+        if g["first_cheese_bowl"]:
+            marks.append((g["first_cheese_bowl"]["step"] + g["first_cheese_bowl"]["substep"] / 25.0, "cheese-bowl", "#d68910", "-"))
+        ytop = max(float(gs["d3"].max()), float(zs["d3"].max()), 10.5) * 0.98
+        for t_, lab, col, ls in marks:
+            ax.axvline(t_, color=col, ls=ls, lw=1.0)
+            ax.text(t_, ytop, lab, rotation=90, va="top", ha="right", fontsize=7, color=col)
+        for thr in G2B_THR:
+            ax.axhline(thr, color="#bbbbbb", lw=0.8, ls=":")
+        ax.set_xlabel("replay step (25 substeps per step)")
+        ax.set_ylabel("bowl 3D displacement (mm)")
+        ax.set_title(f"#7 {x['demo']} attempt {x['j']} ({'common' if x['category'] == G1_COMMON else 'absolute only'}); "
+                     f"max before t_r {g['review_d3']:.1f} mm, zero-offset {x['zero']['review_d3']:.1f} mm", fontsize=9)
+        ax.legend(loc="upper left", fontsize=8, frameon=False)
+        ax.spines[["top", "right"]].set_visible(False)
+        fig.tight_layout()
+        fig.savefig(d / "curves" / f"{x['demo']}__{x['j']:02d}.png", dpi=110)
+        plt.close(fig)
+        n_curves += 1
+    L.append(f"\n## 6. 曲线\n\n`curves/` 里 {n_curves} 张：全部复审触发（≥ 10 毫米）的示教，加上共同合格、只在绝对模式下合格两组里各自不越线中最大的 3 条。"
+             "每张图画碗的三维位移随步变化，生成（实线）与零偏移参照（虚线）叠在一起，标出 t_c、来源 t_lift、生成实际离桌、t_r、第一次碰碗、第一次奶酪–碗接触；横虚线是 2 / 5 / 10 毫米。")
+    # 7. 预测
+    yn = lambda b: "成立" if b else "不成立"
+    fing = sum(set(x["gen"]["first_touch"]["who"]) <= {"finger_l", "finger_r"} for x in newx if x["gen"]["first_touch"])
+    L.append("\n## 7. 预测对照\n")
+    L.append(f"- Claude 1：至少有 1 条示教属于新增越线——{yn(len(newx) >= 1)}（{len(newx)} 条）。")
+    L.append(f"- Claude 2：新增越线的示教里，第一个碰到碗的是手指的占多数——{yn(len(newx) > 0 and fing > len(newx) / 2)}（{fing}/{len(newx)}）。")
+    L.append("- Astra：未登记。")
+    data["predictions"] = {"new_cross": len(newx), "finger_first": fing}
+    L.append("\n口径：只描述，不剔除，不设新门槛；10 毫米只是复审的触发线；复审由 Jingqi 与审阅者决定，不在本任务里处理。")
+    cost = {}
+    for p in P:
+        for k_, (n, t_) in p["cost"].items():
+            c_ = cost.setdefault(k_, [0, 0.0])
+            c_[0] += n
+            c_[1] += t_
+    L.append("\n成本：" + "；".join(f"{k_} {v[0]} 次、{v[1] / 60:.1f} 分钟" for k_, v in cost.items() if v[0])
+             + f"；来源墙钟合计 {sum(x.get('wall', 0) for x in srcs_out) / 60:.1f} 分钟（并行前）。")
+    data["cost"] = cost
+    with open(d / "bowl_table.jsonl", "x") as f:
+        for x in demos:
+            f.write(json.dumps({k_: x[k_] for k_ in ("i", "j", "task", "demo", "category", "achieved", "requested", "sector", "flag", "in81", "t_c", "t_lift",
+                                                    "t_r", "T", "gen", "zero")}, ensure_ascii=False, default=float) + "\n")
+    write(d, L, data)
+
+
+def cmd_g2b(args):
+    if args.init:
+        return g2b_init(args)
+    if args.report:
+        return g2b_report(args)
+    return g2b_part(args)
+
+
 def cmd_g1(args):
     step = args.step
     if step == "requests":
@@ -5636,7 +6082,7 @@ def cmd_p25(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4", "p4b", "g1", "g2a"))
+    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4", "p4b", "g1", "g2a", "g2b"))
     ap.add_argument("--force", action="store_true")                 # 覆盖已有报告（只在核对代码时用）
     ap.add_argument("--group", default=None)                        # p25：A / B / C / D
     ap.add_argument("--report", action="store_true")                # p25 / p26：合并、出报告
@@ -5656,7 +6102,7 @@ def main():
     ap.add_argument("--tag", default="")                            # g1 --step regression / regression_merge：输出文件名的后缀（默认无）
     args = ap.parse_args()
     {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25, "p26": cmd_p26, "p26b": cmd_p26b, "p26c": cmd_p26c, "p4": cmd_p4,
-     "p4b": cmd_p4b, "g1": cmd_g1, "g2a": cmd_g2a}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
+     "p4b": cmd_p4b, "g1": cmd_g1, "g2a": cmd_g2a, "g2b": cmd_g2b}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
 
 
 if __name__ == "__main__":
