@@ -47,6 +47,10 @@
   物体增强（见"物体状态增强"）同样每个变体只改一个物体；而且 S2 的位姿相对设施根刚体、不管设施内部的活动部件，
   "碗在抽屉里"这类状态覆盖不到（"碗→上抽屉"的终态换到抽屉关着的场景后只成功 7 个，都不在抽屉里）。
 
+- **代码位置的更新（2026-12-21，G2 设施增强 F）**：A′ 的核心（FixtureAugmenter、segment_end、primary_reason 与常量）原样搬到 `src/cerebel/demogen/fixaug.py`，
+  `scripts/augment_fixtures.py` 改为从这里导入。重构后的旧脚本重新生成的变体文件，与 libero_goal_states_aug.hdf5 的键、形状、dtype、数组、业务属性逐位相同，
+  _stats.json（除命令行参数外）也相同；见 [G2 的设施增强 F](../demogen/g2.md)。
+
 ### A′ 评估结果（`runs/libero/names_aug/ep0100.pt`，与基线 `names/ep0100.pt` 同样的超参数与种子，只多了 `--aug`）
 
 训练日志 `runs/libero/names_aug.log`（最终验证 loss 0.0408，基线 0.0416）；单独评估 `names_aug/eval_ep0100_n50_s0/`
