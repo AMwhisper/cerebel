@@ -1,0 +1,116 @@
+# 目录结构与脚本用途
+
+## 目录结构
+
+```
+cerebel/
+├── pyproject.toml           # 包、依赖（宽松的下限）、ruff 设置
+├── environment.yml          # 锁定的环境（conda + pip，精确版本，见"环境"）
+├── requirements.lock.txt    # 锁定的 pip 包（与 environment.yml 同一组）
+├── src/cerebel/
+│   ├── config.py            # 超参数；ROOT = 项目根目录（可用 CEREBEL_ROOT 覆盖），数据路径基于它（REGIONS_PATH 等），不依赖当前工作目录
+│   ├── protocols.py         # 接口（只依赖 numpy）：State / StateSpec / ControlSpec、动作命令 PolicyAction / EefDelta / EefTarget、Event / Command、MiddleStatus；Scene / Planner / MiddleLayer 协议（见"分层与接口"）
+│   ├── control.py           # 控制适配层 ControlAdapter：中间层的动作命令 → 环境的控制命令；LIBERO_OSC_ACTIONS（增量动作）、EEF_TARGET_ACTIONS（基座系目标）
+│   ├── actions.py           # 动作表示的换算（只依赖 numpy）：增量 → 控制器目标（OSC_POSE 的公式）、世界系 ↔ 基座系、四元数 / 轴角 / 6D、10 维目标标签
+│   ├── demogen/             # 示教生成 v2（见"示教生成 v2"）：design.py（冻结的设计：事件、过渡窗口、偏移轨迹）、stats.py（P1 的统计）、sources.py（来源示教，P3）、labels.py（命令与两种标签）、replay.py（闭环重放与筛选，P2、P4；P2.6-C 的截段起点与完整快照；P4b 的逐步决定命令的重放；G1 的接触边界 k）、fidelity.py（P2.5 忠实度对照）、onestep.py（P2.6 第二轮的单步检验）、pause.py（P4b 的暂停式推进）
+│   ├── provenance.py        # 训练产物的来源信息（只用标准库）：git 提交号、未提交改动的 diff 与哈希、environment.yml 的哈希、命令行；数据文件的哈希、划分清单的哈希
+│   ├── runtime/             # 运行时：中间层与运行循环（不依赖上层）；公开名字都从 cerebel.runtime 导入；python -m cerebel.runtime 自检
+│   │   ├── middle.py        # 中间层 Cerebel（满足 MiddleLayer：act → 动作命令、observe → 事件、status() 快照、check_first）
+│   │   ├── stall.py         # StallDetector 与停滞检测的默认参数
+│   │   ├── reposition.py    # Repositioner：移到起始区域的固定末端增量动作（EefDelta，米 / 弧度）
+│   │   └── loop.py          # run_episode：上层、中间层、控制适配层、环境的同步循环；循环持有环境最新返回的状态
+│   ├── upper/               # 上层（满足 Planner）：scripted.py（写死的 ScriptedPlanner：前置条件、超时后重下）、LLMPlanner、模型客户端（OpenAI / 脚本 / 回放）、eyes.py（Eyes：上层的画面）；python -m cerebel.upper 自检
+│   ├── obs/
+│   │   └── libero_goal.py   # 观测定义（运行时与训练数据共用）：四元数→6D、72 维 build_obs、token_specs / split_obs / token_obs、ObsHistory、元素名字、mean_quat
+│   ├── interface/           # 导出 ModalitySpec
+│   │   └── modality.py      # ModalitySpec（含 normalize / min_range / norm_dims）+ 各模态 tokenizer（lowdim / image / set）→ token 序列与 padding mask
+│   ├── policies/
+│   │   ├── loading.py       # build_policy（训练与评估共用，结构一致）、load_policy（按 checkpoint 重建并载入 EMA 权重）
+│   │   ├── normalizer.py    # 按键 MinMax 到 [-1, 1]（按特征维，set 元素共享），常数维度居中，可选 min_range，随 state_dict 保存（策略自带的归一化器）
+│   │   └── diffusion/       # 导出 TransformerDiffusionPolicy、EMA
+│   │       ├── policy.py    # TransformerDiffusionPolicy（compute_loss / predict_action）、EMA、AdamW 分组
+│   │       ├── transformer.py   # 去噪器 ε_θ：编码器（观测自注意力）+ 解码器（动作自注意力、对观测交叉注意力）
+│   │       ├── scheduler.py # 余弦 DDPM 调度（训练）+ DDIM 采样（推理）
+│   │       └── unet.py      # 1D 条件 U-Net（从 mini_dp 复制，条件维度是参数；Push-T 遗留，见"Push-T 基线"）
+│   ├── data/
+│   │   ├── libero_goal.py   # 训练数据：任务 3 切分、窗口切分、LiberoGoalTokenDataset（token 接口）、反事实变体的读取；观测函数取自 cerebel.obs，任务常量取自 envs.libero.specs
+│   │   └── pusht.py         # Push-T zarr 数据集（回合边缘重复首/末帧填充；Push-T 遗留）
+│   ├── evaluation/          # 评估：可以依赖训练数据和环境的对象表；中间层和上层不依赖它
+│   │   ├── chains.py        # CHAINS（任务 3、C1~C4）、RESTORE、episode_key、stage_stats、intervened
+│   │   ├── diagnostics.py   # 诊断用的观测变换及其数据规则（--zero_knob、--reset_unmoved、--reset_unmoved_objects）
+│   │   ├── metrics.py       # 按状态的成功（HIGH_Z、STATE_CHECKS）、上层宣布完成的分类（finish_class）、推翻中间层信号的统计（overrides）
+│   │   ├── contacts.py      # 接触记录的整理（第一次接触、部件）、早接触门槛 EARLY
+│   │   ├── failures.py      # C3 第二步的逐回合统计与失败分类（c3_world、traj_classify 共用）
+│   │   └── follow.py        # 位置扰动下的指标（只用 numpy）：保持率、位置响应 G / S / E_follow / e_⊥、McNemar 与聚类符号翻转、配对聚类自助法；实验 3c 的报告
+│   └── envs/
+│       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
+│       │   ├── scene.py     # LiberoGoalScene（reset / step / state / render / check、state_spec / control_spec、horizon）、read_state、逐步摘要 CEREBEL_TRACE
+│       │   ├── specs.py     # 物体 / 标记点 / 设施关节的名字与顺序、任务 3 的切分常量、11 条原子指令的完成谓词（instruction_specs）
+│       │   ├── fixtures.py  # 设施摆放：从示教的 model_file 读出、放回
+│       │   ├── physics.py   # LIBERO / MuJoCo 专用离线工具的入口（scene.physics）：提取、增强、接触统计用
+│       │   ├── probes.py    # 评估方的只读记录：机械臂–设施接触、把手、目标抽屉、路线几何、抓取判断
+│       │   └── substeps.py  # 子步接触记录器（默认关）：每个策略步 25 个子步上的接触对、穿透深度、TCP 与物体位姿（只读 sim.data）
+│       └── render.py        # VideoRecorder：经 Scene.render 录视频，多相机拼接，叠加文字（指令、步数、谓词等）
+├── scripts/
+│   ├── extract_states.py    # 回放原始示教（先按 model_file 恢复设施摆放），提取物体/设施/本体状态
+│   ├── verify_extraction.py # 用独立来源验证提取结果：与旧数据对照、标记点与 XML 直接计算的位置对照、末端与原记录对照
+│   ├── verify_eef_targets.py    # 核对末端目标标签：逐步与 robosuite 控制器自己的 set_goal 比较（全部示教）
+│   ├── compute_split_points.py  # 用上层抽屉 open 谓词算任务 3 切分点，写入 split_frame 属性
+│   ├── check_libero_scene.py    # 检查 LiberoGoalScene：状态一致性、目标谓词、切分点对照
+│   ├── encode_instructions.py   # 预计算 CLIP 指令编码 + 同义改写 + 元素名字编码 → instruction_embeddings.pt
+│   ├── render_demo.py       # 回放示教并录视频，叠加指令、抽屉拉开量、谓词状态（切分点优先用 split_frame）
+│   ├── analyze_states.py    # 数据统计（回合长度、物体位移、倾斜角、设施关节）
+│   ├── train_libero.py      # LIBERO-Goal 训练（token 接口；按指令统计验证 loss；不做环境评估）
+│   ├── eval_libero.py       # 在 LIBERO 环境中逐条指令评估 checkpoint：成功率、平均步数、11×11 混淆矩阵、视频、JSON
+│   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
+│   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
+│   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示
+│   ├── run_chain.py         # 任务链评估：写死的上层给出两条指令（任务 3、C1~C4），中间层依次执行；stalled 处理、前置条件监控、起始区域移位、done 消抖、诊断用观测变换（关节 / 物体）、逐回合对照；评估方逐步记录末端轨迹、机械臂–设施接触、设施关节与物体位姿
+│   ├── route_metrics.py     # 路线统计（只读）：示教与链式评估第一次碰柜子的步数、贴近柜面时的高度与偏航；多个模型的 C3 汇总表；接触与几何的计算在 envs/libero/probes.py
+│   ├── sensitivity_objects.py  # 敏感性分析（只做前向）："打开中层抽屉"的示教观测里只改一个无关物体，预测动作变多少
+│   ├── c3_world.py          # C3 第二步逐回合分析（只读，需要 run_chain 的 world 记录）：按酒瓶实际高度分组、失败分类（实现在 evaluation.failures）
+│   ├── traj_classify.py     # C3 第二步轨迹归类（只读，GPU 子序列 DTW）：回放里有没有一段像某条训练指令的示教；验证 V1~V4、敏感性
+│   ├── compute_start_regions.py  # 每条指令的起始区域（训练片段第一帧的末端位置与朝向）→ start_regions.json
+│   ├── augment_fixtures.py  # A′ 反事实增强：只改示教里没动过的设施关节，逐帧设状态重读，检查接触与目标谓词
+│   ├── augment_objects.py   # 物体状态增强：只改片段里没被移动过的一个物体（投放 / 其他技能终态 + 物理放稳），逐帧检查接触、支撑与目标谓词
+│   ├── augment_object_states.py  # 物体增强的第一版（开环重放原动作，输出 LIBERO 格式），只作参考；流水线用 augment_objects.py（开环重放会累积误差）
+│   ├── filter_object_variants.py  # 从物体变体文件里删掉一类变体（留一法），其余原样复制并逐个核对
+│   ├── train_pusht.py       # Push-T 训练（warm-up + 余弦学习率、EMA、梯度裁剪、可选环境评估；Push-T 遗留）
+│   ├── demogen.py           # 示教生成 v2 的各阶段（p1 / p3 / p2 / p25 / p26 / p26b / p26c / p4 / p4b / g1 / g2a）→ runs/demogen/<阶段>/（g2a → runs/demogen/g2_audit/）
+│   ├── eval_ckpt.py         # 用更多回合单独评估 Push-T checkpoint（从同目录导入 train_pusht，脚本之间仅剩的一处导入；Push-T 遗留）
+│   └── refactor/            # 结构重构的核对工具（见"重构核对工具"）：run_golden.sh、check_golden.sh、trace_diff.py、train_smoke.sh、train_trace_diff.py
+├── tests/                   # 单元测试：python tests/<文件>.py 或 pytest tests/
+│   ├── test_smoke.py                # Transformer 扩散策略（合成数据）+ Push-T 加载器
+│   ├── test_scheduler_reference.py  # 新调度器与参考实现对照（调度数组逐位一致 + 三项数学自检）
+│   ├── test_libero_token.py         # LIBERO token 接口：置换不变、过拟合、指令向量、划分、噪声、名字、归一化
+│   ├── test_libero_eval_obs.py      # 评估路径的观测与数据集样本逐位相同（逐帧回放验证集，需要 LIBERO 环境）
+│   ├── test_augment_fixtures.py     # A′ 增强：不改时逐位相同、XML 独立核对、完整重读、三种拒绝、旋钮变体接收
+│   ├── test_augment_objects.py      # 物体增强：不换时逐位相同、S2 换算与 XML 核对、完整重读、五种拒绝、变体读取与合并
+│   ├── test_layering.py             # 分层：核心模块不载入 LIBERO / 训练数据 / ROS（每个模块在新进程里单独导入）
+│   ├── test_protocols.py            # LiberoGoalScene 满足 Scene 协议：规格、state() 只读、render 与旧写法逐像素相同、horizon
+│   ├── test_control.py              # 控制适配层：透传逐位不变、末端增量换算、尺度 / 夹爪换算、超出范围只统计、频率不同报错、目标位姿换算
+│   ├── test_actions.py              # 动作表示：与 robosuite 约定的公式、旋转全零沿用上一步、基座系的一般齐次变换、10 维标签
+│   ├── test_provenance.py           # 来源信息：干净 / 未暂存 / 已暂存 / 未跟踪 / 不是仓库，diff 原文能反向应用；load_policy 兼容新旧 checkpoint；数据文件哈希、划分清单
+│   ├── test_follow.py               # 位置扰动下的指标：G / S / E 的计算、无关物体、保持率、McNemar 与符号翻转、配对聚类自助法、确定性检查
+│   ├── test_substeps.py             # 按控制模式保持（scene.hold）、子步记录器：开关不改变轨迹、记录的步号与类别（需要 LIBERO）
+│   ├── test_demogen.py              # 示教生成 v2：窗口长度、偏移轨迹、事件与过渡窗口、P1 统计；真实数据上的 β 与 P3 计数
+│   ├── test_config.py               # config.ROOT：默认是项目根目录，CEREBEL_ROOT 可以覆盖
+│   └── reference/ddpm_minidp.py     # mini_dp 的 DDPM 调度器，仅作对照，不改
+├── test/                    # 探索与验证脚本（不是单元测试）
+├── runs/                    # checkpoint 与日志，不进 git
+│   ├── pusht/               # Push-T 基线：kp/、img/ 的 checkpoint 与训练/评估日志（见下文"Push-T 基线"）
+│   ├── libero/              # LIBERO-Goal 训练（每个实验一个子目录）
+│   └── demogen/             # 示教生成 v2 各阶段的报告（p1、p3、……：report.md、results.json）
+├── data/                    # 不进 git
+│   ├── LIBERO-datasets/libero_goal/*.hdf5   # 原始示教（HuggingFace: yifengzhu-hf/LIBERO-datasets）
+│   ├── cerebel/libero_goal_states.hdf5      # extract_states.py 的输出（任务 3 另有 split_frame 属性）
+│   ├── cerebel/libero_goal_states_v1_fixed_placement.hdf5  # 旧数据（设施摆放错误，见下文），仅作对照
+│   ├── cerebel/instruction_embeddings.pt    # encode_instructions.py 的输出
+│   ├── cerebel/start_regions.json           # compute_start_regions.py 的输出（runtime 的起始区域检查与移位用）
+│   ├── cerebel/libero_goal_states_aug.hdf5  # augment_fixtures.py 的输出（只有训练集片段的变体）+ 同名 _stats.json
+│   ├── cerebel/libero_goal_states_objaug.hdf5  # augment_objects.py 的输出（只有训练集片段的物体变体）+ 同名 _stats.json
+│   ├── cerebel/demogen/                     # 示教生成 v2 生成的数据（P4 起）
+│   └── pusht/pusht/pusht_cchi_v7_replay.zarr  # Push-T 示教（Diffusion Policy 发布的数据）
+└── third_party/             # 官方仓库，仅作参考，不进 git：LIBERO、diffusion_policy（Push-T 环境评估时加入 PYTHONPATH）
+```
+

@@ -1,0 +1,89 @@
+# 运行时、事件接口与停滞检测
+
+## 运行时与任务链（`cerebel.runtime`、`scripts/run_chain.py`）
+
+**默认中间层：`runs/libero/names_aug_objaug/ep0100.pt`（A′ + 物体增强，2026-12-16 定）**。依据见"物体状态增强"：C3"酒瓶在酒架上"49/50，
+C1、C2、任务 3 无回退，C4 46/50。脚本的 `--ckpt` 默认值仍是 `names/ep0100.pt`（为了复现下文的旧结果），用默认中间层时要显式给 `--ckpt`。
+- 已知局限：#6"把盘子推到炉灶前"确认变差（两种子合并 71.5% 对 A′ 84.5%，p = 1e-5），原因待查。
+- 待验证的假设（只记录，还没做实验）：#6 的目标区域 `main_table_stove_front_region` 不在观测里（见"相关性的粒度"的缺口），
+  策略可能借无关物体（碗、酒瓶）的位置当参照；物体增强把它们挪到各处，打乱了这个参照。
+
+```bash
+python -u scripts/calibrate_stall.py               # 停滞检测在 550 段示教上的误报（约 15 秒）
+python -m cerebel.runtime                          # 自检：假环境 + 假策略，检查事件、交接与上层逻辑
+python -u scripts/run_chain.py                     # A：stalled 只报告（默认），names/ep0100.pt，50 回合（约 2.5 分钟）
+python -u scripts/run_chain.py --preconditions     # B：A + 上层每 20 步检查前置条件
+python -u scripts/run_chain.py --on_stall retry    # 最早的一版：stalled 后重新下达一次
+python -u scripts/run_chain.py --chain C3 --reposition --on_timeout reissue   # "聪明的脚本"：timeout 后以 new 模式重下同一条一次
+python -u scripts/run_chain.py --chain C1 --reposition   # 组合任务 C1 / C2 / C3 / C4；切换指令时不在起始区域就先移位
+python -u scripts/run_chain.py --done_hold 1             # 关掉 done 消抖（谓词第一次成立就交接）
+python -u scripts/run_chain.py --chain C2 --reposition --zero_knob   # 诊断：放碗时策略看到的炉灶旋钮置 0
+python -u scripts/run_chain.py --chain C1 --reposition --reset_unmoved   # 诊断：每条指令训练中没动过的关节，策略看到训练值
+python -u scripts/run_chain.py --chain C3 --reposition --reset_unmoved_objects [pos|rot]   # 诊断：训练中没被移动过的物体，策略看到本回合第一帧的位姿
+python -u scripts/run_chain.py ... --compare_to <另一次的 results.json>   # 逐回合对照
+python -u scripts/route_metrics.py --demos | --chains <results.json ...> | --table <模型目录 ...>   # 路线统计、C3 汇总表
+python -u scripts/sensitivity_objects.py [--summary_only]                # 无关物体的敏感性（只做前向；--summary_only 从 .npz 重新出表）
+python scripts/c3_world.py <run_chain 结果目录 ...> [--episodes]         # C3 第二步：按酒瓶实际高度分组、失败分类
+python -u scripts/traj_classify.py [--selftest | --validate_only]        # C3 第二步轨迹归类（全部约 2 分钟，只验证约 20 秒）
+```
+
+默认输出目录 `<ckpt 目录>/chain[_C1]_<名字>_n<回合>_s<种子>_<report|retry>[_reissue][_precond][_repo][_hold<N>][_zeroknob][_resetunmoved][_resetobjs[_pos|_rot]]/`
+（`_hold<N>` 只在 N ≠ 1 时出现），已有 `results.json` 时拒绝覆盖。
+**默认：stalled 只报告（report-only）；`run_chain.py` 的 done 消抖默认 10 步（`runtime` 库默认 1）；
+前置条件监控（`--preconditions`）与移位（`--reposition`）保留，默认关闭。**
+**注意：下文"任务链评估结果"和"技能串联"里加消抖之前的结果都是 `done_hold = 1`，现在复现要加 `--done_hold 1`。**
+
+### 事件接口（`cerebel.runtime`）
+
+- 上层有三个方法：`start(task)`、`on_event(Event)`、`on_tick(step)`，都返回 `Command`：
+  `continue`（不采取行动）/ `instruct`（`mode`：`new` 新指令、`retry` 重新下达当前指令、`resume` 回到被插入指令打断的指令）/ `finish`。
+  上层只看到事件和自己的感知，不接触动作和中间层的数值状态；将来换成大模型时保持这三个方法。
+- 中间层的 done / stalled / timeout 是对单条技能的自评，整个任务是否完成由上层最终判断（设计决定见"上层（大模型）"一节开头）。
+- `on_tick` 是上层的慢环：`run_episode` 每 `TICK_EVERY = 20` 步（1 秒，按回合总步数）调用一次。
+- `ScriptedPlanner`（`cerebel.upper.scripted`）：每个任务一张计划 `[(指令, 前置条件或 None)]`。
+  - done → 计划的下一步；插入的指令完成后 resume 原指令。
+  - stalled → `on_stall="report"`（默认）只记录、不采取行动；`"retry"` 重新下达一次，再次 stalled 判失败。
+  - timeout → 判失败（默认，`on_timeout="finish"`）；`on_timeout="reissue"`（`run_chain.py --on_timeout reissue`）：以 new 模式
+    重新下达同一条一次（新的 300 步预算，切换时照常检查起始区域、可能移位），再次 timeout 才判失败；done 之后重新计数。
+    与 `LLMPlanner` 里"timeout 后重选同一条"的映射相同，是大模型上层的对照。回合总步数仍受 1000 步上限限制。
+  - 前置条件（传入 `check` 时）：每次 `on_tick` 检查当前计划步骤的前置条件，不成立就插入 `restore` 表里能恢复它的指令，
+    完成后回到原指令；每个回合最多插入 `max_inserts = 2` 次；正在执行插入的指令时不检查。
+  - **前置条件的判断（上层的感知 `check`）在 v0 里用仿真谓词（真值）**，这一档以后会换成视觉判断（与完成判断 `is_done` 一样）。
+  - `trace` 记录上层的每个决定（阶段开始 / 完成、插入、回到原指令、前置条件不成立、停滞报告、结束）。
+- 中间层 `Cerebel`：`reset(state, seed)`、`set_instruction(text, mode)`、`act() → 动作命令`（策略的 `PolicyAction`，移位时
+  `EefDelta`；由控制适配层换成环境命令）、`observe(state) → Event 或 None`、`status() → MiddleStatus`（记录用的快照）。
+  完成判断 `is_done(text)` 与指令编码 `encode(text)` 由外部注入（v0：LIBERO BDDL 谓词；checkpoint 里的 CLIP 向量表，按文本查）。
+  `cerebel.runtime` 不依赖 LIBERO 和训练数据（观测函数在 `cerebel.obs`，`tests/test_layering.py` 检查）。
+- 事件：`done`（当前指令的完成谓词成立，谓词来自 `instruction_specs`）、`stalled`（停滞检测；报告一次后从当前状态重新计时）、
+  `timeout`（一条指令满 300 步；retry、resume 都不重置计数，所以每条指令的步数预算与单独评估相同）、
+  `reposition`（移到起始区域完成，`info` 里有移位前后的距离、朝向误差、各相步数；上层只记录）。
+  同一步同时满足时 done > timeout > stalled。
+- 起始区域（`Cerebel(start_regions=..., repositioner=...)`）：切换到下一条新指令时（回合的第一条不算；`check_first=True` 时也算，
+  交互模式用），记录末端离该指令起始位置均值的距离
+  （`start_checks`）；距离 > max(`REGION_K` = 3 × rms 半径, `REGION_MIN` = 3 厘米) 且给了 `repositioner` 时，先执行 `Repositioner`
+  的固定动作，完成后报告 `reposition`，再开始执行指令。移位期间不检查完成、停滞、超时，步数不计入指令的 300 步。
+- 交接：切换指令时丢弃剩余的动作块；观测历史始终保留（不重新用第一帧填充）。
+- done 消抖（`Cerebel(done_hold=N)`）：完成谓词连续成立 N 步才报告 done，中途变假就清零；库默认 1（第一次成立就报告）。
+- 观测变换（`Cerebel(obs_transform=f)`，`f(state, instruction) → 新 state`）：只改变策略看到的观测（对历史里每一帧按当前指令变换，
+  历史里存的仍是真实状态）；完成判断、停滞检测、起始区域检查都用真实状态。没有变换时与 `ObsHistory.obs` 逐位相同。只用于诊断。
+- `run_episode(planner, mid, task, state, seed, env_step, *, adapter, tick_every, max_total_steps, on_step)`：每一步
+  `state = env_step(adapter(mid.act(), state))` → `mid.observe(state)` → 有事件就交给 `on_event` → 每 20 步调用 `on_tick` →
+  `on_step`；返回事件、上层命令、结束原因、总步数。循环持有环境最新返回的状态（见"分层与接口"）。
+
+### 停滞检测（`StallDetector`，校准脚本 `scripts/calibrate_stall.py`）
+
+规则：最近 W 步（W+1 个状态）内末端移动范围 < D，且每个物体移动范围 < 1 厘米、每个设施关节 max − min < 0.01（米 / 弧度）。
+移动范围 = 位置包围盒的对角线长度；所有物体、所有关节同一规则。指令开始、重新下达、报告过一次停滞后，都要满 W 步才可能（再次）触发。
+在 550 段示教上逐帧运行（每段从第一帧开始，与运行时一致；示教都是成功的，任何触发都是误报），有误报的片段数：
+
+| W \ D | 0.5 厘米 | 1 厘米 | 2 厘米 | 零误报的最大 D |
+|---|---|---|---|---|
+| 20 步 | 1 | 2 | 21 | 0.35 厘米 |
+| 40 步 | 0 | 0 | 0 | 3.74 厘米 |
+| 60 步 | 0 | 0 | 0 | 8.27 厘米 |
+
+- 默认 **W = 40 步（2 秒）、D = 2 厘米**：误报为 0 的组合里 W 最小、再取 D 最大。用 `StallDetector.push` 原样复核：0 段触发。
+- 去掉物体与关节条件、只看末端时，W = 40、D = 2 厘米有 13 段误报（W = 20 时 94 段）：这两个条件是必要的。
+- W = 20 的误报主要在"把酒瓶放到酒架"（D = 2 厘米的 21 段里有 11 段）。
+- **示教上零误报不等于策略回合上零误报**，见下面的任务链结果。
+
