@@ -276,8 +276,9 @@ def support_classes(rec, row, obj):
     return out
 
 
-def contact_violations(rec, step, windows, obj, support):
-    """接触规则（见模块说明）。windows：[(1 或 2, a, L)]（重放步号）。返回违规列表 [(子步行号, 重放步号, 窗口, 原因)]，按时间排序。"""
+def contact_violations(rec, step, windows, obj, support, bodies=False):
+    """接触规则（见模块说明）。windows：[(1 或 2, a, L)]（重放步号）。返回违规列表 [(子步行号, 重放步号, 窗口, 原因)]，按时间排序。
+    bodies = True（P4 的"继承 / 新增"用，默认关）：每条另带接触的刚体对 (较小的刚体号, 较大的刚体号)。"""
     names = rec["classes"]
     cc, sub = rec["contact_class"], rec["contact_sub"]
     o = names.index(obj)
@@ -307,7 +308,10 @@ def contact_violations(rec, step, windows, obj, support):
                 if why:
                     break
             if why:
-                out.append((int(sub[j]), int(step[sub[j]]), w, why))
+                v = (int(sub[j]), int(step[sub[j]]), w, why)
+                if bodies:
+                    v += (tuple(sorted(int(b) for b in rec["contact_body"][j])),)
+                out.append(v)
     out.sort()
     return out
 

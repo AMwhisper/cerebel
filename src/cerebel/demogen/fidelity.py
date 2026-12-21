@@ -20,6 +20,7 @@ import numpy as np
 
 from cerebel.actions import quat_to_mat
 from cerebel.demogen.replay import ROBOT, FINGERS, contact_violations, stability
+from cerebel.envs.libero.specs import OBJECTS
 
 CATS = ("grasped", "target", "other_obj", "fixture", "table")
 DELTA_P, DELTA_R = 0.005, np.radians(5.0)
@@ -194,3 +195,74 @@ def faithful(success, dp, dr, dp_orig, dr_orig, delta_p=DELTA_P, delta_r=DELTA_R
 def drift(p_eo, R_eo, t_lift, L):
     """[t_lift, t_lift + L) 上的 (D_p, D_R)；帧不够时用到末尾为止。"""
     return stability(p_eo, R_eo, t_lift, min(L, len(p_eo) - t_lift))
+
+
+# ======================================================================
+# P4（有限规模试生成）用到的整理
+# ======================================================================
+def valid_grasp(rec, step, obj, support, lift=0.02):
+    """有效抓取（P4）：同一个子步里两指都接触被操作物体，物体不再接触第 0 个重放步时的支撑面（support：那时与它接触的
+    非机器人类别，桌面或其他物体、设施），且物体比第 0 个重放步升高 ≥ lift。只看重放的子步。→ (是否建立, 第一次满足的重放步或 None)。"""
+    names = rec["classes"]
+    cc, sub = rec["contact_class"], rec["contact_sub"]
+    n = len(rec["meta"])
+    o, fl, fr = names.index(obj), names.index("finger_l"), names.index("finger_r")
+
+    def rows_with(others):
+        m = np.zeros(n, bool)
+        if others:
+            sel = ((cc[:, 0] == o) & np.isin(cc[:, 1], others)) | ((cc[:, 1] == o) & np.isin(cc[:, 0], others))
+            m[sub[sel]] = True
+        return m
+    i = OBJECTS.index(obj)
+    first = np.where((step >= 0) & (rec["meta"][:, 1] == 0))[0][0]
+    z = rec["obj_pos"][:, i, 2]
+    ok = (step >= 0) & rows_with([fl]) & rows_with([fr]) & ~rows_with([names.index(c) for c in support]) & (z >= z[first] + lift)
+    idx = np.where(ok)[0]
+    return bool(len(idx)), (int(step[idx[0]]) if len(idx) else None)
+
+
+def finger_rows(rec, cat_map):
+    """手指与非机器人接触的行 → (选中的行 [M] bool, 每行的五类下标 [M])。"""
+    cc = rec["contact_class"]
+    fin = [rec["classes"].index(c) for c in FINGERS]
+    is_f = np.isin(cc, fin)
+    other = np.where(is_f[:, 0], cc[:, 1], cc[:, 0])
+    cat = cat_map[other]
+    return (is_f[:, 0] | is_f[:, 1]) & (cat >= 0), cat
+
+
+def step_category_max(rec, step, cat_map, T):
+    """手指穿透按五类、按重放步取最大（500 Hz：一步的 25 个子步）→ (重放 [T, 5]，落稳阶段 [5])。"""
+    sel, cat = finger_rows(rec, cat_map)
+    sub, depth = rec["contact_sub"], rec["contact_depth"]
+    out, settle = np.zeros((T, len(CATS))), np.zeros(len(CATS))
+    st = step[sub]
+    m = sel & (st >= 0) & (st < T)
+    np.maximum.at(out, (st[m], cat[m]), depth[m])
+    m = sel & (rec["meta"][sub, 2] == 2)
+    np.maximum.at(settle, cat[m], depth[m])
+    return out, settle
+
+
+def deep_penetrations(rec, step, cat_map, thresh=0.005):
+    """手指穿透 > thresh 的接触（全部子步，含落稳），按五类 → {类: {"max_depth", "max_force"（法向力，记录器开了 forces 时），
+    "longest_ms"（连续子步的最长持续时间）, "first_step"（第一次出现的重放步；落稳阶段为负的子步行号无意义，记 None）}}。"""
+    sel, cat = finger_rows(rec, cat_map)
+    sub, depth = rec["contact_sub"], rec["contact_depth"]
+    force = rec.get("contact_force")
+    out = {}
+    for k, c in enumerate(CATS):
+        s = sel & (cat == k) & (depth > thresh)
+        if not s.any():
+            continue
+        rows = np.unique(sub[s])
+        run = best = 1
+        for a, b in zip(rows, rows[1:]):
+            run = run + 1 if b == a + 1 else 1
+            best = max(best, run)
+        f = None if force is None else force[s]
+        st = int(step[rows[0]])
+        out[c] = {"max_depth": float(depth[s].max()), "max_force": float(np.nanmax(f)) if f is not None and np.isfinite(f).any() else None,
+                  "longest_ms": 2 * best, "first_step": st if st >= 0 else None}
+    return out

@@ -158,6 +158,37 @@ def test_contact_rules_and_penetration():
     assert depth == 0.004 and row == 1
 
 
+def test_p4_helpers():
+    """P4：有效抓取、违规的刚体对、按步分类的穿透、穿透 > 5 毫米的事件。"""
+    from cerebel.demogen import fidelity as Fd
+    from cerebel.demogen.replay import contact_violations, support_classes
+    obj = "akita_black_bowl_1"                                      # OBJECTS 里的第 0 个
+    rec = fake_rec([(0, obj, "table", 0.002),
+                    (2, "finger_l", obj, 0.003), (2, "finger_r", obj, 0.003), (2, obj, "table", 0.001),   # 还在桌上 → 不算
+                    (3, "finger_l", obj, 0.004), (3, "finger_r", obj, 0.006),                         # 两指、离开支撑、升高 → 算
+                    (4, "finger_l", obj, 0.007), (5, "finger_l", "plate_1", 0.008)])
+    rec["obj_pos"][:, 0, 2] = [0.90, 0.90, 0.905, 0.925, 0.93, 0.93]
+    rec["contact_body"] = rec["contact_class"] + 100
+    rec["contact_force"] = np.array([np.nan, 1, 1, np.nan, 2, 9, 12, 15.0])
+    step = rec["meta"][:, 0].copy()
+    sup = support_classes(rec, 0, obj)
+    assert Fd.valid_grasp(rec, step, obj, sup) == (True, 3)
+    rec["obj_pos"][3, 0, 2] = 0.915                                 # 升高不到 2 厘米
+    assert Fd.valid_grasp(rec, step, obj, sup) == (False, None)
+    v = contact_violations(rec, step, [(1, 0, 6)], obj, sup, bodies=True)
+    assert all(len(x) == 5 for x in v) and v[0][4] == tuple(sorted(int(b) for b in rec["contact_body"][1]))
+    assert [x[:4] for x in v] == contact_violations(rec, step, [(1, 0, 6)], obj, sup)
+    classes = rec["classes"]
+    cm = Fd.category_map(classes, obj, ("akita_black_bowl_1", "cream_cheese_1", "wine_bottle_1", "plate_1"), ("wooden_cabinet_1",), set())
+    rec["meta"][1, 2] = 2                                           # 第 1 个子步当作落稳（没有接触）
+    per, settle = Fd.step_category_max(rec, step, cm, 6)
+    g, o = Fd.CATS.index("grasped"), Fd.CATS.index("other_obj")
+    assert per[:, g].tolist() == [0, 0, 0.003, 0.006, 0.007, 0] and per[5, o] == 0.008 and not settle.any()
+    deep = Fd.deep_penetrations(rec, step, cm, 0.005)
+    assert deep["grasped"]["max_depth"] == 0.007 and deep["grasped"]["longest_ms"] == 4 and deep["grasped"]["first_step"] == 3
+    assert deep["grasped"]["max_force"] == 12.0 and deep["other_obj"]["longest_ms"] == 2 and "table" not in deep
+
+
 def test_stability():
     from cerebel.actions import exp_so3
     from cerebel.demogen.replay import stability, stability_curve
