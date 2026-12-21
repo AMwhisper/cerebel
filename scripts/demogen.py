@@ -6036,6 +6036,412 @@ def cmd_g2b(args):
     return g2b_part(args)
 
 
+# ======================================================================
+# G2 第 0c 步：#7 几何代理（只读，不跑新物理；设计见 docs/demogen/g2.md）
+# ======================================================================
+G0C_DIR = OUT / "g2_proxy"
+G0C_TASK = "put_the_cream_cheese_in_the_bowl"
+G0C_CHEESE = "cream_cheese_1"
+
+
+def g0c_qposadr():
+    """#7 场景里奶酪、碗自由关节的 qpos 下标：按根刚体名、关节类型核对（只为读下标构造一次场景，不重放、不 step）。→ {物体: 下标}。"""
+    from cerebel.envs.libero import LiberoGoalScene, task_id_by_name
+    sc = LiberoGoalScene(task_id_by_name(G0C_TASK))
+    ph = sc.physics
+    m = ph.model
+    out = {}
+    for o in (G0C_CHEESE, G2B_BOWL):
+        qa, _ = ph._free_joint(o)
+        jid = int(m.body_jntadr[m.body_name2id(ph.object_root_body(o))])
+        if not (int(m.jnt_type[jid]) == 0 and int(m.jnt_qposadr[jid]) == qa and m.body_id2name(int(m.jnt_bodyid[jid])) == f"{o}_main"):
+            raise SystemExit(f"{o} 的自由关节核对不符，停下")
+        out[o] = qa
+    sc.close()
+    return out
+
+
+def g0c_dist(fl, qa, t):
+    """flats 的第 t 帧：(d_act, d_init) 毫米。d_act = |奶酪_xy(t) − 碗_xy(t)|，d_init = |奶酪_xy(t) − 碗_xy(0)|。"""
+    c = fl[t, 1 + qa[G0C_CHEESE]:1 + qa[G0C_CHEESE] + 2]
+    b = fl[t, 1 + qa[G2B_BOWL]:1 + qa[G2B_BOWL] + 2]
+    b0 = fl[0, 1 + qa[G2B_BOWL]:1 + qa[G2B_BOWL] + 2]
+    return float(1000 * np.linalg.norm(c - b)), float(1000 * np.linalg.norm(c - b0))
+
+
+def g0c_report(args):
+    """#7 物理接受的 554 条（G1 存档 NPZ 的 flats）与零偏移参照（P2.6 最后一轮 D+G 轨迹的 flats，先与 g2_bowl 的零偏移序列、group_DG.json 核对）。"""
+    d = G0C_DIR
+    if d.exists():
+        raise SystemExit(f"{d} 已存在，不覆盖")
+    qa = g0c_qposadr()
+    srcs = g1_sources()
+    sidx = {(s["task"], s["demo"]): s for s in srcs}
+    bt = {(x["task"], x["demo"], x["j"]): x for x in (json.loads(line) for line in open(G2B_DIR / "bowl_table.jsonl"))}
+    if len(bt) != 554:
+        raise SystemExit(f"g2_bowl 的逐条表有 {len(bt)} 条，不是 554，停下")
+    rows = []
+    for (task, demo, j), x in sorted(bt.items(), key=lambda kv: (kv[1]["i"], kv[1]["j"])):
+        s = sidx[(task, demo)]
+        sub = "common" if x["category"] == G1_COMMON else "absolute_only"
+        fl = np.load(G1_DIR / "npz" / sub / f"{task}__{demo}__{j:02d}.npz")["flats"]
+        T, tr = s["T"], s["t_r"]
+        if len(fl) != T + 1:
+            raise SystemExit(f"{demo} 尝试 {j}：flats 有 {len(fl)} 帧，不是 T + 1 = {T + 1}，停下")
+        aT, iT = g0c_dist(fl, qa, T)
+        ar, ir = g0c_dist(fl, qa, tr)
+        g10, z10 = x["gen"]["review_d3"] >= 10.0, x["zero"]["review_d3"] >= 10.0
+        four = "两边都 ≥ 10" if g10 and z10 else ("新增越线" if g10 else ("只有零偏移 ≥ 10" if z10 else "两边都 < 10"))
+        rows.append({"i": x["i"], "j": j, "task": task, "demo": demo, "category": x["category"], "sector": x["sector"], "in81": x["in81"], "flag": x["flag"],
+                     "review_d3": x["gen"]["review_d3"], "zero_review_d3": x["zero"]["review_d3"], "cross": g10, "four": four, "T": T, "t_r": tr,
+                     "d_act_T": aT, "d_init_T": iT, "diff_T": iT - aT, "d_act_tr": ar, "d_init_tr": ir, "diff_tr": ir - ar})
+    r_obs = max(r["d_act_T"] for r in rows)
+    for r in rows:
+        r["outside"] = r["d_init_T"] > r_obs
+    com = [r for r in rows if r["category"] == G1_COMMON]
+    out_ = [r for r in rows if r["outside"]]
+    med = lambda v: float(np.median(v)) if len(v) else None
+    xc = {"r_obs_mm": round(r_obs, 4), "outside": len(out_), "outside_common": sum(r["category"] == G1_COMMON for r in out_),
+          "outside_abs": sum(r["category"] == G1_ABS for r in out_),
+          "common_cross": sum(r["cross"] for r in com), "common_cross_median_diff": round(med([r["diff_T"] for r in com if r["cross"]]), 2),
+          "common_new": sum(r["four"] == "新增越线" for r in com), "common_new_median_diff": round(med([r["diff_T"] for r in com if r["four"] == "新增越线"]), 2)}
+    want = {"r_obs_mm": 29.3244, "outside": 5, "outside_common": 2, "outside_abs": 3, "common_cross": 31, "common_cross_median_diff": 0.53,
+            "common_new": 18, "common_new_median_diff": -3.45}
+    bad = {k: (xc[k], v) for k, v in want.items() if xc[k] != v}
+    if bad:
+        raise SystemExit(f"交叉核对与预期不同（{bad}），取法可能有误，停下")
+    # 零偏移参照：P2.6 最后一轮 D+G 组的轨迹；先核对它与 G1 的零偏移参照（g2_bowl 的零偏移序列）一致、终态与 group_DG.json 相同
+    dg = {(x["text"], x["demo"]): x for x in json.load(open(OUT / "p26c" / "group_DG.json"))["sources"]}
+    zrows, zchk = [], []
+    for s in srcs:
+        if s["text"] != I7:
+            continue
+        fl = np.load(OUT / "p26c" / "traces" / "DG" / f"{s['task']}__{s['demo']}.npz")["flats"]
+        T, tr = s["T"], s["t_r"]
+        b = fl[:T, 1 + qa[G2B_BOWL]:1 + qa[G2B_BOWL] + 3]
+        d3 = (1000 * np.linalg.norm(b - b[0], axis=1)).astype(np.float32)
+        ser = np.load(G2B_DIR / "series" / f"zero__{s['task']}__{s['demo']}.npz")["d3"][::25]
+        same = len(fl) == T + 1 and len(ser) == T and np.array_equal(d3, ser)
+        zchk.append({"demo": s["demo"], "bowl_series_equal": bool(same), "max_abs_diff_mm": float(np.abs(d3.astype(float) - ser.astype(float)).max())})
+        if not same:
+            raise SystemExit(f"零偏移参照 {s['demo']}：P2.6 D+G 轨迹的碗位移与 g2_bowl 的零偏移序列不一致，停下")
+        aT, iT = g0c_dist(fl, qa, T)
+        ar, ir = g0c_dist(fl, qa, tr)
+        zrows.append({"demo": s["demo"], "success": dg[(I7, s["demo"])]["success"], "d_act_T": aT, "d_init_T": iT, "diff_T": iT - aT,
+                      "d_act_tr": ar, "d_init_tr": ir, "diff_tr": ir - ar, "outside": iT > r_obs})
+    d.mkdir(parents=True)
+    L = ["# 示教生成 v2 · G2 第 0c 步：#7 几何代理\n",
+         "设计见 docs/demogen/g2.md（开跑前提交）。只读，不跑新物理：位置取 G1 存档 NPZ 的 flats（自由关节 qpos 的位置分量）。"
+         "d_act = |奶酪_xy − 碗_xy|，d_init = |奶酪_xy − 碗_xy(0)|（碗_xy(0) = 正式重放第 0 步）。r_obs = 554 条生成示教里终帧 d_act 的观测最大值，只是样本最大值，不是容差；"
+         "d_init > r_obs 记为\"超出观测范围\"（不叫\"依赖推碗\"；终态也会受落下之后的碰撞影响）。只描述，不设新门。\n"]
+    L.append("## 1. 交叉核对\n")
+    L.append(f"- 奶酪、碗自由关节的 qpos 下标 {qa[G0C_CHEESE]}、{qa[G2B_BOWL]}（按根刚体名与关节类型核对）。")
+    L.append(f"- r_obs = {xc['r_obs_mm']} 毫米（预期 29.3244）；超出观测范围 {xc['outside']} 条（共同合格 {xc['outside_common']}、只在绝对模式下合格 {xc['outside_abs']}；"
+             f"预期 5、2、3）；共同集合越线 {xc['common_cross']} 条的 d_init − d_act 中位 {xc['common_cross_median_diff']:+.2f} 毫米（预期 +0.53），"
+             f"新增越线 {xc['common_new']} 条 {xc['common_new_median_diff']:+.2f} 毫米（预期 −3.45）——相同。")
+    L.append(f"- 零偏移参照：P2.6 最后一轮 D+G 轨迹的碗位移与 g2_bowl 的零偏移序列逐位相同 {sum(z['bowl_series_equal'] for z in zchk)}/{len(zchk)}（float32）。")
+
+    def dist(v):
+        v = np.asarray(v, dtype=float)
+        return {"n": int(len(v)), "min": float(v.min()), "median": float(np.median(v)), "p90": float(np.percentile(v, 90)), "p99": float(np.percentile(v, 99)),
+                "max": float(v.max())} if len(v) else None
+    fmt = lambda q: "—" if q is None else f"{q['min']:.2f} / {q['median']:.2f} / {q['p90']:.2f} / {q['p99']:.2f} / {q['max']:.2f}"
+    L.append("\n## 2. 分布（毫米；最小 / 中位 / P90 / P99 / 最大）\n")
+    L.append("| 分组 | 条数 | d_act(T) | d_init(T) | d_init − d_act(T) | d_act(t_r) | d_init(t_r) | d_init − d_act(t_r) | 超出观测范围 |")
+    L.append("|---|---|---|---|---|---|---|---|---|")
+    groups = [("全部", rows), ("共同合格", com), ("只在绝对模式下合格", [r for r in rows if r["category"] == G1_ABS]),
+              ("越线（≥ 10）", [r for r in rows if r["cross"]]), ("不越线（< 10）", [r for r in rows if not r["cross"]])]
+    groups += [(f"四格：{k}", [r for r in rows if r["four"] == k]) for k in ("两边都 ≥ 10", "新增越线", "只有零偏移 ≥ 10", "两边都 < 10")]
+    groups += [(f"共同合格·四格：{k}", [r for r in com if r["four"] == k]) for k in ("两边都 ≥ 10", "新增越线")]
+    groups += [(f"扇区 S{k}", [r for r in rows if r["sector"] == k]) for k in range(8)]
+    dd = {}
+    for name, R in groups:
+        if not R:
+            continue
+        q = {k: dist([r[k] for r in R]) for k in ("d_act_T", "d_init_T", "diff_T", "d_act_tr", "d_init_tr", "diff_tr")}
+        dd[name] = {"n": len(R), **q, "outside": sum(r["outside"] for r in R)}
+        L.append(f"| {name} | {len(R)} | " + " | ".join(fmt(q[k]) for k in ("d_act_T", "d_init_T", "diff_T", "d_act_tr", "d_init_tr", "diff_tr"))
+                 + f" | {dd[name]['outside']} |")
+    L.append("\n**按来源**（中位；括号里是该来源零偏移参照的值）\n")
+    L.append("| 来源 | 条数 | d_act(T) | d_init(T) | d_init − d_act(T) | d_init − d_act(t_r) | 越线 | 超出观测范围 |")
+    L.append("|---|---|---|---|---|---|---|---|")
+    zby = {z["demo"]: z for z in zrows}
+    for s in srcs:
+        if s["text"] != I7:
+            continue
+        R = [r for r in rows if r["demo"] == s["demo"]]
+        if not R:
+            continue
+        z = zby[s["demo"]]
+        L.append(f"| {s['demo']} | {len(R)} | {np.median([r['d_act_T'] for r in R]):.2f}（{z['d_act_T']:.2f}） | {np.median([r['d_init_T'] for r in R]):.2f}（{z['d_init_T']:.2f}） | "
+                 f"{np.median([r['diff_T'] for r in R]):+.2f}（{z['diff_T']:+.2f}） | {np.median([r['diff_tr'] for r in R]):+.2f}（{z['diff_tr']:+.2f}） | "
+                 f"{sum(r['cross'] for r in R)} | {sum(r['outside'] for r in R)} |")
+    L.append("\n## 3. 超出观测范围的逐条（d_init(T) > r_obs）\n")
+    L.append("| 示教 | 类别 | 扇区 | d_act(T) | d_init(T) | d_init − d_act(T) | d_act(t_r) | d_init(t_r) | step < t_r 碗最大位移（零偏移） | 四格 | 在 81 条里 | 联合标记 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for r in sorted(out_, key=lambda r: -r["d_init_T"]):
+        L.append(f"| #7 {r['demo']} j{r['j']} | {'共同' if r['category'] == G1_COMMON else '绝对'} | S{r['sector']} | {r['d_act_T']:.2f} | {r['d_init_T']:.2f} | {r['diff_T']:+.2f} | "
+                 f"{r['d_act_tr']:.2f} | {r['d_init_tr']:.2f} | {r['review_d3']:.2f}（{r['zero_review_d3']:.2f}） | {r['four']} | {'是' if r['in81'] else '否'} | "
+                 f"{'是' if r['flag'] else ('否' if r['flag'] is False else '—')} |")
+    zs = [z for z in zrows if z["success"]]
+    L.append(f"\n## 4. 零偏移参照（{len(zrows)} 条来源；终态成功的 {len(zs)} 条单列）\n")
+    for name, Z in (("全部零偏移参照", zrows), ("终态成功的零偏移参照", zs)):
+        q = {k: dist([z[k] for z in Z]) for k in ("d_act_T", "d_init_T", "diff_T", "d_act_tr", "d_init_tr", "diff_tr")}
+        L.append(f"- {name}（{len(Z)}）：d_act(T) {fmt(q['d_act_T'])}；d_init(T) {fmt(q['d_init_T'])}；d_init − d_act(T) {fmt(q['diff_T'])}；"
+                 f"d_init − d_act(t_r) {fmt(q['diff_tr'])}；d_init(T) > r_obs 的 {sum(z['outside'] for z in Z)} 条。")
+    L.append("\n口径：只描述，不设新门；r_obs 是 554 条生成示教的样本最大值，不是容差；主描述固定为 554 条。")
+    data = {"qposadr": qa, "r_obs_mm": r_obs, "crosscheck": xc, "dist": dd, "outside": out_, "rows": rows, "zero": zrows, "zero_check": zchk}
+    write(d, L, data)
+
+
+def cmd_g0c(args):
+    return g0c_report(args)
+
+
+# ======================================================================
+# G2 第一段：共同集合的双表示数据（只建数据、只核验；设计见 docs/demogen/g2.md）
+# ======================================================================
+G2D_DIR = OUT / "g2_dual"
+G2D_H5 = DATA_OUT / "g2_dual.hdf5"
+G2D_FIELDS = ("obj_pos", "obj_quat", "site_pos", "fixture_qpos", "eef_pos", "eef_quat", "gripper_qpos")
+
+
+def g2d_key(task, demo, j):
+    return f"{task}__{demo}__{j:02d}"
+
+
+def g2d_init(args):
+    if G2D_DIR.exists() or G2D_H5.exists():
+        raise SystemExit(f"{G2D_DIR} 或 {G2D_H5} 已存在，不覆盖")
+    for sub in ("demos", "parts"):
+        (G2D_DIR / sub).mkdir(parents=True)
+    print(f"建立 {G2D_DIR}")
+
+
+def g2d_part(args):
+    """一份（共同合格示教所在的来源，按来源分份）：恢复来源示教的设施摆放，对 G1 存档的 flats 逐帧 set_state、read_state，读出七个原始量；逐条核验；存 demos/<键>.npz。"""
+    import time
+    import h5py
+    from cerebel.actions import eef_target_labels, rot6d_to_mat, rot_angle
+    from cerebel.demogen.labels import command_at
+    from cerebel.envs.libero import LiberoGoalScene, instruction_specs, task_id_by_name
+    from cerebel.envs.libero.specs import JOINTS, OBJECTS, ROBOT_BASE_POS, ROBOT_BASE_QUAT
+    if not G2D_DIR.exists():
+        raise SystemExit(f"{G2D_DIR} 不存在：先跑 g2d --init")
+    path = G2D_DIR / "parts" / f"part{args.part}of{args.nparts}.json"
+    if path.exists():
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    srcs = g1_sources()
+    g1rows = [r for r in json.load(open(G1_DIR / "results.json"))["rows"] if r["category"] == G1_COMMON]
+    by_src = {}
+    for r in g1rows:
+        by_src.setdefault(r["i"], []).append(r)
+    idx = sorted(by_src)
+    goal_of = {x["text"]: x["goal"] for x in instruction_specs()}
+    h5 = h5py.File(DATA_OUT / "g1_common.hdf5", "r")
+    out, scene, cur_task = {"demos": []}, None, None
+    for k, i in enumerate(idx):
+        if k * args.nparts // len(idx) != args.part:
+            continue
+        t0 = time.perf_counter()
+        s = srcs[i]
+        if s["task"] != cur_task:
+            if scene is not None:
+                scene.close()
+            scene, cur_task = LiberoGoalScene(task_id_by_name(s["task"])), s["task"]
+            ph = scene.physics
+            m = ph.model
+            qobj = [ph._free_joint(o)[0] for o in OBJECTS]
+            qfix = [int(m.get_joint_qpos_addr(jn)) for jn in JOINTS]
+            gj = sorted(n for n in (m.joint_id2name(q) for q in range(m.njnt)) if n and n.startswith("gripper0_finger_joint"))
+            qgrip = [int(m.get_joint_qpos_addr(n)) for n in gj]
+        _, mf = source_raw(s["task"], s["demo"])
+        scene.use_demo_fixtures(mf)
+        T, tc, tl, tr = s["T"], s["t_c"], s["t_lift"], s["t_r"]
+        goal = goal_of[s["text"]]
+        for r in sorted(by_src[i], key=lambda x: x["j"]):
+            j = r["j"]
+            key = g2d_key(s["task"], s["demo"], j)
+            g = h5["demos"][key]
+            z = np.load(G1_DIR / "npz" / "common" / f"{key}.npz")
+            fl = g["states"][()]
+            delta, eeft, cmds = g["actions_delta"][()], g["actions_eef_target"][()], g["commands_absolute"][()]
+            frames = [scene.set_state(f) for f in fl]                # 与提取训练数据相同的读法（LiberoGoalScene.set_state → read_state）
+            success_T = bool(scene.check(goal))                       # 最后设的是 s_T
+            X = {f_: np.stack([fr[f_] for fr in frames]) for f_ in G2D_FIELDS}
+            c, info = {}, {}
+            # 1. 与 G1 存档可比的项逐位相同
+            c["states_eq_npz"] = p4b_same(fl, z["flats"])
+            c["obj_pos_eq_qpos"] = p4b_same(X["obj_pos"], np.stack([fl[:, 1 + q:1 + q + 3] for q in qobj], axis=1))
+            qn = np.stack([np.stack([g2b_mj_normalize4(v) for v in fl[:, 1 + q + 3:1 + q + 7]]) for q in qobj], axis=1)     # wxyz
+            c["obj_quat_eq_normalized_qpos"] = p4b_same(X["obj_quat"], qn[..., [1, 2, 3, 0]])
+            info["obj_quat_raw_equal_frames"] = int((X["obj_quat"] == fl[:, [1 + q + 3 + v for q in qobj for v in (1, 2, 3, 0)]].reshape(len(fl), 4, 4)).all(axis=(1, 2)).sum())
+            c["fixture_qpos_eq_qpos"] = p4b_same(X["fixture_qpos"], fl[:, [1 + q for q in qfix]])
+            c["gripper_qpos_eq_qpos"] = p4b_same(X["gripper_qpos"], fl[:, [1 + q for q in qgrip]])
+            c["eef_pos_eq_tcp"] = p4b_same(X["eef_pos"][:T], z["tcp"])
+            info["eef_pos_tcp_max_abs_diff_m"] = float(np.abs(X["eef_pos"][:T] - z["tcp"]).max())
+            win = json.loads(g.attrs["windows"])
+            c["events_windows"] = (win == [[0, r["L1_act"]], [tl, r["L2_act"]]] and len(fl) == T + 1 and len(delta) == T)
+            c["segment_interp"] = p4b_same(g["segment_id"][()], z["segment_id"]) and p4b_same(g["is_interpolated"][()], z["is_interpolated"])
+            c["labels_eq_npz"] = p4b_same(delta, z["delta"]) and p4b_same(eeft, z["eef_target"]) and p4b_same(cmds, z["commands"])
+            # 2. 原始命令反算（EefTarget 1a 的公式）
+            lab, zr = eef_target_labels(X["eef_pos"][:T], X["eef_quat"][:T], delta, ROBOT_BASE_POS, ROBOT_BASE_QUAT)
+            pe = np.linalg.norm(lab[:, :3] - eeft[:, :3], axis=1)
+            re_ = np.array([rot_angle(rot6d_to_mat(lab[t, 3:9]), rot6d_to_mat(eeft[t, 3:9])) for t in range(T)])
+            info.update(recon_pos_max_m=float(pe.max()), recon_rot_max_rad=float(re_.max()), recon_zero_rot=int(zr.sum()))
+            c["recon"] = bool(pe.max() <= 1e-9 and re_.max() < 1e-6 and np.array_equal(lab[:, 9], eeft[:, 9]))
+            # 3. EefTarget 标签换回绝对命令
+            c["eeft_to_command"] = p4b_same(np.stack([command_at(eeft[t], np.zeros(2))[0] for t in range(T)]), cmds)
+            # 4. 增量标签的范围
+            c["delta_bounds"] = bool(np.isfinite(delta).all() and np.isfinite(eeft).all() and np.abs(delta[:, :6]).max() <= 1.0)
+            info["delta_abs_max"] = float(np.abs(delta[:, :6]).max())
+            # 5. 终态谓词
+            c["success_T"] = success_T
+            np.savez_compressed(G2D_DIR / "demos" / f"{key}.npz", **X)
+            out["demos"].append({"key": key, "i": i, "j": j, "task": s["task"], "demo": s["demo"], "text": s["text"], "T": T, "t_c": tc, "t_lift": tl, "t_r": tr,
+                                 "checks": c, "info": info})
+            if not all(c.values()):
+                path.write_text(json.dumps({**out, "stopped": True}, ensure_ascii=False, default=float))
+                h5.close()
+                raise SystemExit(f"{key}：核验不符（{[k_ for k_, v in c.items() if not v]}；{info}），停下")
+        print(f"[G2d {i:03d} {SHORT[s['text']]} {s['demo']}] {len(by_src[i])} 条核验全部通过（{time.perf_counter() - t0:.0f} 秒）", flush=True)
+    if scene is not None:
+        scene.close()
+    h5.close()
+    path.write_text(json.dumps(out, ensure_ascii=False, default=float))
+    print(f"写入 {path}")
+
+
+def g2d_build(args):
+    """合成 data/cerebel/demogen/g2_dual.hdf5（1122 条）、清单（1122 条共同合格 + 301 条只在绝对模式下合格）、核验记录与报告。"""
+    import h5py
+    from cerebel import provenance as Pv
+    from cerebel.config import Config
+    from cerebel.data.libero_goal import split_manifest
+    d = G2D_DIR
+    if (d / "report.md").exists() or G2D_H5.exists():
+        raise SystemExit("报告或 g2_dual.hdf5 已存在，不覆盖")
+    P = [json.load(open(f)) for f in sorted((d / "parts").glob("part*of*.json"))]
+    if any(p.get("stopped") for p in P):
+        raise SystemExit("有中途停下的份，停下")
+    demos = sorted((x for p in P for x in p["demos"]), key=lambda x: (x["i"], x["j"]))
+    g1rows = json.load(open(G1_DIR / "results.json"))["rows"]
+    com = {g2d_key(r["task"], r["demo"], r["j"]): r for r in g1rows if r["category"] == G1_COMMON}
+    abs_ = {g2d_key(r["task"], r["demo"], r["j"]): r for r in g1rows if r["category"] == G1_ABS}
+    if {x["key"] for x in demos} != set(com) or len(demos) != len(com) or len(com) != 1122:
+        raise SystemExit(f"核验不完整（{len(demos)}/{len(com)}），停下")
+    if not all(all(x["checks"].values()) for x in demos):
+        raise SystemExit("有核验不符的示教，停下")
+    # 元数据：g2_audit、g2_bowl、g2_proxy
+    aud = {}
+    for line in open(G2A_DIR / "contacts.jsonl"):
+        x = json.loads(line)
+        diffs = [v["diff_mm"] for p in x["armpalm"] for v in p["stages"].values() if v["diff_mm"] is not None]
+        aud[g2d_key(x["task"], x["demo"], x["j"])] = {"armpalm_max_depth_diff_mm": max(diffs) if diffs else None, "gt1mm": bool(diffs) and max(diffs) > 1.0}
+    bowl = {}
+    for line in open(G2B_DIR / "bowl_table.jsonl"):
+        x = json.loads(line)
+        g10, z10 = x["gen"]["review_d3"] >= 10.0, x["zero"]["review_d3"] >= 10.0
+        ft = x["gen"]["first_touch"]
+        bowl[g2d_key(x["task"], x["demo"], x["j"])] = {"review_d3_mm": x["gen"]["review_d3"], "zero_review_d3_mm": x["zero"]["review_d3"],
+                                                        "four": "两边都 ≥ 10" if g10 and z10 else ("新增越线" if g10 else ("只有零偏移 ≥ 10" if z10 else "两边都 < 10")),
+                                                        "first_touch": None if ft is None else ft["who"]}
+    prox = {g2d_key(r["task"], r["demo"], r["j"]): {"d_act_mm": r["d_act_T"], "d_init_mm": r["d_init_T"], "outside": r["outside"]}
+            for r in json.load(open(G0C_DIR / "results.json"))["rows"]}
+    srcs = g1_sources()
+    sidx = {(s["task"], s["demo"]): s for s in srcs}
+    train, val, instructions, cfg = train_split()
+    manifest = split_manifest(cfg, train, val, instructions)
+    g1h = h5py.File(DATA_OUT / "g1_common.hdf5", "r")
+    prov = json.dumps(Pv.collect(out_dir=d), ensure_ascii=False)
+    rec_rows = []
+    with h5py.File(G2D_H5, "x") as f:
+        f.attrs["description"] = ("G2 第一段：G1 共同合格示教的双表示数据。状态从 O（生成轨迹本身）读：恢复来源示教的设施摆放后，对 G1 存档的 flats 逐帧 set_state、read_state"
+                                  "（与 scripts/extract_states.py 相同）；训练只用前 T 帧（states[t] ↔ actions[t]），s_T 在 final/；两套标签共享同一状态与同一版本。"
+                                  "元数据只用于关联，不喂策略。")
+        f.attrs["g1_common_sha256"] = Pv.sha256_file(DATA_OUT / "g1_common.hdf5")
+        f.attrs["requests_sha256"] = g1h.attrs["requests_sha256"]
+        f.attrs["extracted_sha256"] = Pv.sha256_file(Config().states_path)
+        f.attrs["split"] = json.dumps({"n_val_demos": 2, "split_seed": 42})
+        f.attrs["split_manifest_sha256"] = Pv.sha256_bytes(manifest.encode("utf-8"))
+        f.attrs["provenance"] = prov
+        gd = f.create_group("demos")
+        for x in demos:
+            key = x["key"]
+            r = com[key]
+            s = sidx[(x["task"], x["demo"])]
+            Xn = np.load(d / "demos" / f"{key}.npz")
+            T = x["T"]
+            g1 = g1h["demos"][key]
+            h = gd.create_group(key)
+            for f_ in G2D_FIELDS:
+                h.create_dataset(f_, data=Xn[f_][:T])
+            fin = h.create_group("final")
+            for f_ in G2D_FIELDS:
+                fin.create_dataset(f_, data=Xn[f_][T:T + 1])
+            for name in ("actions_delta", "actions_eef_target", "commands_absolute", "segment_id", "is_interpolated", "source_frame_id", "offset"):
+                h.create_dataset(name, data=g1[name][()])
+            dc = r.get("delta_check") or {}
+            cbd = json.loads(g1.attrs["contact_boundary"])
+            meta = {"g1": {"source_demo_ids": json.loads(g1.attrs["source_demo_ids"]), "generation_seed": json.loads(g1.attrs["generation_seed"]),
+                           "requested_offset": r["requested"], "achieved_offset": r["achieved"], "sector": g1_sector(r["achieved"]),
+                           "joint_flag": dc.get("flag"), "joint_flag_reasons": dc.get("flag_reasons"), "early_divergence": dc.get("early"),
+                           "contact_k": (("∞" if cbd["k_inf"] else cbd["k"]) if cbd["computed"] else "未计算"), "delta_check_from": r.get("dc_from")},
+                    "g2_audit": aud[key],
+                    "g2_bowl": bowl.get(key, "不适用"), "g2_proxy": prox.get(key, "不适用")}
+            at = {"key": key, "task": x["task"], "source_demo": x["demo"], "instruction": x["text"], "attempt": x["j"], "T": T, "t_c": x["t_c"], "t_lift": x["t_lift"],
+                  "t_r": x["t_r"], "L1_act": r["L1_act"], "L2_act": r["L2_act"], "windows": g1.attrs["windows"], "reference_object_id": s["obj"],
+                  "label_delta": "G1 存档的 actions_delta（7 维，不截断）", "label_eef_target": "G1 存档的 actions_eef_target（10 维，基座系）",
+                  "metadata": json.dumps(meta, ensure_ascii=False, default=float)}
+            for k_, v in at.items():
+                h.attrs[k_] = v
+            rec_rows.append({"key": key, "checks": x["checks"], "info": x["info"], "metadata": meta})
+    g1h.close()
+    (d / "verification.json").write_text(json.dumps(rec_rows, ensure_ascii=False, indent=1, default=float))
+    man = {"common": [{"key": k_, "identity": "共同合格：双表示，data/cerebel/demogen/g2_dual.hdf5"} for k_ in sorted(com)],
+           "absolute_only": [{"key": k_, "identity": "只在绝对模式下合格：保持原身份，留在 data/cerebel/demogen/g1_absolute_only.hdf5；本步不建双表示"}
+                             for k_ in sorted(abs_)]}
+    (d / "manifest.json").write_text(json.dumps(man, ensure_ascii=False, indent=1))
+    # 报告
+    nc = {k_: sum(x["checks"][k_] for x in demos) for k_ in demos[0]["checks"]}
+    inf = lambda k_, fn: fn(x["info"][k_] for x in demos)
+    texts = (I1, I7, I2)
+    L = ["# 示教生成 v2 · G2 第一段：共同集合的双表示数据\n",
+         "设计见 docs/demogen/g2.md（开跑前提交）。只建数据、只核验：不增强、不拟合归一化、不改采样、不训练；G1 的结果不变。\n",
+         "## 1. 核验（逐条，1122 条）\n",
+         f"- 状态从 O 读（恢复来源示教的设施摆放后，对 G1 存档的 flats 逐帧 set_state、read_state）：与 G1 存档 NPZ 的 flats 相同 {nc['states_eq_npz']}；"
+         f"obj_pos 与 qpos 逐位相同 {nc['obj_pos_eq_qpos']}；obj_quat 与按 MuJoCo 公式归一化后的 qpos 四元数（xyzw）逐位相同 {nc['obj_quat_eq_normalized_qpos']}"
+         f"（不归一化时逐位相同的帧 {inf('obj_quat_raw_equal_frames', sum)}/{sum(x['T'] + 1 for x in demos)}）；fixture_qpos {nc['fixture_qpos_eq_qpos']}、"
+         f"gripper_qpos {nc['gripper_qpos_eq_qpos']} 与 qpos 逐位相同；eef_pos 的前 T 帧与 G1 存档的 tcp（生成时控制器读的 p_c）逐位相同 {nc['eef_pos_eq_tcp']}"
+         f"（最大差 {inf('eef_pos_tcp_max_abs_diff_m', max):.3g} 米）。",
+         f"- 事件时刻与实际窗口 {nc['events_windows']}、segment_id 与 is_interpolated {nc['segment_interp']}、两套标签与绝对命令（G1 HDF5 对 NPZ）{nc['labels_eq_npz']} 与 G1 相同。",
+         f"- 原始命令反算（EefTarget 1a 的公式，用本数据集自己的 eef_pos、eef_quat 与增量标签）：{nc['recon']} 条通过；位置差最大 {inf('recon_pos_max_m', max):.3g} 米（判据 ≤ 1e-9），"
+         f"朝向差最大 {inf('recon_rot_max_rad', max):.3g} 弧度（判据 < 1e-6）；旋转全零的步 {inf('recon_zero_rot', sum)}。",
+         f"- EefTarget 标签换回绝对命令后与 commands_absolute 逐位相同 {nc['eeft_to_command']}；增量标签每一分量 |a| ≤ 1 且全部有限 {nc['delta_bounds']}"
+         f"（|a| 最大 {inf('delta_abs_max', max):.4f}）；终帧 s_T 的终态谓词成立 {nc['success_T']}。",
+         "\n## 2. 数据\n",
+         f"- `data/cerebel/demogen/g2_dual.hdf5`：{len(demos)} 条（" + "、".join(f"{SHORT[t]} {sum(x['text'] == t for x in demos)}" for t in texts)
+         + f"），训练帧合计 {sum(x['T'] for x in demos)}；每条一个组 `demos/<键>`，七个原始量（前 T 帧，字段名、逐帧形状、dtype 与 libero_goal_states.hdf5 相同）、"
+         "`final/`（s_T）、actions_delta（7）、actions_eef_target（10）、commands_absolute、segment_id、is_interpolated、source_frame_id、offset；属性里有事件时刻、窗口与元数据（JSON）。",
+         f"- 清单 `manifest.json`：共同合格 {len(com)} 条（双表示）、只在绝对模式下合格 {len(abs_)} 条（保持原身份，留在 g1_absolute_only.hdf5）。",
+         f"- 元数据：G1（来源、种子、请求 / 实测偏移、扇区、联合标记、早期分叉、k；k 有值的 {sum(isinstance(r_['metadata']['g1']['contact_k'], int) for r_ in rec_rows)} 条，"
+         f"其余\"未计算\"）；g2_audit（掌 / 臂最大深度差 > 1 毫米的 {sum(r_['metadata']['g2_audit']['gt1mm'] for r_ in rec_rows)} 条）；g2_bowl 与 g2_proxy（只对 #7 的 "
+         f"{sum(r_['metadata']['g2_bowl'] != '不适用' for r_ in rec_rows)} 条，其余\"不适用\"）。",
+         "\n不做：增强、归一化拟合、采样器、训练。"]
+    data = {"n": len(demos), "checks": nc, "info_max": {k_: inf(k_, max) for k_ in demos[0]["info"]}, "h5": str(G2D_H5), "h5_sha256": Pv.sha256_file(G2D_H5),
+            "manifest": {"common": len(com), "absolute_only": len(abs_)}}
+    L.append(f"\ng2_dual.hdf5 的 SHA-256 `{data['h5_sha256']}`。")
+    write(d, L, data)
+
+
+def cmd_g2d(args):
+    if args.init:
+        return g2d_init(args)
+    if args.build:
+        return g2d_build(args)
+    return g2d_part(args)
+
+
 def cmd_g1(args):
     step = args.step
     if step == "requests":
@@ -6082,7 +6488,7 @@ def cmd_p25(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4", "p4b", "g1", "g2a", "g2b"))
+    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4", "p4b", "g1", "g2a", "g2b", "g0c", "g2d"))
     ap.add_argument("--force", action="store_true")                 # 覆盖已有报告（只在核对代码时用）
     ap.add_argument("--group", default=None)                        # p25：A / B / C / D
     ap.add_argument("--report", action="store_true")                # p25 / p26：合并、出报告
@@ -6098,11 +6504,12 @@ def main():
     ap.add_argument("--step", default=None)                         # g1：requests / regression / regression_merge / run / report
     ap.add_argument("--outdir", default=None)                       # g1 --step run：输出目录（默认 runs/demogen/g1；续跑一致性核对用）
     ap.add_argument("--sources", default=None)                      # g1 --step run：只跑这些来源序号（逗号分隔）
-    ap.add_argument("--init", action="store_true")                  # g2a：建立输出目录（已存在时拒绝）
+    ap.add_argument("--init", action="store_true")
+    ap.add_argument("--build", action="store_true")                 # g2d：合成 HDF5、出报告                  # g2a：建立输出目录（已存在时拒绝）
     ap.add_argument("--tag", default="")                            # g1 --step regression / regression_merge：输出文件名的后缀（默认无）
     args = ap.parse_args()
     {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25, "p26": cmd_p26, "p26b": cmd_p26b, "p26c": cmd_p26c, "p4": cmd_p4,
-     "p4b": cmd_p4b, "g1": cmd_g1, "g2a": cmd_g2a, "g2b": cmd_g2b}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
+     "p4b": cmd_p4b, "g1": cmd_g1, "g2a": cmd_g2a, "g2b": cmd_g2b, "g0c": cmd_g0c, "g2d": cmd_g2d}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
 
 
 if __name__ == "__main__":
