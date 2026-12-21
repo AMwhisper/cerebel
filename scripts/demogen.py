@@ -5108,6 +5108,488 @@ def g1_report(args):
     write(d, L, data)
 
 
+# ======================================================================
+# G2 第 0 步：手掌与手臂接触的只读审计（设计见 CLAUDE.md"G2 第 0 步"；不改 G1 的任何结果）
+# ======================================================================
+G2A_DIR = OUT / "g2_audit"
+G2A_ARMPALM = ("arm", "palm")
+G2A_STAGES = ("settle", "replay", "W1", "W2")
+G2A_STAGE_ZH = {"settle": "落稳", "replay": "正式重放", "W1": "W1", "W2": "W2"}
+G2A_ROLE_ZH = {"grasped": "被抓物体", "target": "放置目标", "other_obj": "其他物体", "fixture": "设施", "table": "桌面"}
+G2A_SETTLE = 10
+
+
+def g2a_align(rec, T, settle=G2A_SETTLE):
+    """记录器的步号对齐：落稳段 = 策略步 0…settle − 1（种类 hold），正式重放 = 策略步 settle…settle + T − 1（种类 step），每步 SUBSTEPS 个子步，
+    按记录顺序；接触行指向存在的子步。→ step0（= settle）；不符就 SystemExit。"""
+    from cerebel.demogen.replay import SUBSTEPS, replay_contact_rows
+    from cerebel.envs.libero.substeps import KINDS
+    meta = np.asarray(rec.get("meta", np.zeros((0, 3))))
+    n = settle + T
+    ok = (meta.ndim == 2 and len(meta) == n * SUBSTEPS and np.array_equal(meta[:, 0], np.repeat(np.arange(n), SUBSTEPS))
+          and np.array_equal(meta[:, 1], np.tile(np.arange(SUBSTEPS), n))
+          and np.all(meta[:settle * SUBSTEPS, 2] == KINDS.index("hold")) and np.all(meta[settle * SUBSTEPS:, 2] == KINDS.index("step")))
+    if not ok:
+        raise SystemExit(f"接触记录与落稳 {settle} 步 + 正式重放 {T} 步对不齐，停下")
+    try:
+        replay_contact_rows(rec, settle, T)
+    except ValueError as e:
+        raise SystemExit(f"接触记录缺失或对不齐（{e}），停下")
+    return settle
+
+
+def g2a_runs(sub_rows):
+    """按子步去重后的行号（升序）→ (最长连续段的子步数, 段数)。"""
+    if not len(sub_rows):
+        return 0, 0
+    br = np.where(np.diff(sub_rows) != 1)[0]
+    lens = np.diff(np.r_[0, br + 1, len(sub_rows)])
+    return int(lens.max()), int(len(lens))
+
+
+def g2a_contacts(rec, step0, masks, cmap, robot, body_name):
+    """一端属于 robot（类别名的集合）、另一端是外界刚体（不是机器人）的接触，按（机器人类别, 外界刚体名）与阶段汇总 →
+    {(机器人类别, 外界刚体名): {"role", "robot_bodies", "stages": {阶段: {"max_mm", "n_sub", "total_ms", "longest_ms", "segments", "first"}}}}。
+    first = [策略步号（相对正式重放的第一步；落稳段为负）, 子步号]。机器人自碰、环境之间的接触不算。"""
+    from cerebel.demogen import fidelity as Fd
+    from cerebel.demogen.replay import ROBOT, class_ids
+    cc, sub, depth, body, meta = rec["contact_class"], rec["contact_sub"], rec["contact_depth"], rec["contact_body"], rec["meta"]
+    if not len(cc):
+        return {}
+    rob_all = np.isin(cc, class_ids(rec, ROBOT))
+    one = rob_all[:, 0] ^ rob_all[:, 1]
+    rs = np.where(rob_all[:, 0], 0, 1)
+    ar = np.arange(len(cc))
+    rc, oc, rb, ob = cc[ar, rs], cc[ar, 1 - rs], body[ar, rs], body[ar, 1 - rs]
+    sel = np.where(one & np.isin(rc, class_ids(rec, robot)))[0]
+    names = rec["classes"]
+    groups = {}
+    for j in sel:
+        groups.setdefault((names[int(rc[j])], body_name(int(ob[j]))), []).append(j)
+    out = {}
+    for key, js in groups.items():
+        js = np.array(js)
+        role = int(cmap[int(oc[js[0]])])
+        x = {"role": Fd.CATS[role] if role >= 0 else None, "robot_bodies": sorted({body_name(int(b)) for b in rb[js]}), "stages": {}}
+        for stg, m in masks.items():
+            jj = js[m[sub[js]]]
+            if not len(jj):
+                continue
+            rows = np.unique(sub[jj])
+            longest, seg = g2a_runs(rows)
+            r0 = rows[0]
+            x["stages"][stg] = {"max_mm": float(1000 * depth[jj].max()), "n_sub": int(len(rows)), "total_ms": 2.0 * len(rows),
+                                "longest_ms": 2.0 * longest, "segments": seg, "first": [int(meta[r0, 0] - step0), int(meta[r0, 1])]}
+        if x["stages"]:
+            out[key] = x
+    return out
+
+
+def g2a_masks(rec, step0, t_lift, L1, L2):
+    """阶段掩码（子步行）：落稳 = 种类 hold；正式重放 = 种类 step；W1 = 重放步 [0, L1)；W2 = 重放步 [t_lift, t_lift + L2)。"""
+    from cerebel.envs.libero.substeps import KINDS
+    meta = rec["meta"]
+    st = meta[:, 0] - step0
+    rep = meta[:, 2] == KINDS.index("step")
+    return {"settle": meta[:, 2] == KINDS.index("hold"), "replay": rep, "W1": rep & (st >= 0) & (st < L1),
+            "W2": rep & (st >= t_lift) & (st < t_lift + L2)}
+
+
+def g2a_compare(gen, ref):
+    """生成对零偏移参照（同一刚体对、同一阶段）→ 每对、每阶段的 {gen, ref, diff_mm, status}；status：已有 / 新增 / 只在参照。"""
+    out = []
+    for key in sorted(set(gen) | set(ref)):
+        g, r = gen.get(key), ref.get(key)
+        x = {"robot": key[0], "body": key[1], "role": (g or r)["role"], "robot_bodies": (g or r)["robot_bodies"], "stages": {}}
+        for stg in G2A_STAGES:
+            gs = g["stages"].get(stg) if g else None
+            rs_ = r["stages"].get(stg) if r else None
+            if gs is None and rs_ is None:
+                continue
+            st = "已有" if gs and rs_ else ("新增" if gs else "只在参照")
+            x["stages"][stg] = {"gen": gs, "ref": rs_, "status": st,
+                                "diff_mm": None if gs is None else gs["max_mm"] - (rs_["max_mm"] if rs_ else 0.0)}
+        out.append(x)
+    return out
+
+
+def g2a_init(args):
+    if G2A_DIR.exists():
+        raise SystemExit(f"{G2A_DIR} 已存在，不覆盖")
+    (G2A_DIR / "parts").mkdir(parents=True)
+    print(f"建立 {G2A_DIR}")
+
+
+def g2a_part(args):
+    """一份（按来源下标分份）：每条来源先用 G1 的参照路径重跑零偏移 D+G（g1_source_ctx 与 group_DG.json 核对），再用 G1 的执行路径（g1_attempt）
+    重新生成该来源全部物理接受的示教；同轨核对；读 O 与零偏移参照的接触。"""
+    import time
+    if not G2A_DIR.exists():
+        raise SystemExit(f"{G2A_DIR} 不存在：先跑 g2a --init")
+    path = G2A_DIR / "parts" / f"part{args.part}of{args.nparts}.json"
+    if path.exists():
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    reqs, h = g1_load_requests()
+    srcs = g1_sources()
+    byij = {(q["i"], q["j"]): q for q in reqs["requests"]}
+    g1rows = json.load(open(G1_DIR / "results.json"))["rows"]
+    acc = {}
+    for r in g1rows:
+        if r["category"] in (G1_COMMON, G1_ABS):
+            acc.setdefault(r["i"], []).append(r)
+    g1src = g1_done_records()
+    ctx = G1Ctx()
+    out = {"sources": [], "demos": [], "requests_sha256": h}
+    for i, s in enumerate(srcs):
+        if i * args.nparts // len(srcs) != args.part:
+            continue
+        t0 = time.perf_counter()
+        sc = g1_source_ctx(ctx, s)            # 零偏移参照：终态、D(15)、两指五类穿透与 group_DG.json 不同就停
+        rec0 = g1src[i]
+        src_chk = {"faithful": sc["faithful"] == rec0["faithful"], "grasp": sc["grasp"] == rec0["grasp"], "fallback": sc["fallback"] == rec0["fallback"]}
+        T, tl = s["T"], s["t_lift"]
+        z = sc["z"]
+        st0z = g2a_align(z["rec"], T)
+        bn = sc["rp"].scene.physics.model.body_id2name
+        cmap = z["cmap"]
+        out["sources"].append({"i": i, "task": s["task"], "demo": s["demo"], "text": s["text"], "checks": src_chk, "aligned": True,
+                               "n_accepted": len(acc.get(i, []))})
+        if not all(src_chk.values()):
+            path.write_text(json.dumps({**out, "stopped": True}, ensure_ascii=False, default=float))
+            raise SystemExit(f"来源 {i} 的零偏移参照与 G1 的来源记录不同（{src_chk}），停下")
+        for r in sorted(acc.get(i, []), key=lambda x: x["j"]):
+            j = r["j"]
+            q = byij[(i, j)]
+            row, arr = g1_attempt(ctx, sc, q["offset"], j, {"i": i, "j": j, "seed": q["seed"], "r": q["r"], "theta": q["theta"]})
+            rec = ctx.rp.scene.substeps.arrays()          # O 的记录（A、B 用别的重放器）
+            sub = "common" if r["category"] == G1_COMMON else "absolute_only"
+            zf = np.load(G1_DIR / "npz" / sub / f"{s['task']}__{s['demo']}__{j:02d}.npz")
+            same = {k: p4b_same(arr[k], zf[k]) for k in zf.files}
+            chk = {"flats": same["flats"], "commands": same["commands"], "offset": same["offset"], "all_arrays": all(same.values()),
+                   "category": row["category"] == r["category"], "L_act": [row["L1_act"], row["L2_act"]] == [r["L1_act"], r["L2_act"]]}
+            st0 = g2a_align(rec, T)
+            L1, L2 = row["L1_act"], row["L2_act"]
+            mg, mz = g2a_masks(rec, st0, tl, L1, L2), g2a_masks(z["rec"], st0z, tl, L1, L2)
+            if not cmap.tolist() == p4_cmap(rec, s, sc["goal"])[0].tolist():
+                raise SystemExit(f"{SHORT[s['text']]} {s['demo']} 尝试 {j}：角色映射与零偏移参照不同，停下")
+            ap = g2a_compare(g2a_contacts(rec, st0, mg, cmap, G2A_ARMPALM, bn), g2a_contacts(z["rec"], st0z, mz, cmap, G2A_ARMPALM, bn))
+            fg = g2a_compare(g2a_contacts(rec, st0, mg, cmap, ("finger_l", "finger_r"), bn), g2a_contacts(z["rec"], st0z, mz, cmap, ("finger_l", "finger_r"), bn))
+            d = {"i": i, "j": j, "task": s["task"], "demo": s["demo"], "text": s["text"], "category": r["category"],
+                 "flag": (r.get("delta_check") or {}).get("flag"), "flag_reasons": (r.get("delta_check") or {}).get("flag_reasons"),
+                 "t_lift": tl, "t_c": s["t_c"], "t_r": s["t_r"], "T": T, "L1_act": L1, "L2_act": L2, "checks": chk, "armpalm": ap, "fingers": fg}
+            if (s["task"], s["demo"], j) == G1_CASE58:     # #7 demo_10 尝试 13：第 44~46 步的局部峰值（O 手掌–碗）与全程最大值分开
+                cc_, sb_, dp_, bd_ = rec["contact_class"], rec["contact_sub"], rec["contact_depth"], rec["contact_body"]
+                stp = rec["meta"][sb_, 0] - st0
+                pi, bi = rec["classes"].index("palm"), rec["classes"].index("akita_black_bowl_1")
+                pb = ((cc_[:, 0] == pi) & (cc_[:, 1] == bi)) | ((cc_[:, 1] == pi) & (cc_[:, 0] == bi))
+                loc = pb & (stp >= 44) & (stp <= 46)
+                full = pb & (stp >= 0)
+                d["case58"] = {"local_44_46_mm": float(1000 * dp_[loc].max()), "full_replay_mm": float(1000 * dp_[full].max()),
+                               "full_replay_step": int(stp[full][np.argmax(dp_[full])]), "pair_bodies": sorted({bn(int(b)) for b in bd_[pb].ravel()})}
+            out["demos"].append(d)
+            if not all(v for k, v in chk.items()):
+                path.write_text(json.dumps({**out, "stopped": True}, ensure_ascii=False, default=float))
+                raise SystemExit(f"{SHORT[s['text']]} {s['demo']} 尝试 {j}：同轨核对不同（{[k for k, v in chk.items() if not v]}），停下")
+        out["sources"][-1]["wall"] = time.perf_counter() - t0
+        print(f"[G2a {i:03d} {SHORT[s['text']]} {s['demo']}] 零偏移参照相同；复现 {len(acc.get(i, []))} 条，同轨核对全部相同"
+              f"（{time.perf_counter() - t0:.0f} 秒）", flush=True)
+    ctx.close()
+    out["cost"] = ctx.cost
+    path.write_text(json.dumps(out, ensure_ascii=False, default=float))
+    print(f"写入 {path}")
+
+
+def g2a_dist(v):
+    v = np.asarray(v, dtype=float)
+    return {"n": int(len(v)), "median": float(np.median(v)) if len(v) else None, "p90": float(np.percentile(v, 90)) if len(v) else None,
+            "p99": float(np.percentile(v, 99)) if len(v) else None, "max": float(v.max()) if len(v) else None}
+
+
+def g2a_report(args):
+    """合并各份、出报告：runs/demogen/g2_audit/report.md、results.json、contacts.jsonl（逐条的接触表）、sametrack.json。"""
+    from cerebel.demogen import fidelity as Fd
+    from cerebel.demogen import stats as S
+    from cerebel.demogen.sources import load_sources
+    d = G2A_DIR
+    if (d / "report.md").exists():
+        raise SystemExit(f"{d}/report.md 已存在，不覆盖")
+    parts = sorted((d / "parts").glob("part*of*.json"))
+    P = [json.load(open(f)) for f in parts]
+    if any(p.get("stopped") for p in P):
+        raise SystemExit("有中途停下的份，停下")
+    srcs_out = sorted((x for p in P for x in p["sources"]), key=lambda x: x["i"])
+    demos = sorted((x for p in P for x in p["demos"]), key=lambda x: (x["i"], x["j"]))     # 与 G1 的顺序相同（浮点求和的顺序）
+    g1rows = json.load(open(G1_DIR / "results.json"))["rows"]
+    want = {(r["task"], r["demo"], r["j"]) for r in g1rows if r["category"] in (G1_COMMON, G1_ABS)}
+    got = {(x["task"], x["demo"], x["j"]) for x in demos}
+    if len(srcs_out) != 136 or got != want or len(demos) != len(want):
+        raise SystemExit(f"复现不完整（来源 {len(srcs_out)}、示教 {len(demos)}/{len(want)}），停下")
+    texts = (I1, I7, I2)
+    srcs = g1_sources()
+    src_of = {(s["task"], s["demo"]): s for s in srcs}
+    com = [x for x in demos if x["category"] == G1_COMMON]
+    L = ["# 示教生成 v2 · G2 第 0 步：手掌与手臂接触的只读审计\n",
+         "设计、预期与预测见 CLAUDE.md\"G1 的审阅\"\"G2 第 0 步\"（开跑前提交）。只复现与统计：不改 G1 的任何结果，不设剔除线、不剔除示教。"
+         "O 用 G1 的执行路径（g1_attempt）与 requests.json 里同一个请求重新生成；零偏移参照用 G1 的参照路径（g1_source_ctx）。只描述，不做假设检验。\n"]
+    data = {}
+    # ---------------- 1. 同轨核对 ----------------
+    nc = {k: sum(x["checks"][k] for x in demos) for k in demos[0]["checks"]}
+    L.append("## 1. 同轨核对\n")
+    L.append(f"- 物理接受的 {len(demos)} 条（共同合格 {len(com)}、只在绝对模式下合格 {len(demos) - len(com)}）：与 G1 存档的 NPZ 逐位相同——flats {nc['flats']}、commands {nc['commands']}、"
+             f"offset {nc['offset']}、存档里的全部数组 {nc['all_arrays']}；类别相同 {nc['category']}；实际窗口相同 {nc['L_act']}。")
+    L.append(f"- 零偏移参照 {len(srcs_out)} 条：终态、D(15)、两指的五类穿透（落稳、正式重放）与 group_DG.json 相同 {len(srcs_out)}（不同时 g1_source_ctx 已停下）；"
+             f"零偏移忠实、有效抓取、P95 回退与 G1 的来源记录相同 {sum(all(x['checks'].values()) for x in srcs_out)}。")
+    L.append(f"- 记录器的步号：{len(demos)} 条 O 与 {len(srcs_out)} 条参照都对齐（落稳 10 步 + 正式重放 T 步，每步 25 个子步）。")
+    data["sametrack"] = {"demos": nc, "n_demos": len(demos), "sources": len(srcs_out)}
+    (d / "sametrack.json").write_text(json.dumps({"demos": [{k: x[k] for k in ("i", "j", "task", "demo", "category", "checks")} for x in demos],
+                                                  "sources": srcs_out}, ensure_ascii=False, indent=1))
+
+    # ---------------- 2. 按指令、角色、阶段 ----------------
+    def stage_items(x, which="armpalm"):
+        for p_ in x[which]:
+            for stg, v in p_["stages"].items():
+                yield p_, stg, v
+    L.append("\n## 2. arm / palm 与外界刚体的接触（按指令、角色、阶段；每条示教对每个刚体对只计一次）\n")
+    L.append("每格：有接触的示教条数（新增 / 已有），最大穿透毫米（中位 / P90 / P99 / 最大），总时长毫秒（中位 / P90 / P99 / 最大）。"
+             "\"新增\" = 同一来源的零偏移参照里同一刚体对、同一阶段没有接触；参照按生成示教的实际窗口切。"
+             "一条示教在同一角色、同一阶段有几个刚体对时，取最大的那个值，只要有一对是新增就记为新增。\n")
+    tab = {}
+    for subset_name, S_ in (("全部物理接受", demos), ("共同合格", com)):
+        L.append(f"\n**{subset_name}（{len(S_)} 条）**\n")
+        L.append("| 指令 | 角色 | 阶段 | 示教条数（新增 / 已有） | 最大穿透（中位 / P90 / P99 / 最大） | 总时长 | 最长连续段 |")
+        L.append("|---|---|---|---|---|---|---|")
+        for t in texts:
+            for role in Fd.CATS:
+                for stg in G2A_STAGES:
+                    per = {}
+                    for x in S_:
+                        if x["text"] != t:
+                            continue
+                        for p_, st_, v in stage_items(x):
+                            if p_["role"] != role or st_ != stg or v["gen"] is None:
+                                continue
+                            key = (x["task"], x["demo"], x["j"])
+                            cur = per.get(key)
+                            if cur is None or v["gen"]["max_mm"] > cur["max_mm"]:
+                                per[key] = {**v["gen"], "status": v["status"] if cur is None else ("新增" if "新增" in (v["status"], cur["status"]) else "已有")}
+                    if not per:
+                        continue
+                    vals = list(per.values())
+                    nn = sum(v["status"] == "新增" for v in vals)
+                    dm, dt, dl = g2a_dist([v["max_mm"] for v in vals]), g2a_dist([v["total_ms"] for v in vals]), g2a_dist([v["longest_ms"] for v in vals])
+                    tab[f"{subset_name}|{SHORT[t]}|{role}|{stg}"] = {"n": len(vals), "new": nn, "existing": len(vals) - nn, "depth": dm, "total_ms": dt, "longest_ms": dl}
+                    f_ = lambda q: f"{q['median']:.2f} / {q['p90']:.2f} / {q['p99']:.2f} / {q['max']:.2f}"
+                    g_ = lambda q: f"{q['median']:.0f} / {q['p90']:.0f} / {q['p99']:.0f} / {q['max']:.0f}"
+                    L.append(f"| {SHORT[t]} | {G2A_ROLE_ZH[role]} | {G2A_STAGE_ZH[stg]} | {len(vals)}（{nn} / {len(vals) - nn}） | {f_(dm)} | {g_(dt)} | {g_(dl)} |")
+    data["by_instruction_role_stage"] = tab
+
+    # ---------------- 3. 按来源的深度差 ----------------
+    L.append("\n## 3. 按来源：生成对零偏移参照，同对同阶段的深度差（毫米；新增的参照深度记 0）\n")
+    L.append("| 指令 | 来源 | 物理接受 | 有 arm / palm 接触的（对 × 阶段）项 | 深度差 中位 / P90 / 最大 | 深度差 > 1 毫米的示教 |")
+    L.append("|---|---|---|---|---|---|")
+    by_src = {}
+    for x in demos:
+        by_src.setdefault((x["text"], x["demo"]), []).append(x)
+    sd = {}
+    for s in srcs:
+        X = by_src.get((s["text"], s["demo"]), [])
+        diffs = [v["diff_mm"] for x in X for _, _, v in stage_items(x) if v["diff_mm"] is not None]
+        nb = sum(any((v["diff_mm"] or 0) > 1.0 for _, _, v in stage_items(x)) for x in X)
+        dd = g2a_dist(diffs) if diffs else None
+        sd[f"{SHORT[s['text']]} {s['demo']}"] = {"n": len(X), "items": len(diffs), "diff": dd, "n_gt1": nb}
+        if X:
+            L.append(f"| {SHORT[s['text']]} | {s['demo']} | {len(X)} | {len(diffs)} | "
+                     + (f"{dd['median']:.2f} / {dd['p90']:.2f} / {dd['max']:.2f}" if dd else "—") + f" | {nb} |")
+    data["by_source"] = sd
+
+    # ---------------- 4. 列表 ----------------
+    gt1 = [x for x in demos if any((v["diff_mm"] or 0) > 1.0 for _, _, v in stage_items(x))]
+    kg = {(x["task"], x["demo"], x["j"]) for x in gt1}
+    in_gt1 = lambda x: (x["task"], x["demo"], x["j"]) in kg
+    newc = [(x, p_, stg, v) for x in demos for p_, stg, v in stage_items(x) if v["status"] == "新增"]
+    L.append(f"\n## 4. 列表\n\n深度差 > 1 毫米的示教 {len(gt1)} 条（共同合格 {sum(x['category'] == G1_COMMON for x in gt1)}、只在绝对模式下合格 "
+             f"{sum(x['category'] == G1_ABS for x in gt1)}）；全部新增接触 {len(newc)} 项（对 × 阶段）、涉及 {len({(x['task'], x['demo'], x['j']) for x, *_ in newc})} 条示教。\n")
+    L.append("**深度差 > 1 毫米的（对 × 阶段）项**\n")
+    L.append("| 示教 | 类别 | 联合标记 | 刚体对 | 角色 | 阶段 | 生成 / 参照最大穿透（毫米） | 深度差 | 总时长 / 最长连续（毫秒） | 第一次接触（步, 子步） | 新增 / 已有 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|")
+    rows_gt1 = []
+    for x in gt1:
+        for p_, stg, v in stage_items(x):
+            if (v["diff_mm"] or 0) > 1.0:
+                rows_gt1.append((x, p_, stg, v))
+                g = v["gen"]
+                L.append(f"| {SHORT[x['text']]} {x['demo']} j{x['j']} | {'共同' if x['category'] == G1_COMMON else '绝对'} | "
+                         f"{'是' if x['flag'] else ('否' if x['flag'] is False else '—')} | {p_['robot']}–{p_['body']} | {G2A_ROLE_ZH[p_['role']]} | {G2A_STAGE_ZH[stg]} | "
+                         f"{g['max_mm']:.2f} / {(v['ref'] or {}).get('max_mm', 0.0):.2f} | {v['diff_mm']:.2f} | {g['total_ms']:.0f} / {g['longest_ms']:.0f} | "
+                         f"{g['first'][0]}, {g['first'][1]} | {v['status']} |")
+    L.append("\n**全部新增接触（对 × 阶段）**\n")
+    L.append("| 示教 | 类别 | 联合标记 | 刚体对 | 角色 | 阶段 | 最大穿透（毫米） | 总时长 / 最长连续（毫秒） | 第一次接触（步, 子步） |")
+    L.append("|---|---|---|---|---|---|---|---|---|")
+    for x, p_, stg, v in newc:
+        g = v["gen"]
+        L.append(f"| {SHORT[x['text']]} {x['demo']} j{x['j']} | {'共同' if x['category'] == G1_COMMON else '绝对'} | "
+                 f"{'是' if x['flag'] else ('否' if x['flag'] is False else '—')} | {p_['robot']}–{p_['body']} | {G2A_ROLE_ZH[p_['role']]} | {G2A_STAGE_ZH[stg]} | "
+                 f"{g['max_mm']:.2f} | {g['total_ms']:.0f} / {g['longest_ms']:.0f} | {g['first'][0]}, {g['first'][1]} |")
+    data["gt1"] = [{"case": f"{SHORT[x['text']]} {x['demo']} j{x['j']}", "category": x["category"], "flag": x["flag"], "pair": [p_["robot"], p_["body"]],
+                    "role": p_["role"], "stage": stg, **v} for x, p_, stg, v in rows_gt1]
+    data["new"] = [{"case": f"{SHORT[x['text']]} {x['demo']} j{x['j']}", "category": x["category"], "flag": x["flag"], "pair": [p_["robot"], p_["body"]],
+                    "role": p_["role"], "stage": stg, **v} for x, p_, stg, v in newc]
+    c58 = [x for x in demos if "case58" in x]
+    if c58:
+        c = c58[0]["case58"]
+        ref = json.load(open(G1_DIR / "case_demo10_j13" / "case.json"))["evidence"]["before_first_exceed"]["O"]
+        rv = next((y["max_depth"] for y in ref if (y["robot"], y["other"]) == ("palm", "akita_black_bowl_1")), None)
+        same = rv is not None and abs(1000 * rv - c["local_44_46_mm"]) == 0.0
+        L.append(f"\n- #7 demo_10 尝试 13：O 手掌–碗在第 44~46 步的局部峰值 {c['local_44_46_mm']:.4f} 毫米（G1 个例固化里超线之前的值 {1000 * rv:.4f}，"
+                 f"{'逐位相同' if same else '**不同**'}）；全程最大 {c['full_replay_mm']:.4f} 毫米（第 {c['full_replay_step']} 步）。两者不混用。")
+        data["case58"] = {**c, "g1_case_mm": 1000 * rv, "same": same}
+
+    # ---------------- 5. 敏感性 ----------------
+    orig_all, _, _ = load_sources()
+    T_of = {(s["task"], s["demo"]): s["T"] for s in srcs}
+    win = lambda x: T_of[(x["task"], x["demo"])] - 7
+    gxe = {}
+    for x in com:
+        z = np.load(G1_DIR / "npz" / "common" / f"{x['task']}__{x['demo']}__{x['j']:02d}.npz")
+        gxe[(x["task"], x["demo"], x["j"])] = (1000 * z["obj0_new"][:2], 1000 * z["eef_target"][src_of[(x["task"], x["demo"])]["t_c"], :2])
+    ach = {(r["task"], r["demo"], r["j"]): r["achieved"] for r in g1rows}
+
+    def acc_of(C):
+        o = {}
+        for t in texts:
+            W = {}
+            for x in C:
+                if x["text"] == t:
+                    W[x["demo"]] = W.get(x["demo"], 0) + win(x)
+            ne = g1_neff(W)
+            o[SHORT[t]] = {"n": sum(x["text"] == t for x in C), "cover": len(W), "neff": ne, "cover_ok": len(W) >= G1_COVER[t], "neff_ok": ne >= G1_NEFF[t]}
+        return o
+
+    def r2_of(C):
+        o = {}
+        for t in texts:
+            oa = [x for x in orig_all if x["text"] == t]
+            ob = [x for x in oa if (x["task"], x["demo"]) in src_of]
+            xa, ea = 1000 * np.array([x["x0"] for x in oa]), 1000 * np.array([x["e_tc"] for x in oa])
+            xb, eb = 1000 * np.array([x["x0"] for x in ob]), 1000 * np.array([x["e_tc"] for x in ob])
+            Ct = [x for x in C if x["text"] == t]
+            xc = np.array([gxe[(x["task"], x["demo"], x["j"])][0] for x in Ct])
+            ec = np.array([gxe[(x["task"], x["demo"], x["j"])][1] for x in Ct])
+            wa = np.array([x["T"] - 7 for x in oa], dtype=np.float64)
+            wc = np.array([win(x) for x in Ct], dtype=np.float64)
+            rdw = S.axis_regression_weighted(np.r_[xa, xc], np.r_[ea, ec], np.r_[0.5 * wa / wa.sum(), 0.5 * wc / wc.sum()])
+            o[SHORT[t]] = {"a": S.axis_regression(xa, ea)["r2"].tolist(), "b": S.axis_regression(xb, eb)["r2"].tolist(),
+                           "c": S.axis_regression(xc, ec)["r2"].tolist(), "d": rdw["r2"].tolist(),
+                           "ok": [bool(rdw["r2"][k] >= G1_R2_GATE[t][k]) for k in range(2)]}
+        return o
+    g1res = json.load(open(G1_DIR / "results.json"))
+    full_acc, full_r2 = acc_of(com), r2_of(com)
+    for t in texts:                         # 全部共同合格时与 G1 的报告逐位相同（同一套算法）
+        a_, g_ = full_acc[SHORT[t]], g1res["acceptance"][SHORT[t]]
+        assert (a_["n"], a_["cover"], a_["neff"]) == (g_["n"], g_["cover"], g_["neff"]), (a_, g_)
+        assert all(full_r2[SHORT[t]][k] == g1res["r2"][SHORT[t]][k] for k in ("a", "b", "c", "d")), SHORT[t]
+    keep = [x for x in com if not in_gt1(x)]
+    sens = {"全部共同合格": {"n": len(com), "acceptance": full_acc, "r2": full_r2}, "去掉深度差 > 1 毫米": {"n": len(keep), "acceptance": acc_of(keep), "r2": r2_of(keep)}}
+    for name, C in (("全部共同合格", com), ("去掉深度差 > 1 毫米", keep)):
+        sens[name]["band"] = {SHORT[t]: [sum(x["text"] == t and g1_band(ach[(x["task"], x["demo"], x["j"])]) == b for x in C) for b in range(len(G1_BANDS))]
+                              for t in texts}
+    L.append("\n## 5. 敏感性（只作参考，不是新门槛；共同合格里去掉\"深度差 > 1 毫米\"的示教）\n")
+    L.append("| 版本 | 条数 | " + " | ".join(f"{SHORT[t]}：条 / 覆盖 / N_eff" for t in texts) + " | 两关 |")
+    L.append("|---|---|" + "---|" * len(texts) + "---|")
+    for name in sens:
+        a_ = sens[name]["acceptance"]
+        L.append(f"| {name} | {sens[name]['n']} | " + " | ".join(
+            f"{a_[SHORT[t]]['n']} / {a_[SHORT[t]]['cover']}{'' if a_[SHORT[t]]['cover_ok'] else '**✗**'} / {a_[SHORT[t]]['neff']:.2f}{'' if a_[SHORT[t]]['neff_ok'] else '**✗**'}"
+            for t in texts) + f" | {'全部通过' if all(a_[SHORT[t]]['cover_ok'] and a_[SHORT[t]]['neff_ok'] for t in texts) else '**有不通过**'} |")
+    L.append("\n**R² 四层（X / Y；(a)、(b) 不随生成示教变化）**\n")
+    L.append("| 版本 | 指令 | (a) | (b) | (c) | (d)（门槛） |")
+    L.append("|---|---|---|---|---|---|")
+    for name in sens:
+        for t in texts:
+            rr = sens[name]["r2"][SHORT[t]]
+            L.append(f"| {name} | {SHORT[t]} | {rr['a'][0]:.3f} / {rr['a'][1]:.3f} | {rr['b'][0]:.3f} / {rr['b'][1]:.3f} | {rr['c'][0]:.3f} / {rr['c'][1]:.3f} | "
+                     f"{rr['d'][0]:.3f}{'' if rr['ok'][0] else '✗'} / {rr['d'][1]:.3f}{'' if rr['ok'][1] else '✗'}（{G1_R2_GATE[t][0]} / {G1_R2_GATE[t][1]}） |")
+    L.append("\n**漏斗里的共同数（按实测偏移的半径带，厘米）**\n")
+    L.append("| 版本 | 指令 | " + " | ".join(G1_BANDS) + " | 合计 |")
+    L.append("|---|---|" + "---|" * (len(G1_BANDS) + 1))
+    for name in sens:
+        for t in texts:
+            b_ = sens[name]["band"][SHORT[t]]
+            L.append(f"| {name} | {SHORT[t]} | " + " | ".join(map(str, b_)) + f" | {sum(b_)} |")
+    abs_ = [x for x in demos if x["category"] == G1_ABS]
+    L.append(f"\n- 只在绝对模式下合格的 {len(abs_)} 条单独报告：深度差 > 1 毫米的 {sum(in_gt1(x) for x in abs_)} 条（"
+             + "、".join(f"{SHORT[t]} {sum(in_gt1(x) and x['text'] == t for x in abs_)}/{sum(x['text'] == t for x in abs_)}" for t in texts) + "），不进这一版敏感性。")
+    data["sensitivity"] = sens
+
+    # ---------------- 6. 两指的对照 ----------------
+    L.append("\n## 6. 两指与外界刚体的接触（对照；已有的穿透筛选在量，不纳入新增 / 已有的判读）\n")
+    L.append("| 指令 | 角色 | 阶段 | 示教条数（新增 / 已有） | 最大穿透（中位 / P90 / P99 / 最大） | 深度差 > 1 毫米的条数 |")
+    L.append("|---|---|---|---|---|---|")
+    ftab = {}
+    for t in texts:
+        for role in Fd.CATS:
+            for stg in G2A_STAGES:
+                per = {}
+                for x in demos:
+                    if x["text"] != t:
+                        continue
+                    for p_, st_, v in stage_items(x, "fingers"):
+                        if p_["role"] != role or st_ != stg or v["gen"] is None:
+                            continue
+                        key = (x["task"], x["demo"], x["j"])
+                        cur = per.get(key)
+                        dd_ = v["diff_mm"]
+                        if cur is None:
+                            per[key] = {"max_mm": v["gen"]["max_mm"], "new": v["status"] == "新增", "diff": dd_}
+                        else:
+                            per[key] = {"max_mm": max(cur["max_mm"], v["gen"]["max_mm"]), "new": cur["new"] or v["status"] == "新增", "diff": max(cur["diff"], dd_)}
+                if not per:
+                    continue
+                vals = list(per.values())
+                dm = g2a_dist([v["max_mm"] for v in vals])
+                nn = sum(v["new"] for v in vals)
+                ftab[f"{SHORT[t]}|{role}|{stg}"] = {"n": len(vals), "new": nn, "depth": dm, "n_gt1": sum(v["diff"] > 1.0 for v in vals)}
+                L.append(f"| {SHORT[t]} | {G2A_ROLE_ZH[role]} | {G2A_STAGE_ZH[stg]} | {len(vals)}（{nn} / {len(vals) - nn}） | "
+                         f"{dm['median']:.2f} / {dm['p90']:.2f} / {dm['p99']:.2f} / {dm['max']:.2f} | {ftab[f'{SHORT[t]}|{role}|{stg}']['n_gt1']} |")
+    data["fingers"] = ftab
+
+    # ---------------- 7. 预测对照 ----------------
+    frac = {SHORT[t]: (sum(in_gt1(x) for x in com if x["text"] == t), sum(x["text"] == t for x in com)) for t in texts}
+    tot = sum(in_gt1(x) for x in com)
+    yn = lambda b: "成立" if b else "不成立"
+    rates = {k: v[0] / v[1] for k, v in frac.items()}
+    top7 = rates["#7"] > rates["#1"] and rates["#7"] > rates["#2"]
+    L.append("\n## 7. 预测对照\n")
+    L.append(f"- Claude 1：共同合格里存在 arm / palm 外界刚体对、深度差 > 1 毫米的示教，占比 ≤ 10%——{yn(tot / len(com) <= 0.10)}（{tot}/{len(com)} = {tot / len(com):.3f}）。")
+    L.append(f"- Claude 2：这个占比在三条指令中 #7 最高——{yn(top7)}（" + "、".join(f"{k} {v[0]}/{v[1]} = {rates[k]:.3f}" for k, v in frac.items()) + "）。")
+    L.append("- Astra：未登记。")
+    data["predictions"] = {"frac_gt1_common": tot / len(com), "by_instruction": frac, "p1": tot / len(com) <= 0.10, "p2": top7}
+    L.append("\n口径：只描述；不设事后剔除线；系统性的新增深碰撞交审阅决定，不在本任务里处理。")
+
+    cost = {}
+    for p in P:
+        for k, (n, t_) in p["cost"].items():
+            c_ = cost.setdefault(k, [0, 0.0])
+            c_[0] += n
+            c_[1] += t_
+    L.append("\n成本：" + "；".join(f"{k} {v[0]} 次、{v[1] / 60:.1f} 分钟" for k, v in cost.items() if v[0])
+             + f"；来源墙钟合计 {sum(x.get('wall', 0) for x in srcs_out) / 60:.1f} 分钟（并行前）。")
+    data["cost"] = cost
+    with open(d / "contacts.jsonl", "x") as f:
+        for x in demos:
+            f.write(json.dumps({k: x[k] for k in ("i", "j", "task", "demo", "text", "category", "flag", "flag_reasons", "t_lift", "L1_act", "L2_act",
+                                                  "armpalm", "fingers") if k in x} | ({"case58": x["case58"]} if "case58" in x else {}), ensure_ascii=False) + "\n")
+    write(d, L, data)
+
+
+def cmd_g2a(args):
+    if args.init:
+        return g2a_init(args)
+    if args.report:
+        return g2a_report(args)
+    return g2a_part(args)
+
+
 def cmd_g1(args):
     step = args.step
     if step == "requests":
@@ -5154,7 +5636,7 @@ def cmd_p25(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4", "p4b", "g1"))
+    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4", "p4b", "g1", "g2a"))
     ap.add_argument("--force", action="store_true")                 # 覆盖已有报告（只在核对代码时用）
     ap.add_argument("--group", default=None)                        # p25：A / B / C / D
     ap.add_argument("--report", action="store_true")                # p25 / p26：合并、出报告
@@ -5170,10 +5652,11 @@ def main():
     ap.add_argument("--step", default=None)                         # g1：requests / regression / regression_merge / run / report
     ap.add_argument("--outdir", default=None)                       # g1 --step run：输出目录（默认 runs/demogen/g1；续跑一致性核对用）
     ap.add_argument("--sources", default=None)                      # g1 --step run：只跑这些来源序号（逗号分隔）
+    ap.add_argument("--init", action="store_true")                  # g2a：建立输出目录（已存在时拒绝）
     ap.add_argument("--tag", default="")                            # g1 --step regression / regression_merge：输出文件名的后缀（默认无）
     args = ap.parse_args()
     {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25, "p26": cmd_p26, "p26b": cmd_p26b, "p26c": cmd_p26c, "p4": cmd_p4,
-     "p4b": cmd_p4b, "g1": cmd_g1}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
+     "p4b": cmd_p4b, "g1": cmd_g1, "g2a": cmd_g2a}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
 
 
 if __name__ == "__main__":
