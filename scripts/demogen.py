@@ -6204,6 +6204,8 @@ def cmd_g0c(args):
 G2D_DIR = OUT / "g2_dual"
 G2D_H5 = DATA_OUT / "g2_dual.hdf5"
 G2D_FIELDS = ("obj_pos", "obj_quat", "site_pos", "fixture_qpos", "eef_pos", "eef_quat", "gripper_qpos")
+G2D_BOUNDARY = ("put_the_wine_bottle_on_top_of_the_cabinet__demo_15__02", "put_the_wine_bottle_on_top_of_the_cabinet__demo_15__16",
+                "put_the_wine_bottle_on_top_of_the_cabinet__demo_17__02")    # 终态边界：在线成功、set_state 后重算接触为假（第一段停点的审阅）
 
 
 def g2d_key(task, demo, j):
@@ -6226,9 +6228,13 @@ def g2d_part(args):
     from cerebel.demogen.labels import command_at
     from cerebel.envs.libero import LiberoGoalScene, instruction_specs, task_id_by_name
     from cerebel.envs.libero.specs import JOINTS, OBJECTS, ROBOT_BASE_POS, ROBOT_BASE_QUAT
+    root = Path(args.outdir) if args.outdir else G2D_DIR          # --outdir：第 12 份重跑写到新目录，不覆盖原停点的文件
     if not G2D_DIR.exists():
         raise SystemExit(f"{G2D_DIR} 不存在：先跑 g2d --init")
-    path = G2D_DIR / "parts" / f"part{args.part}of{args.nparts}.json"
+    if args.outdir:
+        for sub in ("parts", "demos"):
+            (root / sub).mkdir(parents=True, exist_ok=True)
+    path = root / "parts" / f"part{args.part}of{args.nparts}.json"
     if path.exists():
         raise SystemExit(f"{path} 已存在，不覆盖")
     srcs = g1_sources()
@@ -6292,12 +6298,16 @@ def g2d_part(args):
             c["recon"] = bool(pe.max() <= 1e-9 and re_.max() < 1e-6 and np.array_equal(lab[:, 9], eeft[:, 9]))
             # 3. EefTarget 标签换回绝对命令
             c["eeft_to_command"] = p4b_same(np.stack([command_at(eeft[t], np.zeros(2))[0] for t in range(T)]), cmds)
-            # 4. 增量标签的范围
-            c["delta_bounds"] = bool(np.isfinite(delta).all() and np.isfinite(eeft).all() and np.abs(delta[:, :6]).max() <= 1.0)
-            info["delta_abs_max"] = float(np.abs(delta[:, :6]).max())
-            # 5. 终态谓词
-            c["success_T"] = success_T
-            np.savez_compressed(G2D_DIR / "demos" / f"{key}.npz", **X)
+            # 4. 增量标签的范围（全部 7 维：前 6 维与夹爪分开报告）
+            c["delta_bounds"] = bool(np.isfinite(delta).all() and np.isfinite(eeft).all() and np.abs(delta[:, :6]).max() <= 1.0
+                                     and np.abs(delta[:, 6]).max() <= 1.0)
+            info["delta_abs_max_6"] = float(np.abs(delta[:, :6]).max())
+            info["delta_abs_max_grip"] = float(np.abs(delta[:, 6]).max())
+            # 5. 终态谓词：在线成功（G1 的 delta_check.success.O）为主；set_state 后重算的结果另记，只在与锁定的 3 条不符时停
+            info["check5_setstate"] = success_T
+            c["check5_online"] = bool(r["delta_check"]["success"]["O"])
+            c["check5_setstate_as_expected"] = success_T == (key not in G2D_BOUNDARY)
+            np.savez_compressed(root / "demos" / f"{key}.npz", **X)
             out["demos"].append({"key": key, "i": i, "j": j, "task": s["task"], "demo": s["demo"], "text": s["text"], "T": T, "t_c": tc, "t_lift": tl, "t_r": tr,
                                  "checks": c, "info": info})
             if not all(c.values()):
@@ -6312,8 +6322,183 @@ def g2d_part(args):
     print(f"写入 {path}")
 
 
+G2D_RERUN = G2D_DIR / "part12_rerun"
+G2D_RERUN_PART = (12, 16)                       # 原第 12 份（在核验 5 上停下），在 part12_rerun/ 里重跑
+
+
+def g2d_records(root):
+    """root/parts 下各份的记录 → (记录列表, 是否有中途停下的份)。"""
+    P = [json.load(open(f)) for f in sorted((root / "parts").glob("part*of*.json"))]
+    return [x for p in P for x in p["demos"]], [str(f) for f, p in zip(sorted((root / "parts").glob("part*of*.json")), P) if p.get("stopped")]
+
+
+def g2d_check4_one(delta):
+    delta = np.asarray(delta)
+    return {"finite": bool(np.isfinite(delta).all()), "abs_max_6": float(np.abs(delta[:, :6]).max()), "abs_max_grip": float(np.abs(delta[:, 6]).max()),
+            "ok_6": bool(np.abs(delta[:, :6]).max() <= 1.0), "ok_grip": bool(np.abs(delta[:, 6]).max() <= 1.0)}
+
+
+def g2d_check4(args):
+    """续跑的步 1：核验 4 改为增量标签全部 7 维（|a| ≤ 1、有限），对已核过的 1064 条从 G1 存档的标签重算（只读）→ check4.json。"""
+    import h5py
+    path = G2D_DIR / "check4.json"
+    if path.exists():
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    recs, _ = g2d_records(G2D_DIR)
+    h5 = h5py.File(DATA_OUT / "g1_common.hdf5", "r")
+    out = {x["key"]: g2d_check4_one(h5["demos"][x["key"]]["actions_delta"][()]) for x in recs}
+    h5.close()
+    bad = [k for k, v in out.items() if not (v["finite"] and v["ok_6"] and v["ok_grip"])]
+    summ = {"n": len(out), "pass": len(out) - len(bad), "abs_max_6": max(v["abs_max_6"] for v in out.values()),
+            "abs_max_grip": max(v["abs_max_grip"] for v in out.values()), "bad": bad}
+    path.write_text(json.dumps({"summary": summ, "rows": out}, ensure_ascii=False, indent=1))
+    print(json.dumps(summ, ensure_ascii=False))
+    if bad or len(out) != 1064:
+        raise SystemExit("核验 4（7 维）有不通过的、或条数不是 1064，停下")
+
+
+def g2d_ledger(args):
+    """续跑的步 2 后半与步 3：第 12 份重跑与先前两条的交叉对照、清单去重（= G1 共同集合 1122 个键）、核验 4（7 维，全部从 G1 存档重算）与核验 5 的台账 → ledger.json。"""
+    import h5py
+    path = G2D_DIR / "ledger.json"
+    if path.exists():
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    old, stopped = g2d_records(G2D_DIR)
+    rer, rstop = g2d_records(G2D_RERUN)
+    if rstop or len(rer) != 60:
+        raise SystemExit(f"第 12 份重跑没有完整写出（{len(rer)} 条，停下的份 {rstop}），停下")
+    rkeys = {x["key"] for x in rer}
+    stale = [x for x in old if x["key"] in rkeys]                      # 原第 12 份先前写出的两条
+    if stopped != [str(G2D_DIR / "parts" / f"part{G2D_RERUN_PART[0]}of{G2D_RERUN_PART[1]}.json")] or len(stale) != 2:
+        raise SystemExit(f"原停点的份不是预期的那一份（{stopped}，与重跑重叠 {len(stale)} 条），停下")
+    # 交叉对照：先前两条与重跑逐项相同（核验 4、5 的口径改了，按改前改后分别对）
+    rby = {x["key"]: x for x in rer}
+    cross = []
+    for x in stale:
+        y = rby[x["key"]]
+        a, b = np.load(G2D_DIR / "demos" / f"{x['key']}.npz"), np.load(G2D_RERUN / "demos" / f"{x['key']}.npz")
+        same_arr = sorted(a.files) == sorted(b.files) and all(p4b_same(a[k], b[k]) for k in a.files)
+        same_c = all(x["checks"][k] == y["checks"][k] for k in x["checks"] if k not in ("success_T", "delta_bounds"))
+        same_i = all(x["info"][k] == y["info"][k] for k in x["info"] if k != "delta_abs_max") and x["info"]["delta_abs_max"] == y["info"]["delta_abs_max_6"]
+        same_5 = x["checks"]["success_T"] == y["info"]["check5_setstate"]
+        same_meta = all(x[k] == y[k] for k in ("i", "j", "task", "demo", "text", "T", "t_c", "t_lift", "t_r"))
+        cross.append({"key": x["key"], "arrays": same_arr, "checks": same_c, "info": same_i, "check5_setstate": same_5, "meta": same_meta,
+                      "same": same_arr and same_c and same_i and same_5 and same_meta})
+    keep = [x for x in old if x["key"] not in rkeys] + rer
+    keys = [x["key"] for x in keep]
+    g1rows = json.load(open(G1_DIR / "results.json"))["rows"]
+    com = {g2d_key(r["task"], r["demo"], r["j"]): r for r in g1rows if r["category"] == G1_COMMON}
+    dedup = {"n": len(keys), "unique": len(set(keys)), "equal_g1_common": set(keys) == set(com) and len(keys) == len(com) == 1122}
+    # 核验 4（7 维）：全部从 G1 存档重算；与 check4.json（1064 条）、重跑里的结果相同
+    c4f = json.load(open(G2D_DIR / "check4.json"))["rows"]
+    h5 = h5py.File(DATA_OUT / "g1_common.hdf5", "r")
+    rows = []
+    for x in sorted(keep, key=lambda x: (x["i"], x["j"])):
+        k = x["key"]
+        c4 = g2d_check4_one(h5["demos"][k]["actions_delta"][()])
+        c4_same = (c4 == c4f[k]) if k in c4f else (c4["ok_6"] and c4["ok_grip"] and c4["finite"]) == x["checks"]["delta_bounds"] \
+            and c4["abs_max_6"] == x["info"]["delta_abs_max_6"] and c4["abs_max_grip"] == x["info"]["delta_abs_max_grip"]
+        fromr = k in rkeys
+        setstate = x["info"]["check5_setstate"] if fromr else x["checks"]["success_T"]
+        online = bool(com[k]["delta_check"]["success"]["O"])
+        other = {kk: v for kk, v in x["checks"].items() if kk not in ("success_T", "delta_bounds", "check5_online", "check5_setstate_as_expected")}
+        rows.append({"key": k, "i": x["i"], "j": x["j"], "task": x["task"], "demo": x["demo"], "text": x["text"], "T": x["T"], "t_c": x["t_c"],
+                     "t_lift": x["t_lift"], "t_r": x["t_r"], "record": "part12_rerun" if fromr else "parts", "checks_1to3": other, "info": x["info"],
+                     "check4": c4, "check4_consistent": bool(c4_same), "check5_online": online, "check5_setstate": bool(setstate),
+                     "terminal_boundary": k in G2D_BOUNDARY,
+                     "npz": str((G2D_RERUN if fromr else G2D_DIR) / "demos" / f"{k}.npz")})
+    h5.close()
+    false_set = sorted(r["key"] for r in rows if not r["check5_setstate"])
+    exp = {"cross_same": all(c["same"] for c in cross), "dedup": dedup["equal_g1_common"] and dedup["unique"] == dedup["n"],
+           "checks_1to3": all(all(r["checks_1to3"].values()) for r in rows), "check4": all(r["check4"]["finite"] and r["check4"]["ok_6"] and r["check4"]["ok_grip"]
+                                                                                        for r in rows),
+           "check4_consistent": all(r["check4_consistent"] for r in rows), "check5_online_all": all(r["check5_online"] for r in rows),
+           "check5_setstate_false_is_locked3": false_set == sorted(G2D_BOUNDARY)}
+    summ = {"ok": all(exp.values()), "expect": exp, "cross": cross, "dedup": dedup, "check5_setstate_false": false_set,
+            "check4_abs_max_6": max(r["check4"]["abs_max_6"] for r in rows), "check4_abs_max_grip": max(r["check4"]["abs_max_grip"] for r in rows),
+            "n_rows": len(rows)}
+    path.write_text(json.dumps({"summary": summ, "rows": rows}, ensure_ascii=False, indent=1, default=float))
+    print(json.dumps({k: v for k, v in summ.items() if k != "cross"}, ensure_ascii=False, default=float))
+    if not summ["ok"]:
+        raise SystemExit(f"台账与预期不同（{[k for k, v in exp.items() if not v]}），停下")
+
+
+def g2d_boundary(args):
+    """续跑的步 4：锁定的 3 条从生成路径重新复现 O（只写到 boundary/），逐条确认同因：全轨迹与 G1 存档逐位相同；在线成功为真；
+    最后一个子步积分之前的接触表（在线的 sim.data）里酒瓶与柜子有接触；同一状态 forward 之后接触重算、谓词为假；新建场景独立 set_state(s_T) 之后谓词为假。"""
+    import mujoco
+    from cerebel.envs.libero import LiberoGoalScene, instruction_specs, task_id_by_name
+    d = G2D_DIR / "boundary"
+    if d.exists():
+        raise SystemExit(f"{d} 已存在，不覆盖")
+    reqs, _ = g1_load_requests()
+    srcs = g1_sources()
+    byij = {(q["i"], q["j"]): q for q in reqs["requests"]}
+    idx = {(s["task"], s["demo"]): i for i, s in enumerate(srcs)}
+    goal_of = {x["text"]: x["goal"] for x in instruction_specs()}
+    g1rows = {g2d_key(r["task"], r["demo"], r["j"]): r for r in json.load(open(G1_DIR / "results.json"))["rows"]}
+    bottle, cab = "wine_bottle_1", "wooden_cabinet_1"
+
+    def bottle_cabinet_contacts(ph):
+        """当前 sim.data 接触表里酒瓶与柜子（根刚体名以 wooden_cabinet_1 开头）的接触：[(酒瓶的 geom, 柜子的刚体, 有符号距离)]。"""
+        m, dd = ph.mj_model, ph.mj_data
+        n = int(dd.ncon)
+        g1_, g2_, dist = np.array(dd.contact.geom1[:n]), np.array(dd.contact.geom2[:n]), np.array(dd.contact.dist[:n])
+        out = []
+        for k_ in range(n):
+            b1, b2 = int(m.geom_bodyid[g1_[k_]]), int(m.geom_bodyid[g2_[k_]])
+            r1, r2 = (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, int(m.body_rootid[b])) or "" for b in (b1, b2))
+            for (ra, ga), (rb, bb) in (((r1, g1_[k_]), (r2, b2)), ((r2, g2_[k_]), (r1, b1))):
+                if ra.startswith(bottle) and rb.startswith(cab):
+                    out.append([mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, int(ga)), mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, int(bb)), float(dist[k_])])
+        return out
+    d.mkdir(parents=True)
+    ctx, res = G1Ctx(), []
+    for key in G2D_BOUNDARY:
+        task, demo, jj = key.split("__")
+        j = int(jj)
+        i = idx[(task, demo)]
+        s = srcs[i]
+        goal = goal_of[s["text"]]
+        sc = g1_source_ctx(ctx, s)
+        q = byij[(i, j)]
+        row, arr = g1_attempt(ctx, sc, q["offset"], j, {"i": i, "j": j, "seed": q["seed"], "r": q["r"], "theta": q["theta"]})
+        rp, ph = ctx.rp, ctx.rp.scene.physics
+        zf = np.load(G1_DIR / "npz" / "common" / f"{key}.npz")
+        r = {"key": key, "category": row["category"], "arrays_equal": all(p4b_same(arr[k], zf[k]) for k in zf.files),
+             "live_state_equal_sT": p4b_same(rp.flat(), zf["flats"][-1])}
+        r["online"] = bool(rp.check(goal))
+        r["online_g1"] = bool(g1rows[key]["delta_check"]["success"]["O"])
+        r["live_contacts"] = bottle_cabinet_contacts(ph)
+        r["live_roots"] = sorted(ph.contacts_of(bottle))
+        ph.forward()
+        r["forward_check"] = bool(rp.check(goal))
+        r["forward_contacts"] = bottle_cabinet_contacts(ph)
+        r["forward_roots"] = sorted(ph.contacts_of(bottle))
+        sc2 = LiberoGoalScene(task_id_by_name(task))
+        _, mf = source_raw(task, demo)
+        sc2.use_demo_fixtures(mf)
+        sc2.set_state(zf["flats"][-1])
+        r["setstate_check"] = bool(sc2.check(goal))
+        r["setstate_contacts"] = bottle_cabinet_contacts(sc2.physics)
+        sc2.close()
+        r["same_cause"] = bool(r["arrays_equal"] and r["live_state_equal_sT"] and r["category"] == G1_COMMON and r["online"] and r["online_g1"]
+                               and len(r["live_contacts"]) > 0 and not r["forward_check"] and not r["forward_contacts"] and not r["setstate_check"]
+                               and not r["setstate_contacts"])
+        res.append(r)
+        print(f"[边界 {key}] 同轨 {r['arrays_equal']}；在线 {r['online']}（接触 {len(r['live_contacts'])} 条，距离 "
+              + ", ".join(f"{c_[2]:.2e}" for c_ in r["live_contacts"]) + f"）；forward 后 {r['forward_check']}；新建场景 set_state 后 {r['setstate_check']}；"
+              f"同因 {r['same_cause']}", flush=True)
+    ctx.close()
+    ok = all(r["same_cause"] for r in res)
+    (d / "boundary.json").write_text(json.dumps({"ok": ok, "rows": res}, ensure_ascii=False, indent=1, default=float))
+    if not ok:
+        raise SystemExit("锁定的 3 条不全是同一个原因，停下")
+
+
 def g2d_build(args):
-    """合成 data/cerebel/demogen/g2_dual.hdf5（1122 条）、清单（1122 条共同合格 + 301 条只在绝对模式下合格）、核验记录与报告。"""
+    """续跑的步 5：合成 data/cerebel/demogen/g2_dual.hdf5（1122 条）并回读核对；清单（1122 条共同合格 + 301 条只在绝对模式下合格）与 G1 的两个 HDF5 核对；报告。
+    前提：台账（ledger.json）与锁定 3 条的同因确认（boundary/boundary.json）都通过。"""
     import h5py
     from cerebel import provenance as Pv
     from cerebel.config import Config
@@ -6321,17 +6506,14 @@ def g2d_build(args):
     d = G2D_DIR
     if (d / "report.md").exists() or G2D_H5.exists():
         raise SystemExit("报告或 g2_dual.hdf5 已存在，不覆盖")
-    P = [json.load(open(f)) for f in sorted((d / "parts").glob("part*of*.json"))]
-    if any(p.get("stopped") for p in P):
-        raise SystemExit("有中途停下的份，停下")
-    demos = sorted((x for p in P for x in p["demos"]), key=lambda x: (x["i"], x["j"]))
+    led = json.load(open(d / "ledger.json"))
+    bnd = json.load(open(d / "boundary" / "boundary.json"))
+    if not led["summary"]["ok"] or not bnd["ok"]:
+        raise SystemExit("台账或锁定 3 条的同因确认没有通过，不合成")
+    rows = led["rows"]
     g1rows = json.load(open(G1_DIR / "results.json"))["rows"]
     com = {g2d_key(r["task"], r["demo"], r["j"]): r for r in g1rows if r["category"] == G1_COMMON}
     abs_ = {g2d_key(r["task"], r["demo"], r["j"]): r for r in g1rows if r["category"] == G1_ABS}
-    if {x["key"] for x in demos} != set(com) or len(demos) != len(com) or len(com) != 1122:
-        raise SystemExit(f"核验不完整（{len(demos)}/{len(com)}），停下")
-    if not all(all(x["checks"].values()) for x in demos):
-        raise SystemExit("有核验不符的示教，停下")
     # 元数据：g2_audit、g2_bowl、g2_proxy
     aud = {}
     for line in open(G2A_DIR / "contacts.jsonl"):
@@ -6354,11 +6536,13 @@ def g2d_build(args):
     manifest = split_manifest(cfg, train, val, instructions)
     g1h = h5py.File(DATA_OUT / "g1_common.hdf5", "r")
     prov = json.dumps(Pv.collect(out_dir=d), ensure_ascii=False)
-    rec_rows = []
+    LABELS = ("actions_delta", "actions_eef_target", "commands_absolute", "segment_id", "is_interpolated", "source_frame_id", "offset")
+    written = {}
     with h5py.File(G2D_H5, "x") as f:
         f.attrs["description"] = ("G2 第一段：G1 共同合格示教的双表示数据。状态从 O（生成轨迹本身）读：恢复来源示教的设施摆放后，对 G1 存档的 flats 逐帧 set_state、read_state"
                                   "（与 scripts/extract_states.py 相同）；训练只用前 T 帧（states[t] ↔ actions[t]），s_T 在 final/；两套标签共享同一状态与同一版本。"
-                                  "元数据只用于关联，不喂策略。")
+                                  "终态成功以在线判断（check5_online）为主，set_state 后重算的结果另记（check5_setstate）；terminal_boundary 标出 3 条终态边界示教"
+                                  "（以后增强时不产生变体）。元数据只用于关联，不喂策略。")
         f.attrs["g1_common_sha256"] = Pv.sha256_file(DATA_OUT / "g1_common.hdf5")
         f.attrs["requests_sha256"] = g1h.attrs["requests_sha256"]
         f.attrs["extracted_sha256"] = Pv.sha256_file(Config().states_path)
@@ -6366,77 +6550,130 @@ def g2d_build(args):
         f.attrs["split_manifest_sha256"] = Pv.sha256_bytes(manifest.encode("utf-8"))
         f.attrs["provenance"] = prov
         gd = f.create_group("demos")
-        for x in demos:
+        for x in rows:
             key = x["key"]
             r = com[key]
             s = sidx[(x["task"], x["demo"])]
-            Xn = np.load(d / "demos" / f"{key}.npz")
+            Xn = np.load(x["npz"])
             T = x["T"]
             g1 = g1h["demos"][key]
             h = gd.create_group(key)
+            src = {}
             for f_ in G2D_FIELDS:
-                h.create_dataset(f_, data=Xn[f_][:T])
-            fin = h.create_group("final")
-            for f_ in G2D_FIELDS:
-                fin.create_dataset(f_, data=Xn[f_][T:T + 1])
-            for name in ("actions_delta", "actions_eef_target", "commands_absolute", "segment_id", "is_interpolated", "source_frame_id", "offset"):
-                h.create_dataset(name, data=g1[name][()])
+                src[f_] = Xn[f_][:T]
+                src[f"final/{f_}"] = Xn[f_][T:T + 1]
+            for name in LABELS:
+                src[name] = g1[name][()]
+            for name, v in src.items():
+                h.create_dataset(name, data=v)
             dc = r.get("delta_check") or {}
             cbd = json.loads(g1.attrs["contact_boundary"])
             meta = {"g1": {"source_demo_ids": json.loads(g1.attrs["source_demo_ids"]), "generation_seed": json.loads(g1.attrs["generation_seed"]),
                            "requested_offset": r["requested"], "achieved_offset": r["achieved"], "sector": g1_sector(r["achieved"]),
                            "joint_flag": dc.get("flag"), "joint_flag_reasons": dc.get("flag_reasons"), "early_divergence": dc.get("early"),
                            "contact_k": (("∞" if cbd["k_inf"] else cbd["k"]) if cbd["computed"] else "未计算"), "delta_check_from": r.get("dc_from")},
-                    "g2_audit": aud[key],
-                    "g2_bowl": bowl.get(key, "不适用"), "g2_proxy": prox.get(key, "不适用")}
+                    "g2_audit": aud[key], "g2_bowl": bowl.get(key, "不适用"), "g2_proxy": prox.get(key, "不适用")}
             at = {"key": key, "task": x["task"], "source_demo": x["demo"], "instruction": x["text"], "attempt": x["j"], "T": T, "t_c": x["t_c"], "t_lift": x["t_lift"],
                   "t_r": x["t_r"], "L1_act": r["L1_act"], "L2_act": r["L2_act"], "windows": g1.attrs["windows"], "reference_object_id": s["obj"],
                   "label_delta": "G1 存档的 actions_delta（7 维，不截断）", "label_eef_target": "G1 存档的 actions_eef_target（10 维，基座系）",
+                  "check5_online": x["check5_online"], "check5_setstate": x["check5_setstate"], "terminal_boundary": x["terminal_boundary"],
                   "metadata": json.dumps(meta, ensure_ascii=False, default=float)}
             for k_, v in at.items():
                 h.attrs[k_] = v
-            rec_rows.append({"key": key, "checks": x["checks"], "info": x["info"], "metadata": meta})
+            written[key] = (src, at)
+    # 回读核对：重新打开，逐条比较全部数据集与属性；键集合 = 1122；七个原始量的逐帧形状、dtype 与原始提取文件一致
+    ref = h5py.File(Config().states_path, "r")
+    t0 = sorted(ref.keys())[0]
+    rd0 = ref[t0][sorted(ref[t0].keys())[0]]
+    want = {f_: (rd0[f_].shape[1:], rd0[f_].dtype) for f_ in G2D_FIELDS}
+    ref.close()
+    rb = {"keys_equal": False, "datasets": 0, "datasets_equal": 0, "attrs_equal": 0, "fields_shape_dtype": 0}
+    with h5py.File(G2D_H5, "r") as f:
+        ks = set(f["demos"].keys())
+        rb["keys_equal"] = ks == set(com) == set(written) and len(ks) == 1122
+        for key, (src, at) in written.items():
+            h = f["demos"][key]
+            for name, v in src.items():
+                rb["datasets"] += 1
+                rb["datasets_equal"] += int(p4b_same(h[name][()], v))
+            rb["attrs_equal"] += int(all((h.attrs[k_] == v) if not isinstance(v, (bool, np.bool_)) else bool(h.attrs[k_]) == v for k_, v in at.items())
+                                     and set(h.attrs.keys()) == set(at))
+            rb["fields_shape_dtype"] += int(all((h[f_].shape[1:], h[f_].dtype) == want[f_] and (h[f"final/{f_}"].shape[1:], h[f"final/{f_}"].dtype) == want[f_]
+                                                for f_ in G2D_FIELDS))
+        rb["boundary_flags"] = sorted(k_ for k_ in ks if bool(f["demos"][k_].attrs["terminal_boundary"]))
     g1h.close()
-    (d / "verification.json").write_text(json.dumps(rec_rows, ensure_ascii=False, indent=1, default=float))
-    man = {"common": [{"key": k_, "identity": "共同合格：双表示，data/cerebel/demogen/g2_dual.hdf5"} for k_ in sorted(com)],
+    rb["ok"] = (rb["keys_equal"] and rb["datasets_equal"] == rb["datasets"] and rb["attrs_equal"] == 1122 and rb["fields_shape_dtype"] == 1122
+                and rb["boundary_flags"] == sorted(G2D_BOUNDARY))
+    # 清单：与 G1 的两个 HDF5 核对集合相等
+    with h5py.File(DATA_OUT / "g1_common.hdf5", "r") as a, h5py.File(DATA_OUT / "g1_absolute_only.hdf5", "r") as b:
+        mk = {"common_equal_g1_common_h5": set(com) == set(a["demos"].keys()), "abs_equal_g1_abs_h5": set(abs_) == set(b["demos"].keys()),
+              "disjoint": not (set(com) & set(abs_))}
+    man = {"common": [{"key": k_, "identity": "共同合格：双表示，data/cerebel/demogen/g2_dual.hdf5", "terminal_boundary": k_ in G2D_BOUNDARY} for k_ in sorted(com)],
            "absolute_only": [{"key": k_, "identity": "只在绝对模式下合格：保持原身份，留在 data/cerebel/demogen/g1_absolute_only.hdf5；本步不建双表示"}
-                             for k_ in sorted(abs_)]}
-    (d / "manifest.json").write_text(json.dumps(man, ensure_ascii=False, indent=1))
+                             for k_ in sorted(abs_)], "checks": mk}
+    with open(d / "manifest.json", "x") as fm:
+        fm.write(json.dumps(man, ensure_ascii=False, indent=1))
+    sha = Pv.sha256_file(G2D_H5)
+    (d / "readback.json").write_text(json.dumps({**rb, "manifest": mk, "h5_sha256": sha}, ensure_ascii=False, indent=1))
+    if not rb["ok"] or not all(mk.values()):
+        raise SystemExit(f"回读或清单核对不符（{rb}，{mk}），停下")
     # 报告
-    nc = {k_: sum(x["checks"][k_] for x in demos) for k_ in demos[0]["checks"]}
-    inf = lambda k_, fn: fn(x["info"][k_] for x in demos)
+    S = led["summary"]
+    nrow = len(rows)
+    c13 = {k_: sum(r["checks_1to3"][k_] for r in rows) for k_ in rows[0]["checks_1to3"]}
+    mx = lambda k_: max(r["info"][k_] for r in rows)
     texts = (I1, I7, I2)
     L = ["# 示教生成 v2 · G2 第一段：共同集合的双表示数据\n",
-         "设计见 docs/demogen/g2.md（开跑前提交）。只建数据、只核验：不增强、不拟合归一化、不改采样、不训练；G1 的结果不变。\n",
-         "## 1. 核验（逐条，1122 条）\n",
-         f"- 状态从 O 读（恢复来源示教的设施摆放后，对 G1 存档的 flats 逐帧 set_state、read_state）：与 G1 存档 NPZ 的 flats 相同 {nc['states_eq_npz']}；"
-         f"obj_pos 与 qpos 逐位相同 {nc['obj_pos_eq_qpos']}；obj_quat 与按 MuJoCo 公式归一化后的 qpos 四元数（xyzw）逐位相同 {nc['obj_quat_eq_normalized_qpos']}"
-         f"（不归一化时逐位相同的帧 {inf('obj_quat_raw_equal_frames', sum)}/{sum(x['T'] + 1 for x in demos)}）；fixture_qpos {nc['fixture_qpos_eq_qpos']}、"
-         f"gripper_qpos {nc['gripper_qpos_eq_qpos']} 与 qpos 逐位相同；eef_pos 的前 T 帧与 G1 存档的 tcp（生成时控制器读的 p_c）逐位相同 {nc['eef_pos_eq_tcp']}"
-         f"（最大差 {inf('eef_pos_tcp_max_abs_diff_m', max):.3g} 米）。",
-         f"- 事件时刻与实际窗口 {nc['events_windows']}、segment_id 与 is_interpolated {nc['segment_interp']}、两套标签与绝对命令（G1 HDF5 对 NPZ）{nc['labels_eq_npz']} 与 G1 相同。",
-         f"- 原始命令反算（EefTarget 1a 的公式，用本数据集自己的 eef_pos、eef_quat 与增量标签）：{nc['recon']} 条通过；位置差最大 {inf('recon_pos_max_m', max):.3g} 米（判据 ≤ 1e-9），"
-         f"朝向差最大 {inf('recon_rot_max_rad', max):.3g} 弧度（判据 < 1e-6）；旋转全零的步 {inf('recon_zero_rot', sum)}。",
-         f"- EefTarget 标签换回绝对命令后与 commands_absolute 逐位相同 {nc['eeft_to_command']}；增量标签每一分量 |a| ≤ 1 且全部有限 {nc['delta_bounds']}"
-         f"（|a| 最大 {inf('delta_abs_max', max):.4f}）；终帧 s_T 的终态谓词成立 {nc['success_T']}。",
-         "\n## 2. 数据\n",
-         f"- `data/cerebel/demogen/g2_dual.hdf5`：{len(demos)} 条（" + "、".join(f"{SHORT[t]} {sum(x['text'] == t for x in demos)}" for t in texts)
-         + f"），训练帧合计 {sum(x['T'] for x in demos)}；每条一个组 `demos/<键>`，七个原始量（前 T 帧，字段名、逐帧形状、dtype 与 libero_goal_states.hdf5 相同）、"
-         "`final/`（s_T）、actions_delta（7）、actions_eef_target（10）、commands_absolute、segment_id、is_interpolated、source_frame_id、offset；属性里有事件时刻、窗口与元数据（JSON）。",
-         f"- 清单 `manifest.json`：共同合格 {len(com)} 条（双表示）、只在绝对模式下合格 {len(abs_)} 条（保持原身份，留在 g1_absolute_only.hdf5）。",
-         f"- 元数据：G1（来源、种子、请求 / 实测偏移、扇区、联合标记、早期分叉、k；k 有值的 {sum(isinstance(r_['metadata']['g1']['contact_k'], int) for r_ in rec_rows)} 条，"
-         f"其余\"未计算\"）；g2_audit（掌 / 臂最大深度差 > 1 毫米的 {sum(r_['metadata']['g2_audit']['gt1mm'] for r_ in rec_rows)} 条）；g2_bowl 与 g2_proxy（只对 #7 的 "
-         f"{sum(r_['metadata']['g2_bowl'] != '不适用' for r_ in rec_rows)} 条，其余\"不适用\"）。",
-         "\n不做：增强、归一化拟合、采样器、训练。"]
-    data = {"n": len(demos), "checks": nc, "info_max": {k_: inf(k_, max) for k_ in demos[0]["info"]}, "h5": str(G2D_H5), "h5_sha256": Pv.sha256_file(G2D_H5),
-            "manifest": {"common": len(com), "absolute_only": len(abs_)}}
-    L.append(f"\ng2_dual.hdf5 的 SHA-256 `{data['h5_sha256']}`。")
+         "设计见 docs/demogen/g2.md（开跑前提交）；核验 5 的口径在看过结果之后修订（\"G2 第 0c 步与第一段停点的审阅\"）。只建数据、只核验：不增强、不拟合归一化、不改采样、不训练；"
+         "G1 的结果不变。\n",
+         "## 1. 五项核验（1122 条）\n",
+         f"- 核验 1（读出的原始量与 G1 存档可比的项逐位相同）：flats {c13['states_eq_npz']}、obj_pos {c13['obj_pos_eq_qpos']}、obj_quat（与按 MuJoCo 公式归一化后的 qpos 四元数）"
+         f"{c13['obj_quat_eq_normalized_qpos']}、fixture_qpos {c13['fixture_qpos_eq_qpos']}、gripper_qpos {c13['gripper_qpos_eq_qpos']}、eef_pos 前 T 帧与 p_c "
+         f"{c13['eef_pos_eq_tcp']}（最大差 {mx('eef_pos_tcp_max_abs_diff_m'):.3g} 米）；事件时刻与窗口 {c13['events_windows']}、segment_id 与 is_interpolated {c13['segment_interp']}、"
+         f"标签与命令（HDF5 对 NPZ）{c13['labels_eq_npz']}。",
+         f"- 核验 2（按 1a 公式从 eef_pos、eef_quat 与增量标签反算 EefTarget）：{c13['recon']}；位置差最大 {mx('recon_pos_max_m'):.3g} 米（≤ 1e-9），"
+         f"朝向差最大 {mx('recon_rot_max_rad'):.3g} 弧度（< 1e-6）；旋转全零的步 {sum(r['info']['recon_zero_rot'] for r in rows)}。",
+         f"- 核验 3（EefTarget 标签换回绝对命令与 commands_absolute 逐位相同）：{c13['eeft_to_command']}。",
+         f"- 核验 4（增量标签全部 7 维 |a| ≤ 1、有限；全部从 G1 存档重算）：前 6 维 {sum(r['check4']['ok_6'] for r in rows)}（|a| 最大 {S['check4_abs_max_6']:.5f}），"
+         f"夹爪 {sum(r['check4']['ok_grip'] for r in rows)}（|a| 最大 {S['check4_abs_max_grip']:.5f}），有限 {sum(r['check4']['finite'] for r in rows)}。"
+         "原代码只查了前 6 维，已改正（审阅第 5 条）。",
+         f"- 核验 5：在线成功（G1 的 delta_check.success.O，主口径）{sum(r['check5_online'] for r in rows)}/{nrow}；set_state(s_T) 后重算（原预登记的口径，逐条保留）"
+         f"{sum(r['check5_setstate'] for r in rows)}/{nrow}，为假的恰好是锁定的 3 条：" + "、".join(S["check5_setstate_false"]) + "。",
+         "\n## 2. 锁定 3 条的同因确认（从生成路径重新复现 O；`boundary/boundary.json`）\n",
+         "| 示教 | 与 G1 存档逐位相同 | 在线成功 | 在线接触表里酒瓶–柜子（有符号距离，米） | forward 之后 | 新建场景 set_state 之后 | 同因 |",
+         "|---|---|---|---|---|---|---|"]
+    for r in bnd["rows"]:
+        L.append(f"| {r['key'].replace('put_the_wine_bottle_on_top_of_the_cabinet__', '#2 ')} | {'是' if r['arrays_equal'] else '否'} | {'真' if r['online'] else '假'} | "
+                 + "；".join(f"{c_[0]}–{c_[1]} {c_[2]:.2e}" for c_ in r["live_contacts"]) + f" | {'真' if r['forward_check'] else '假'}（接触 {len(r['forward_contacts'])}） | "
+                 f"{'真' if r['setstate_check'] else '假'}（接触 {len(r['setstate_contacts'])}） | {'是' if r['same_cause'] else '否'} |")
+    L.append("\n三条都是同一个原因：在线判断用的接触表是最后一个子步积分之前算的，酒瓶在终帧正好处在与柜子接触的边界上。保留在 1122 条里，带 terminal_boundary 标记；以后增强时不产生变体。")
+    L.append("\n## 3. 第 12 份重跑与清单去重\n")
+    L.append("- 第 12 份在 `part12_rerun/` 重跑全部 60 条（8 条来源）；与原停点先前写出的两条（demo_15 尝试 1、尝试 2）逐项对照："
+             + "；".join(f"{c_['key'].split('__', 1)[1]} {'相同' if c_['same'] else '**不同**'}" for c_ in S["cross"]) + "（核验 4、5 的口径按改前改后分别对）。")
+    L.append(f"- 去重：其余 15 份 {S['dedup']['n'] - 60} 条 + 重跑 60 条 = {S['dedup']['n']} 条，键不重复 {S['dedup']['unique']}，与 G1 共同集合相等 {S['dedup']['equal_g1_common']}。")
+    L.append("\n## 4. 合成与回读\n")
+    L.append(f"- `data/cerebel/demogen/g2_dual.hdf5`：{len(written)} 条（" + "、".join(f"{SHORT[t]} {sum(r['text'] == t for r in rows)}" for t in texts)
+             + f"），训练帧合计 {sum(r['T'] for r in rows)}。回读：键集合 = 1122 {rb['keys_equal']}；数据集 {rb['datasets_equal']}/{rb['datasets']} 与来源逐位相同；"
+             f"属性 {rb['attrs_equal']}/1122 相同；七个原始量（含 final/）的逐帧形状与 dtype 与原始提取文件一致 {rb['fields_shape_dtype']}/1122；terminal_boundary 为真的恰好是锁定的 3 条。")
+    L.append(f"- 清单 `manifest.json`：共同合格 {len(com)} 条（双表示）、只在绝对模式下合格 {len(abs_)} 条（保持原身份）；与 g1_common.hdf5、g1_absolute_only.hdf5 的键集合相等 "
+             f"{mk['common_equal_g1_common_h5']}、{mk['abs_equal_g1_abs_h5']}，两者不相交 {mk['disjoint']}。")
+    L.append(f"- g2_dual.hdf5 的 SHA-256 `{sha}`。")
+    L.append("\n不做：增强、归一化拟合、采样器、训练。")
+    data = {"n": len(written), "checks_1to3": c13, "check4": {"abs_max_6": S["check4_abs_max_6"], "abs_max_grip": S["check4_abs_max_grip"]},
+            "check5": {"online": sum(r["check5_online"] for r in rows), "setstate": sum(r["check5_setstate"] for r in rows), "setstate_false": S["check5_setstate_false"]},
+            "boundary": bnd["rows"], "cross": S["cross"], "dedup": S["dedup"], "readback": rb, "manifest": mk, "h5_sha256": sha}
     write(d, L, data)
 
 
 def cmd_g2d(args):
     if args.init:
         return g2d_init(args)
+    if args.check4:
+        return g2d_check4(args)
+    if args.ledger:
+        return g2d_ledger(args)
+    if args.boundary:
+        return g2d_boundary(args)
     if args.build:
         return g2d_build(args)
     return g2d_part(args)
@@ -6505,7 +6742,10 @@ def main():
     ap.add_argument("--outdir", default=None)                       # g1 --step run：输出目录（默认 runs/demogen/g1；续跑一致性核对用）
     ap.add_argument("--sources", default=None)                      # g1 --step run：只跑这些来源序号（逗号分隔）
     ap.add_argument("--init", action="store_true")
-    ap.add_argument("--build", action="store_true")                 # g2d：合成 HDF5、出报告                  # g2a：建立输出目录（已存在时拒绝）
+    ap.add_argument("--build", action="store_true")                 # g2d：合成 HDF5、出报告
+    ap.add_argument("--check4", action="store_true")                # g2d：核验 4（7 维）对已核的 1064 条重算
+    ap.add_argument("--ledger", action="store_true")                # g2d：第 12 份重跑的对照、去重、核验 4 与 5 的台账
+    ap.add_argument("--boundary", action="store_true")              # g2d：锁定 3 条的同因确认                  # g2a：建立输出目录（已存在时拒绝）
     ap.add_argument("--tag", default="")                            # g1 --step regression / regression_merge：输出文件名的后缀（默认无）
     args = ap.parse_args()
     {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25, "p26": cmd_p26, "p26b": cmd_p26b, "p26c": cmd_p26c, "p4": cmd_p4,
