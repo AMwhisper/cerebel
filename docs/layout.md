@@ -78,7 +78,7 @@ cerebel/
 │   ├── augment_object_states.py  # 物体增强的第一版（开环重放原动作，输出 LIBERO 格式），只作参考；流水线用 augment_objects.py（开环重放会累积误差）
 │   ├── filter_object_variants.py  # 从物体变体文件里删掉一类变体（留一法），其余原样复制并逐个核对
 │   ├── train_pusht.py       # Push-T 训练（warm-up + 余弦学习率、EMA、梯度裁剪、可选环境评估；Push-T 遗留）
-│   ├── demogen.py           # 示教生成 v2 的各阶段（p1 / p3 / p2 / p25 / p26 / p26b / p26c / p4 / p4b / g1 / g2a / g2b / g0c / g2d / g2f / g2o / g3a / g3b）→ runs/demogen/<阶段>/（g2a → g2_audit/，g2b → g2_bowl/，g0c → g2_proxy/，g2d → g2_dual/，g2f → g2_fix/，g2o → g2_obj/，g3a → g3a/，g3b → g3b/）
+│   ├── demogen.py           # 示教生成 v2 的各阶段（p1 / p3 / p2 / p25 / p26 / p26b / p26c / p4 / p4b / g1 / g2a / g2b / g0c / g2d / g2f / g2o / g3a / g3b / t）→ runs/demogen/<阶段>/（g2a → g2_audit/，g2b → g2_bowl/，g0c → g2_proxy/，g2d → g2_dual/，g2f → g2_fix/，g2o → g2_obj/，g3a → g3a/，g3b → g3b/，t → t/：T 正式训练的 18 个运行目录、逐轮核对、验收与报告，断电恢复的记录在 t/recovery/）
 │   ├── eval_ckpt.py         # 用更多回合单独评估 Push-T checkpoint（从同目录导入 train_pusht，脚本之间仅剩的一处导入；Push-T 遗留）
 │   └── refactor/            # 结构重构的核对工具（见"重构核对工具"）：run_golden.sh、check_golden.sh、trace_diff.py、train_smoke.sh、train_trace_diff.py
 ├── tests/                   # 单元测试：python tests/<文件>.py 或 pytest tests/
