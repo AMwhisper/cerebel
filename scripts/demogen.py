@@ -29,6 +29,10 @@
     python -u scripts/demogen.py t --step gate --run runs/demogen/g3b/smoke_C4   # 反例测试：gate 必须判不通过
     python -u scripts/demogen.py t --step run                              # 排队、逐轮核对、C4 s0 首轮放行、第一次并发的核对（--retry <组名> 重跑一次）
     python -u scripts/demogen.py t --step accept                           # 逐组验收 → accept.json；--step report → report.md、results.json
+    python -u scripts/demogen.py e --step plan                             # E1 的作业清单（docs/demogen/eval.md；只读 accept.json）→ runs/demogen/e1/plan.json
+    python -u scripts/demogen.py e --step run --dir <作业目录> --jobs n    # 评估队列（--retry a,b --why、--mark_infra a --why、--only a,b）
+    python -u scripts/demogen.py e --step check --dir <作业目录>           # 重核全部已完成作业的产物；--step repair --file queue.jsonl --why：末尾破损的恢复
+    python -u scripts/demogen.py e0 --step manifest|lists|plan|neg|conc|fault|analyze   # E0：用旧模型验证评估管线 → runs/demogen/e0/
 """
 import argparse
 import json
@@ -10896,6 +10900,1085 @@ def cmd_t(args):
     return fn(args)
 
 
+# ======================================================================
+# E：评估（docs/demogen/eval.md）。E1 清单（只读元数据）、评估队列（沿用 T 的 run / check 框架）、E0 用旧模型验证管线
+# ======================================================================
+E1_DIR = OUT / "e1"
+E0_DIR = OUT / "e0"
+E_D5 = (1, 7, 2)                                                    # 被操作物体的三条指令
+E_TARGET = {1: "akita_black_bowl_1", 7: "cream_cheese_1", 2: "wine_bottle_1"}
+E_IRR = {1: ("wine_bottle_1", "plate_1"), 7: ("wine_bottle_1", "plate_1"), 2: ("akita_black_bowl_1", "cream_cheese_1", "plate_1")}
+E_PLANNED = 102600                                                  # E1 计划回合上限
+E_REF_SCALE = 0.0005                                                # 0.5 毫米参照
+E_CODE = ("src", "scripts", "tests", "environment.yml")             # 运行版本：这些路径相对 plan 的提交不变（文档可以改）
+E_POLL, E_RES_EVERY = 2.0, 10.0
+E_CTRL = (("queue.jsonl", "jsonl"), ("resources.jsonl", "jsonl"), ("recovery.jsonl", "jsonl"), ("queue_state.json", "json"))
+E_REF_WHY = ("main_skipped", "main_zero_offset", "main_missing")    # obs_ref 记为缺失的原因（eval_libero.py）
+rel = g3b_rel                                                       # 仓库内的路径写成相对路径
+
+
+def e_job(model, k, cond, episodes, root, obj=None, tag=None, events=None, trace=False, extra=()):
+    """一个作业 = 模型 × 指令 × 条件（一次 eval_libero.py，只评一条指令）。
+    cond：insitu / repeat（原位）、real5（真实挪动 5 厘米）、obsdemo（G_rel 主测）、obs5（目标物体 obs 5 厘米）、irr5（无关物体 obs 5 厘米）、
+          ref_obsdemo / ref_obs5 / ref_irr5（对应条件的 0.5 毫米参照，依赖主测作业）。
+    events：None = #1、#7、#2 记事件（--record_events 被操作物体），其余不记；也可以显式给 True / False。"""
+    tgt = E_TARGET.get(k)
+    tag = tag or (f"{cond}_i{k}" + (f"_{obj}" if cond in ("irr5", "ref_irr5") else ""))
+    ev = (k in E_D5) if events is None else events
+    a = ["--instr", str(k), "--episodes", str(episodes), "--seed", "0", "--videos", "0", "--control", "absolute"]
+    disp, dobj, scale, full, dep = None, None, None, False, None
+    if cond == "real5":
+        disp, dobj, scale, full = "real", tgt, 0.05, True
+    elif cond == "obsdemo":
+        disp, dobj, full = "obs_demo", tgt, True
+    elif cond == "obs5":
+        disp, dobj, scale, full = "obs", tgt, 0.05, True
+    elif cond == "irr5":
+        disp, dobj, scale, full = "obs", obj, 0.05, True
+    elif cond.startswith("ref_"):
+        main = cond[4:]
+        disp, dobj, scale = "obs_ref", (obj if main == "irr5" else tgt), E_REF_SCALE
+        dep = f"{model['id']}/{main}_i{k}" + (f"_{obj}" if main == "irr5" else "")
+    if disp:
+        a += ["--displace", disp, "--displace_object", dobj]
+        if scale is not None:
+            a += ["--displace_scale", repr(scale)]
+    if ev:
+        a += ["--record_events", tgt]
+    if full:
+        a.append("--record_full")
+    a += list(extra)
+    return {"name": f"{model['id']}/{tag}", "model": model["id"], "config": model.get("config"), "seed": model.get("seed"), "k": k,
+            "cond": cond, "object": dobj, "displace": disp, "scale": scale, "events": tgt if ev else None, "full": full,
+            "episodes": episodes, "seeds": [1000 * k, 1000 * k + episodes - 1], "ckpt": model["ckpt"], "sha256": model["sha256"],
+            "ema": model["ema"], "rep": model["rep"], "out": rel(root / "jobs" / model["id"] / tag), "trace": bool(trace),
+            "args": a, "depends": dep}
+
+
+def e1_model_jobs(m, root):
+    """一个模型在 E1 里的 43 个作业（5700 回合）：原位 11 × 200（#1、#7、#2 记事件、开逐步摘要）、真实挪动 3 × 200、obs_demo 3 × 100、
+    目标物体 obs 3 × 100、无关物体 obs 7 × 100、零扰动复跑 3 × 100（开逐步摘要）、0.5 毫米参照 13 × 100。"""
+    jobs = [e_job(m, k, "insitu", 200, root, trace=k in E_D5) for k in range(11)]
+    jobs += [e_job(m, k, "real5", 200, root) for k in E_D5]
+    jobs += [e_job(m, k, "obsdemo", 100, root) for k in E_D5]
+    jobs += [e_job(m, k, "obs5", 100, root) for k in E_D5]
+    jobs += [e_job(m, k, "irr5", 100, root, obj=o) for k in E_D5 for o in E_IRR[k]]
+    jobs += [e_job(m, k, "repeat", 100, root, trace=True) for k in E_D5]
+    for k in E_D5:
+        jobs += [e_job(m, k, "ref_obsdemo", 100, root), e_job(m, k, "ref_obs5", 100, root)]
+        jobs += [e_job(m, k, "ref_irr5", 100, root, obj=o) for o in E_IRR[k]]
+    return jobs
+
+
+def e_workspace(plan):
+    """运行版本：E_CODE 路径相对 plan 的 run_version 没有改动（含未提交的、未跟踪的）；文档可以改。"""
+    rv = plan["run_version"]
+    head = t_git("rev-parse", "HEAD").decode().strip()
+    changed = t_git("diff", "--name-only", rv, "--", *E_CODE).decode().split()
+    untracked = [p for p in t_git("ls-files", "--others", "--exclude-standard", "-z", "--", *E_CODE).decode().split("\0") if p]
+    return {"head": head, "run_version": rv, "changed": changed, "untracked": untracked, "ok": not changed and not untracked}
+
+
+def e_plan_write(d, plan):
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / "plan.json"
+    with open(p, "x") as fp:                                       # 已有就拒绝
+        json.dump(plan, fp, ensure_ascii=False, indent=1)
+    return p
+
+
+def e_dry(d):
+    """作业目录在仓库外（暂存目录）= 试运行：运行版本照记，不强制。"""
+    return not Path(d).resolve().is_relative_to(ROOT)
+
+
+def e_plan_new(d, jobs, models, jobs_max, note):
+    head = t_git("rev-parse", "HEAD").decode().strip()
+    ws = e_workspace({"run_version": head})
+    if not ws["ok"] and not e_dry(d):
+        raise SystemExit(f"代码路径有未提交的改动或未跟踪的文件，不写 plan：{ws}")
+    names = [j["name"] for j in jobs]
+    assert len(set(names)) == len(names), "作业名重复"
+    assert all(j["depends"] is None or j["depends"] in names for j in jobs), "依赖的作业不在清单里"
+    counts = {}
+    for j in jobs:
+        c = counts.setdefault(j["cond"], {"jobs": 0, "episodes": 0})
+        c["jobs"] += 1
+        c["episodes"] += j["episodes"]
+    return {"created": time_now(), "run_version": head, "note": note, "jobs_max": jobs_max, "models": models, "jobs": jobs,
+            "n_jobs": len(jobs), "episodes_total": sum(j["episodes"] for j in jobs), "counts": counts}
+
+
+def e1_models():
+    """accept.json → 18 个模型（只读元数据：路径、文件哈希、EMA 摘要；不载入、不读权重）。"""
+    acc = json.load(open(T_DIR / "accept.json"))
+    if not acc["ok"]:
+        raise SystemExit("accept.json 不是全部通过")
+    models, seen = [], set()
+    for name, g in acc["groups"].items():
+        key = (g["config"], g["seed"])
+        assert g["ok"] and key not in seen, (name, key)
+        seen.add(key)
+        path = T_DIR / name / "ep0100.pt"
+        models.append({"id": f"{g['config']}_s{g['seed']}", "config": g["config"], "seed": g["seed"], "t_dir": name,
+                       "ckpt": rel(path), "sha256": g["sha256_last"], "ema": g["weights"]["ema"],
+                       "rep": "delta_abs" if g["config"] in ("C5", "C6") else "target",
+                       "exists": path.is_file(), "bytes": path.stat().st_size if path.is_file() else None})
+    assert len(models) == 18 and seen == {(c, s) for c in ("C1", "C2", "C3", "C4", "C5", "C6") for s in (0, 1, 2)}
+    return sorted(models, key=lambda m: (m["seed"], m["config"]))
+
+
+def e1_plan(cli):
+    """E1 的作业清单（E0 步 1）：只从 accept.json 读路径与哈希，不载入任何 T 权重。→ runs/demogen/e1/plan.json"""
+    models = e1_models()
+    jobs = [j for m in models for j in e1_model_jobs(m, E1_DIR)]
+    plan = e_plan_new(E1_DIR, jobs, models, jobs_max=None,
+                      note="E1 的作业清单（E0 写）：只有元数据；jobs_max 由 E0 的并发核对定下后在 E1 开跑时给 --jobs")
+    if plan["episodes_total"] != E_PLANNED or plan["n_jobs"] != 18 * 43:
+        raise SystemExit(f"清单回合数 {plan['episodes_total']}（应为 {E_PLANNED}）、作业数 {plan['n_jobs']}（应为 774）")
+    p = e_plan_write(E1_DIR, plan)
+    print(f"E1 清单：{plan['n_jobs']} 个作业、{plan['episodes_total']} 回合 → {p}")
+    for c, v in plan["counts"].items():
+        print(f"  {c:12s} {v['jobs']:4d} 个作业 {v['episodes']:6d} 回合")
+
+
+# ---------------- 控制文件 ----------------
+def e_ctrl_check(path, kind):
+    """控制文件的完整性：没有 NUL；jsonl 每行都以换行结尾、都能解析；json 能解析。不存在算完整。→ (ok, 说明)"""
+    if not path.exists():
+        return True, "不存在"
+    raw = path.read_bytes()
+    nul = raw.count(b"\0")
+    if nul:
+        return False, f"有 NUL（{nul} 字节）"
+    if kind == "json":
+        try:
+            json.loads(raw)
+        except ValueError as e:
+            return False, f"不能解析：{e}"
+        return True, "完整"
+    if raw and not raw.endswith(b"\n"):
+        return False, "最后一行没有换行（半行）"
+    for i, line in enumerate(raw.split(b"\n")[:-1]):
+        try:
+            json.loads(line)
+        except ValueError:
+            return False, f"第 {i + 1} 行不能解析"
+    n = raw.count(b"\n")
+    return True, f"{n} 行"
+
+
+def e_fsync_dir(d):
+    fd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def e_atomic_write(path, text):
+    """原子写：写临时文件 → fsync → rename → fsync 目录。"""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w") as fp:
+        fp.write(text)
+        fp.flush()
+        os.fsync(fp.fileno())
+    os.replace(tmp, path)
+    e_fsync_dir(path.parent)
+
+
+def e_append(path, obj):
+    """追加一行 JSON 并 fsync。"""
+    with open(path, "a") as fp:
+        fp.write(json.dumps(obj, ensure_ascii=False, default=float) + "\n")
+        fp.flush()
+        os.fsync(fp.fileno())
+
+
+def e_state_load(d, plan):
+    p = d / "queue_state.json"
+    st = json.load(open(p)) if p.exists() else {"jobs": {}, "stop": None, "retries": {}, "infra": {}}
+    for j in plan["jobs"]:
+        st["jobs"].setdefault(j["name"], {"status": "pending", "attempt": 0})
+    return st
+
+
+def e_out(job, rec):
+    return job["out"] + ("_retry1" if rec.get("attempt", 0) else "")
+
+
+def e_pstart(pid):
+    """/proc/<pid>/stat 的 starttime（开机后的时钟滴答）：防 PID 被别的进程重用。"""
+    try:
+        return int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def e_alive(rec):
+    return rec.get("pid") is not None and t_alive(rec["pid"]) and e_pstart(rec["pid"]) == rec.get("pstart")
+
+
+def e_argv(job, st, jobs):
+    out = e_out(job, st["jobs"][job["name"]])
+    argv = [sys.executable, "-u", "scripts/eval_libero.py", "--ckpt", job["ckpt"], *job["args"]]
+    if job["depends"]:
+        main = jobs[job["depends"]]
+        argv += ["--displace_from", str(Path(e_out(main, st["jobs"][main["name"]])) / "results.json")]
+    return argv + ["--expect_sha256", job["sha256"], "--expect_ema", job["ema"], "--out", out]
+
+
+# ---------------- 作业的产物核对 ----------------
+E_TRACE_RESET = r"^reset seed=(-?\d+) fixtures=[01] [0-9a-f]{16}$"
+E_TRACE_STEP = r"^step [0-9a-f]{16} [0-9a-f]{16}$"
+
+
+def e_trace_check(path, eps, in_situ):
+    """逐步摘要的完整性：没有 NUL、每行格式正确；原位作业另核：每个回合恰好一行 reset（种子与回合相同、顺序相同），
+    之后的 step 行数等于该回合的步数（缺行就不符）。"""
+    import re
+    raw = path.read_bytes() if path.exists() else None
+    if raw is None:
+        return {"trace_exists": False}
+    it = {"trace_exists": True, "trace_no_nul": b"\0" not in raw, "trace_newline": raw.endswith(b"\n")}
+    lines = raw.decode(errors="replace").split("\n")[:-1]
+    rr, rs = re.compile(E_TRACE_RESET), re.compile(E_TRACE_STEP)
+    it["trace_format"] = all(rr.match(x) or rs.match(x) for x in lines)
+    if in_situ:
+        blocks = []
+        for x in lines:
+            m = rr.match(x)
+            if m:
+                blocks.append([int(m.group(1)), 0])
+            elif blocks:
+                blocks[-1][1] += 1
+        it["trace_episodes"] = [b[0] for b in blocks] == [e["seed"] for e in eps] and [b[1] for b in blocks] == [e["steps"] for e in eps]
+    return it
+
+
+def e_job_check(job, rec, jobs, st):
+    """一个作业的产物：日志与 results.json 没有 NUL、能解析、回合种子恰为计划的范围（不重、不缺）、命令参数与身份核对相符、
+    事件 / 全精度记录 / 参照方向 / target_check / 逐步摘要齐全。→ {"items", "ok", "complete", "summary"}；
+    complete = results.json 存在且能解析（区分"没跑完"与"跑完但不符"）。"""
+    out = ROOT / e_out(job, rec)
+    log = Path(str(out) + ".log")
+    it = {}
+    raw_log = log.read_bytes() if log.exists() else b""
+    it["log_exists"] = log.exists()
+    it["log_no_nul"] = b"\0" not in raw_log
+    it["log_no_traceback"] = b"Traceback" not in raw_log
+    rp = out / "results.json"
+    it["results_exists"] = rp.exists()
+    rep = None
+    if rp.exists():
+        raw = rp.read_bytes()
+        it["results_no_nul"] = b"\0" not in raw
+        try:
+            rep = json.loads(raw)
+        except ValueError:
+            rep = None
+        it["results_parse"] = rep is not None
+    summary = {}
+    if rep is not None:
+        pis = rep["per_instruction"]
+        it["one_instruction"] = len(pis) == 1 and pis[0]["index"] == job["k"]
+        res = pis[0]
+        eps, sk = res["episodes"], res.get("skipped_episodes", [])
+        seeds = [e["seed"] for e in eps] + [e["seed"] for e in sk]
+        it["seeds_exact"] = sorted(seeds) == list(range(job["seeds"][0], job["seeds"][1] + 1))
+        it["episode_order"] = [e["seed"] for e in eps] == sorted(e["seed"] for e in eps)
+        it["counts"] = res["n"] == len(eps) and res["successes"] == sum(bool(e["success"]) for e in eps)
+        ea = rep["eval_args"]
+        want_from = None
+        if job["depends"]:
+            main = jobs[job["depends"]]
+            want_from = str(Path(e_out(main, st["jobs"][main["name"]])) / "results.json")
+        got = {k: ea.get(k) for k in ("instr", "episodes", "seed", "videos", "control", "displace", "displace_object", "record_events",
+                                      "record_full", "displace_from", "expect_sha256", "expect_ema")}
+        want = {"instr": str(job["k"]), "episodes": job["episodes"], "seed": 0, "videos": 0, "control": "absolute", "displace": job["displace"],
+                "displace_object": job["object"], "record_events": job["events"], "record_full": True if job["full"] else None,
+                "displace_from": want_from, "expect_sha256": job["sha256"], "expect_ema": job["ema"]}
+        it["args"] = got == want and (job["scale"] is None or ea["displace_scale"] == job["scale"])
+        it["ckpt"] = rep["ckpt"] == str(ROOT / job["ckpt"])
+        it["identity"] = rep.get("identity") == {"sha256": job["sha256"], "ema": job["ema"]}
+        if job["events"]:
+            it["events"] = all((e.get("events") or {}).get("object") == job["events"] for e in eps)
+        if job["displace"] in ("obs", "obs_demo") and job["full"]:
+            it["offset_full"] = all("offset_full" in e["displace"] for e in eps)
+        if job["displace"] == "real":
+            it["settled_full"] = all("settled_pos_full" in e["displace"] and "start_pos_full" in e["displace"] for e in eps)
+        if job["displace"] in ("real", "obs"):
+            it["skipped_invalid"] = all(s["displace"]["ok"] is False and s["displace"]["tries"] >= 1 for s in sk)
+        if job["displace"] == "obs_ref":
+            it["ref_fields"] = all(e["displace"].get("mode") == "obs_ref" and "unit" in e["displace"] for e in eps)
+            it["ref_missing_reason"] = all(s["displace"].get("why") in E_REF_WHY for s in sk)
+        if job["rep"] == "delta_abs":
+            it["target_check"] = all("target_check" in e for e in eps)
+        if job["trace"]:
+            it.update(e_trace_check(Path(str(out) + ".trace"), eps, in_situ=job["displace"] is None))
+        steps = [e["steps"] for e in eps]
+        summary = {"n": len(eps), "skipped": len(sk), "successes": res["successes"], "steps_total": int(sum(steps))}
+    ok = all(it.values()) and rep is not None
+    return {"items": it, "failed": [k for k, v in it.items() if not v], "ok": ok, "complete": rep is not None, "summary": summary}
+
+
+# ---------------- 队列 ----------------
+def e_resources(procs, st):
+    r = t_resources()
+    try:
+        import psutil
+        r["cpu_percent"] = psutil.cpu_percent(interval=None)
+        r["running"] = {}
+        for name in procs:
+            pid = st["jobs"][name]["pid"]
+            try:
+                p = psutil.Process(pid)
+                r["running"][name] = {"pid": pid, "rss_mib": p.memory_info().rss / 2 ** 20, "cpu": p.cpu_percent(interval=None)}
+            except Exception as e:
+                r["running"][name] = {"error": repr(e)}
+    except ImportError:
+        pass
+    return r
+
+
+def e_run(cli):
+    """run：按 plan 的顺序派发（依赖的主测完成后才派参照），最多 --jobs 个并发；每个作业结束后核产物；遇到失败就停止派发，
+    等在跑的结束后停下。重启时：进程仍在（PID 与启动时刻都相符）的作业接着等；进程不在而产物完整、核对通过的记为完成；
+    产物不完整的记为状态未知，要用户确认原因后用 --mark_infra 记为 infra，再 --retry（可以一次给多个）在 <目录>_retry1 整作业重跑一次。
+    --only：只派发这些作业（逗号分隔；分批跑、故障注入用），其余待派发的作业留着不动。"""
+    import subprocess
+    import time
+    d = Path(cli.dir)
+    plan = json.load(open(d / "plan.json"))
+    for name, kind in E_CTRL:
+        ok, info = e_ctrl_check(d / name, kind)
+        if not ok:
+            raise SystemExit(f"控制文件 {name} 破损（{info}）：先用 --step repair --file {name} --why ... 处理（保留原件、记录恢复）")
+    ws = e_workspace(plan)
+    if not ws["ok"] and not e_dry(d):
+        raise SystemExit(f"代码与 plan 的运行版本不同：{ws}")
+    st = e_state_load(d, plan)
+    jobs = {j["name"]: j for j in plan["jobs"]}
+    qpath, rpath = d / "queue.jsonl", d / "resources.jsonl"
+
+    def ev(kind, **kw):
+        x = {"t": time_now(), "event": kind, **kw}
+        e_append(qpath, x)
+        print(time.strftime("%H:%M:%S"), kind, json.dumps(kw, ensure_ascii=False, default=float)[:300], flush=True)
+
+    jobs_max = cli.jobs or plan["jobs_max"]
+    if not jobs_max:
+        raise SystemExit("要给 --jobs（并发数）")
+    ev("queue_start", jobs=jobs_max, argv=sys.argv[1:], head=ws["head"])
+    split = lambda s: [x for x in (s or "").split(",") if x]
+    only = set(split(cli.only)) or None
+    if only and not only <= set(jobs):
+        raise SystemExit(f"--only 里有不在清单里的作业：{sorted(only - set(jobs))}")
+    for name in split(cli.mark_infra):                              # 用户确认：进程不在的作业记为基础设施故障
+        rec = st["jobs"].get(name)
+        if not rec or rec["status"] != "unknown" or not cli.why:
+            raise SystemExit(f"{name} 不能记为 infra：{rec}（只用于状态未知的作业，要给 --why）")
+        rec.update(status="failed", failed={"kind": "infra", "why": cli.why, "confirmed": True, "was": rec.get("failed")})
+        st["infra"][name] = {"t": time_now(), "why": cli.why}
+        ev("mark_infra", name=name, why=cli.why)
+    for name in split(cli.retry):                                   # 基础设施故障：新目录整作业重跑一次
+        rec = st["jobs"].get(name)
+        if not rec or rec["status"] != "failed" or (rec.get("failed") or {}).get("kind") != "infra" or rec.get("attempt", 0) or not cli.why:
+            raise SystemExit(f"{name} 不能重跑：{rec}（只重跑基础设施故障、只重跑一次，要给 --why）")
+        st["retries"][name] = {"t": time_now(), "why": cli.why, "prev": rec}
+        st["jobs"][name] = {"status": "pending", "attempt": 1}
+        ev("retry", name=name, why=cli.why, out=e_out(jobs[name], st["jobs"][name]))
+    procs = {}
+    for name, rec in st["jobs"].items():
+        if rec["status"] != "running":
+            continue
+        if e_alive(rec):
+            procs[name] = None
+            rec["attached"] = True
+            ev("attach", name=name, pid=rec["pid"])
+            continue
+        chk = e_job_check(jobs[name], rec, jobs, st)
+        if chk["ok"]:
+            rec.update(status="done", end=None, returncode=None, check=chk, unattended=True)
+            ev("exit_unattended", name=name, status="done")
+        else:
+            rec.update(status="unknown", failed={"kind": "unknown", "why": "重启时进程已不在，产物不完整或不符", "check": chk})
+            ev("unknown", name=name, failed=chk["failed"])
+    blockers = [n for n, r in st["jobs"].items() if r["status"] in ("failed", "unknown")]
+    st["stop"] = f"有失败或状态未知的作业：{blockers}" if blockers else None
+    e_atomic_write(d / "queue_state.json", json.dumps(st, ensure_ascii=False, indent=1, default=float))
+    sha_cache, last_res, t_save, dirty = {}, 0.0, 0.0, False
+    while True:
+        now = time_now()
+        if now - last_res >= E_RES_EVERY:
+            r = e_resources(procs, st)
+            with open(rpath, "a") as fp:
+                fp.write(json.dumps(r, default=float) + "\n")
+            last_res = now
+        for name in list(procs):
+            rec, p = st["jobs"][name], procs[name]
+            if (p.poll() is None) if p is not None else e_alive(rec):
+                continue
+            rc = p.wait() if p is not None else None
+            chk = e_job_check(jobs[name], rec, jobs, st)
+            rec.update(end=time_now(), returncode=rc, check=chk)
+            if chk["ok"] and rc in (0, None):
+                rec["status"] = "done"
+            else:
+                kind = ("infra" if (rc is not None and rc < 0) or (rc is None and not chk["complete"]) else
+                        "check" if rc == 0 else "error")
+                rec["status"] = "failed"
+                tail = Path(str(ROOT / e_out(jobs[name], rec)) + ".log").read_text(errors="replace").splitlines()[-8:]
+                rec["failed"] = {"kind": kind, "returncode": rc, "items": chk["failed"], "log_last": tail}
+                st["stop"] = st["stop"] or f"{name} 失败（{kind}）"
+            ev("exit", name=name, returncode=rc, status=rec["status"], failed=chk["failed"], minutes=(rec["end"] - rec["start"]) / 60,
+               **chk["summary"])
+            del procs[name]
+            dirty = True
+        while not st["stop"] and len(procs) < jobs_max:
+            j = next((jobs[n] for n, r in st["jobs"].items() if r["status"] == "pending" and n in jobs and (only is None or n in only)
+                      and (jobs[n]["depends"] is None or st["jobs"][jobs[n]["depends"]]["status"] == "done")), None)
+            if j is None:
+                break
+            ck = ROOT / j["ckpt"]
+            key = (str(ck), ck.stat().st_size, ck.stat().st_mtime_ns)
+            if key not in sha_cache:
+                sha_cache[key] = t_sha_file(ck)
+            rec = st["jobs"][j["name"]]
+            if sha_cache[key] != j["sha256"]:
+                rec.update(status="failed", failed={"kind": "identity", "sha256": sha_cache[key]})
+                st["stop"] = f"{j['name']} 的 checkpoint 文件哈希不符"
+                ev("identity_failed", name=j["name"], sha256=sha_cache[key])
+                break
+            out = ROOT / e_out(j, rec)
+            log, tr = Path(str(out) + ".log"), Path(str(out) + ".trace")
+            if out.exists() or log.exists() or tr.exists():
+                rec.update(status="failed", failed={"kind": "exists", "out": str(out)})
+                st["stop"] = f"{j['name']} 的输出已存在，不覆盖"
+                ev("exists", name=j["name"], out=str(out))
+                break
+            out.parent.mkdir(parents=True, exist_ok=True)
+            env = {**os.environ, "PYTHONNOUSERSITE": "1"}
+            env.pop("CEREBEL_TRACE", None)
+            if j["trace"]:
+                env["CEREBEL_TRACE"] = str(tr)
+            argv = e_argv(j, st, jobs)
+            fp = open(log, "x")
+            p = subprocess.Popen(argv, cwd=ROOT, stdout=fp, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+            fp.close()
+            rec.update(status="running", pid=p.pid, pstart=e_pstart(p.pid), start=time_now(), argv=argv[1:])
+            procs[j["name"]] = p
+            ev("launch", name=j["name"], pid=p.pid, out=e_out(j, rec))
+            dirty = True
+        if dirty or now - t_save >= 30:
+            e_atomic_write(d / "queue_state.json", json.dumps(st, ensure_ascii=False, indent=1, default=float))
+            t_save, dirty = now, False
+        pending = [n for n, r in st["jobs"].items() if r["status"] == "pending" and (only is None or n in only)]
+        if not procs and (st["stop"] or not pending or not any(
+                jobs[n]["depends"] is None or st["jobs"][jobs[n]["depends"]]["status"] == "done" for n in pending)):
+            break
+        time.sleep(E_POLL)
+    e_atomic_write(d / "queue_state.json", json.dumps(st, ensure_ascii=False, indent=1, default=float))
+    done = sum(r["status"] == "done" for r in st["jobs"].values())
+    ev("queue_end", stop=st["stop"], done=done, pending=sum(r["status"] == "pending" for r in st["jobs"].values()))
+    if st["stop"]:
+        raise SystemExit(f"停下：{st['stop']}")
+
+
+def e_check(cli):
+    """check：重新核对全部已完成作业的产物（不改状态），写 <目录>/checks/<时刻>.json。"""
+    import time
+    d = Path(cli.dir)
+    plan = json.load(open(d / "plan.json"))
+    st = e_state_load(d, plan)
+    jobs = {j["name"]: j for j in plan["jobs"]}
+    out = {}
+    for name, j in jobs.items():
+        rec = st["jobs"][name]
+        out[name] = {"status": rec["status"], **(e_job_check(j, rec, jobs, st) if rec["status"] == "done" else {})}
+    bad = [n for n, v in out.items() if v["status"] == "done" and not v["ok"]]
+    (d / "checks").mkdir(exist_ok=True)
+    p = d / "checks" / f"{time.strftime('%Y%m%d_%H%M%S')}.json"
+    with open(p, "x") as fp:
+        json.dump({"jobs": out, "bad": bad, "done": sum(v["status"] == "done" for v in out.values())}, fp, ensure_ascii=False, indent=1)
+    print(f"check：完成 {sum(v['status'] == 'done' for v in out.values())}/{len(out)}，核对不符 {bad} → {p}")
+    return out
+
+
+def e_repair(cli):
+    """repair：控制文件（jsonl）末尾破损时，保留原件（recovery/ 下，记 SHA-256），只去掉末尾的 NUL 与半行，核对之前的完整行逐字节不变，
+    在 recovery.jsonl 与 queue.jsonl 里记下恢复。中间有破损（坏行之后还有完整行）就拒绝；queue_state.json 不在这里修。"""
+    import hashlib
+    import time
+    d = Path(cli.dir)
+    if cli.file not in ("queue.jsonl", "resources.jsonl", "recovery.jsonl") or not cli.why:
+        raise SystemExit("repair 只处理 queue.jsonl / resources.jsonl / recovery.jsonl，要给 --why")
+    p = d / cli.file
+    raw = p.read_bytes()
+    keep, pos = 0, 0
+    for line in raw.split(b"\n")[:-1]:
+        try:
+            if b"\0" in line:
+                raise ValueError
+            json.loads(line)
+        except ValueError:
+            break
+        pos += len(line) + 1
+        keep += 1
+    rest = raw[pos:]
+    if not rest:
+        raise SystemExit(f"{cli.file} 没有破损")
+    if b"\n" in rest.rstrip(b"\0"):
+        raise SystemExit(f"{cli.file} 的破损不只在末尾（第 {keep + 1} 行之后还有完整行），不自动修，停下汇报")
+    (d / "recovery").mkdir(exist_ok=True)
+    bak = d / "recovery" / f"{cli.file}.{time.strftime('%Y%m%d_%H%M%S')}.orig"
+    with open(bak, "xb") as fp:
+        fp.write(raw)
+    e_atomic_write(p, raw[:pos].decode())
+    new = p.read_bytes()
+    assert new == raw[:pos] and bak.read_bytes() == raw
+    rec = {"t": time_now(), "file": cli.file, "why": cli.why, "orig_sha256": hashlib.sha256(raw).hexdigest(), "orig_bytes": len(raw),
+           "backup": rel(bak), "kept_lines": keep, "kept_bytes": pos, "kept_sha256": hashlib.sha256(new).hexdigest(),
+           "removed_bytes": len(rest), "removed_nul": rest.count(b"\0"), "removed_partial": rest.rstrip(b"\0").decode(errors="replace")[:200]}
+    e_append(d / "recovery.jsonl", rec)
+    e_append(d / "queue.jsonl", {"t": time_now(), "event": "repair", **{k: rec[k] for k in ("file", "why", "kept_lines", "removed_bytes")}})
+    print(f"repair：{cli.file} 保留 {keep} 行（{pos} 字节），去掉末尾 {len(rest)} 字节（NUL {rec['removed_nul']}）；原件 {rel(bak)}")
+
+
+def cmd_e(args):
+    if not args.dir and args.step in ("run", "check", "repair"):
+        raise SystemExit("e 的 run / check / repair 要给 --dir（作业目录，里面有 plan.json）")
+    fn = {"plan": e1_plan, "run": e_run, "check": e_check, "repair": e_repair}.get(args.step)
+    if fn is None:
+        raise SystemExit("e 要给 --step plan|run|check|repair")
+    return fn(args)
+
+
+# ---------------- E0：用旧模型、旧记录验证评估管线 ----------------
+E0_MODELS = {"eeft": ("runs/libero/names_aug_objaug_eeft/ep0100.pt", "target"),
+             "eeft_s1": ("runs/libero/names_aug_objaug_eeft_s1/ep0100.pt", "target"),
+             "names": ("runs/libero/names/ep0100.pt", "delta_abs")}
+E0D, E0_DRY = E0_DIR, False                                         # --outdir（暂存目录）时是试运行：回合数缩小
+E0_CONC = (1, 2, 4, 8, 16)                                          # 并发核对的档位（16 个作业正好分成整批；资源不够或增益不足时提前停）
+E0_CONC_RULE = {"gpu_peak_mib": 20 * 1024, "mem_avail_min_mib": 12 * 1024, "gain_min": 1.1}
+
+
+def e0_model(mid):
+    """旧模型（不是 T 的权重）：路径、文件哈希、EMA 摘要（读 checkpoint 的 ema 算，与 eval_libero.py --expect_ema 同一算法）。"""
+    import torch
+    path, rep = E0_MODELS[mid]
+    ck = torch.load(ROOT / path, map_location="cpu", weights_only=False)
+    return {"id": mid, "config": None, "seed": None, "ckpt": path, "sha256": t_sha_file(ROOT / path), "ema": t_weights_digest(ck["ema"]), "rep": rep}
+
+
+def e0_conc_jobs(models, root):
+    """并发核对的 16 个作业（每个 20 回合）：两个旧模型各 8 个，指令与条件仿照 E1 的组成。试运行：2 个作业、每个 3 回合。"""
+    if E0_DRY:
+        return [e_job(models["eeft"], 7, "insitu", 3, root), e_job(models["names"], 1, "real5", 3, root)]
+    jobs = []
+    for mid in ("eeft", "names"):
+        m = models[mid]
+        jobs += [e_job(m, k, "insitu", 20, root) for k in (0, 3, 6, 10, 1, 7, 2)]
+        jobs.append(e_job(m, 1, "real5", 20, root))
+    return jobs
+
+
+def e0_plan(cli):
+    """E0 的作业目录（都在 runs/demogen/e0/ 下，旧模型）：q（步 3 的 ①～⑤⑦）、conc_<n>（⑧）、fault（⑨）。"""
+    models = {mid: e0_model(mid) for mid in ("eeft", "names")}
+    q = E0D / "q"
+    ee, nm = models["eeft"], models["names"]
+    old = "runs/libero/names_aug_objaug_eeft/exp3c_i7_base/results.json"
+    jq = [e_job(ee, 7, "insitu", 100, q, tag="insitu_i7_ev", extra=("--compare_to", old)),          # ① ②
+          e_job(ee, 7, "insitu", 100, q, tag="insitu_i7_noev", events=False),                       # ②
+          e_job(ee, 7, "insitu", 100, q, tag="insitu_i7_ev_trace", trace=True),                     # ② ⑦
+          e_job(ee, 7, "insitu", 100, q, tag="insitu_i7_ev_trace_rep", trace=True),                 # ⑦
+          e_job(nm, 7, "insitu", 100, q, tag="insitu_i7_ev"),                                       # ③
+          e_job(ee, 7, "obs5", 100, q), e_job(ee, 7, "ref_obs5", 100, q),                           # ④
+          e_job(ee, 7, "obsdemo", 20, q), e_job(ee, 7, "ref_obsdemo", 20, q),                       # ④ 的 obs_demo 路径
+          e_job(ee, 2, "insitu", 20, q, tag="insitu_i2_ev"),
+          e_job(ee, 2, "irr5", 20, q, obj="akita_black_bowl_1"), e_job(ee, 2, "ref_irr5", 20, q, obj="akita_black_bowl_1"),   # ④ 的无关物体路径
+          e_job(nm, 1, "real5", 100, q), e_job(ee, 1, "real5", 100, q),                             # ⑤
+          e_job(ee, 1, "insitu", 100, q, tag="insitu_i1_ev")]                                       # ⑤ 的 R_paired 与分层（只描述）
+    if E0_DRY:                                                      # 试运行：每个作业 3 回合
+        for j in jq:
+            j.update(episodes=3, seeds=[j["seeds"][0], j["seeds"][0] + 2])
+            j["args"][j["args"].index("--episodes") + 1] = "3"
+    for j in jq:                                                    # q 里的参照依赖同目录的主测（作业名与 E1 相同的写法）
+        assert j["depends"] is None or j["depends"] in {x["name"] for x in jq}, j["name"]
+    plans = {"q": e_plan_new(q, jq, list(models.values()), 4, "E0 步 3 的 ①～⑤⑦（旧模型）")}
+    for n in (E0_CONC[:2] if E0_DRY else E0_CONC):
+        root = E0D / f"conc_{n}"
+        plans[f"conc_{n}"] = e_plan_new(root, e0_conc_jobs(models, root), list(models.values()), n, f"E0 ⑧：{n} 个进程并发")
+    fr = E0D / "fault"
+    jf = [e_job(ee, 7, "insitu", 30, fr, tag=f"{t}_i7") for t in ("ref", "f1", "f3", "f4")] + \
+         [e_job(nm, 1, "insitu", 30, fr, tag=f"{t}_i1") for t in ("ref", "f2")]
+    plans["fault"] = e_plan_new(fr, jf, list(models.values()), 2, "E0 ⑨：故障注入（自建的测试作业）")
+    for name, plan in plans.items():
+        p = e_plan_write(E0D / name, plan)
+        print(f"{name}：{plan['n_jobs']} 个作业、{plan['episodes_total']} 回合 → {rel(p)}")
+
+
+def e0_lists(cli):
+    """⑥ 无关物体清单：原训练集的 unmoved_objects(cfg, 2, 42) 去掉目标谓词里的物体，与 E1 的 7 对相同。→ e0/lists.json"""
+    from cerebel.config import Config
+    from cerebel.evaluation.diagnostics import unmoved_objects
+    from cerebel.evaluation.follow import goal_objects
+    from cerebel.envs.libero import instruction_specs
+    specs = instruction_specs()
+    table = unmoved_objects(Config(), 2, 42)
+    out = {"pairs": {}, "unmoved": {}, "goal_objects": {}}
+    for k in E_D5:
+        text = specs[k]["text"]
+        um = sorted(v["object"] for v in table[text].values())
+        go = sorted(goal_objects(specs[k]["goal"]))
+        irr = [o for o in um if o not in go]
+        out["unmoved"][k] = {v["object"]: v["max_disp"] for v in table[text].values()}
+        out["goal_objects"][k] = go
+        out["pairs"][k] = irr
+    out["e1_pairs"] = {k: list(v) for k, v in E_IRR.items()}
+    out["n_pairs"] = sum(len(v) for v in out["pairs"].values())
+    out["ok"] = out["n_pairs"] == 7 and all(sorted(out["pairs"][k]) == sorted(E_IRR[k]) for k in E_D5)
+    with open(E0D / "lists.json", "x") as fp:
+        json.dump(out, fp, ensure_ascii=False, indent=1)
+    print(json.dumps(out, ensure_ascii=False, indent=1))
+    if not out["ok"]:
+        raise SystemExit("无关物体清单与 E1 的 7 对不同")
+
+
+def e0_neg(cli):
+    """反例：身份核对不符（文件哈希、EMA 摘要）与 0.5 毫米参照的主测不配，eval_libero.py 都要拒绝运行。→ e0/neg.json"""
+    import subprocess
+    ee, nm = e0_model("eeft"), e0_model("names")
+    d = E0D / "neg"
+    d.mkdir(exist_ok=False)
+    main = E0D / "q" / "jobs" / "eeft" / "obs5_i7" / "results.json"
+    base = [sys.executable, "-u", "scripts/eval_libero.py", "--instr", "7", "--episodes", "2", "--videos", "0", "--control", "absolute"]
+    cases = {
+        "sha256": base + ["--ckpt", ee["ckpt"], "--expect_sha256", "0" * 64, "--out", rel(d / "sha256")],
+        "ema": base + ["--ckpt", ee["ckpt"], "--expect_sha256", ee["sha256"], "--expect_ema", "0" * 16, "--out", rel(d / "ema")],
+        "ref_other_model": base + ["--ckpt", nm["ckpt"], "--displace", "obs_ref", "--displace_object", "cream_cheese_1", "--displace_scale",
+                                   "0.0005", "--displace_from", rel(main), "--out", rel(d / "ref_other_model")],
+        "ref_other_object": base + ["--ckpt", ee["ckpt"], "--displace", "obs_ref", "--displace_object", "plate_1", "--displace_scale",
+                                    "0.0005", "--displace_from", rel(main), "--out", rel(d / "ref_other_object")],
+        "ref_no_full": base + ["--ckpt", ee["ckpt"], "--displace", "obs_ref", "--displace_object", "cream_cheese_1", "--displace_scale",
+                               "0.0005", "--displace_from", "runs/libero/names_aug_objaug_eeft/exp3c_i7_obsdemo/results.json",
+                               "--out", rel(d / "ref_no_full")]}
+    out = {}
+    for name, argv in cases.items():
+        r = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, env={**os.environ, "PYTHONNOUSERSITE": "1"})
+        last = (r.stdout + r.stderr).strip().splitlines()[-1:]
+        out[name] = {"returncode": r.returncode, "refused": r.returncode != 0 and not (d / name / "results.json").exists(), "last": last}
+        print(name, out[name])
+    out["ok"] = all(v["refused"] for v in out.values())
+    with open(E0D / "neg.json", "x") as fp:
+        json.dump(out, fp, ensure_ascii=False, indent=1)
+    if not out["ok"]:
+        raise SystemExit("有反例没有被拒绝")
+
+
+def e0_queue(d, *extra, check=True):
+    """在子进程里跑一次队列（输出追加到 <目录>/queue_run.out）。"""
+    import subprocess
+    with open(d / "queue_run.out", "a") as fp:
+        r = subprocess.run([sys.executable, "-u", "scripts/demogen.py", "e", "--step", "run", "--dir", rel(d), *extra], cwd=ROOT,
+                           stdout=fp, stderr=subprocess.STDOUT, env={**os.environ, "PYTHONNOUSERSITE": "1"})
+    if check and r.returncode:
+        raise SystemExit(f"{rel(d)} 的队列退出码 {r.returncode}")
+    return r.returncode
+
+
+def e0_conc(cli):
+    """⑧ 并发与吞吐：conc_1、conc_2、conc_4、… 依次跑同样的 16 个作业；下一档的资源（显存、MemAvailable）超限、
+    或合计吞吐不到上一档的 1.1 倍时不再加。结局逐回合的对照在 analyze 里做。"""
+    done = []
+    for n in (E0_CONC[:2] if E0_DRY else E0_CONC):
+        d = E0D / f"conc_{n}"
+        t0 = time_now()
+        e0_queue(d, "--jobs", str(n))
+        res = [json.loads(x) for x in open(d / "resources.jsonl")]
+        r = {"n": n, "seconds": time_now() - t0, "gpu_peak_mib": max(x.get("gpu_used_mib", 0) for x in res),
+             "mem_avail_min_mib": min(x["mem_avail_mib"] for x in res)}
+        done.append(r)
+        print(f"conc_{n}：{r['seconds']:.0f} 秒，显存峰值 {r['gpu_peak_mib']:.0f} MiB，MemAvailable 最低 {r['mem_avail_min_mib']:.0f} MiB", flush=True)
+        if r["gpu_peak_mib"] > E0_CONC_RULE["gpu_peak_mib"] or r["mem_avail_min_mib"] < E0_CONC_RULE["mem_avail_min_mib"]:
+            print("资源超限，不再加并发")
+            break
+        if len(done) >= 3 and done[-2]["seconds"] / r["seconds"] < E0_CONC_RULE["gain_min"]:
+            print("吞吐增益不到 1.1 倍，不再加并发")
+            break
+
+
+def e0_wait(pred, timeout, every=1.0):
+    import time
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        v = pred()
+        if v:
+            return v
+        time.sleep(every)
+    return None
+
+
+def e0_fault(cli):
+    """⑨ 中断（只对 fault/ 里自建的测试作业做故障注入）：
+    A 先跑完参照作业 ref_i7、ref_i1（不中断）；
+    B 队列在跑时杀掉 f1、f2 的进程组 → 队列记为 infra 并停下；不处理就重启 → 拒绝；--retry f1,f2（多组重跑）在 _retry1 整作业重跑；
+    C 杀掉队列、再杀掉 f3 的进程组（队列停止期间作业消失）→ 重启时 f3 记为状态未知、拒绝继续；不确认就 --retry → 拒绝；
+      --mark_infra f3（用户确认的原因）再 --retry f3；
+    D 杀掉队列、f4 的进程仍在 → 重启后接着等（attach），跑完照常核对；
+    E 给 queue.jsonl 末尾写半行与 NUL → run 拒绝；repair 保留原件、只去掉末尾、记录恢复 → run 能继续；
+    F 有 NUL、截断、缺行的产物不能算通过（在 q 的产物的副本上核，不动原件）。
+    结局的逐回合对照（重跑对参照）在 analyze 里做。→ e0/fault.json"""
+    import shutil
+    import signal
+    import subprocess
+    d = E0D / "fault"
+    state = lambda: json.load(open(d / "queue_state.json"))
+    env = {**os.environ, "PYTHONNOUSERSITE": "1"}
+    log = {}
+
+    def start(*extra):
+        fp = open(d / "queue_run.out", "a")
+        return subprocess.Popen([sys.executable, "-u", "scripts/demogen.py", "e", "--step", "run", "--dir", rel(d), *extra], cwd=ROOT,
+                                stdout=fp, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+
+    def running_for(name, sec):                                     # 作业已在跑 sec 秒（只看状态文件）
+        try:
+            r = state()["jobs"][name]
+        except (OSError, ValueError, KeyError):
+            return None
+        return r if r["status"] == "running" and time_now() - r["start"] > sec else None
+
+    st_of = lambda names: {n: {k: state()["jobs"][n].get(k) for k in ("status", "attempt")} | {"kind": (state()["jobs"][n].get("failed") or {}).get("kind")}
+                           for n in names}
+    # A：参照
+    log["A"] = {"rc": e0_queue(d, "--only", "eeft/ref_i7,names/ref_i1", check=False)}
+    log["A"].update(st_of(["eeft/ref_i7", "names/ref_i1"]))
+    # B：杀掉两个在跑的作业
+    two = ["eeft/f1_i7", "names/f2_i1"]
+    q = start("--only", ",".join(two))
+    rs = e0_wait(lambda: all(running_for(n, 40) for n in two) and [running_for(n, 40) for n in two], 300)
+    for r in rs:
+        os.killpg(r["pid"], signal.SIGKILL)
+    q.wait(timeout=300)
+    log["B_kill"] = {"queue_rc": q.returncode, "pids": [r["pid"] for r in rs], "after": st_of(two), "stop": state()["stop"]}
+    log["B_restart_without_retry_rc"] = e0_queue(d, "--only", ",".join(two), check=False)
+    log["B_retry_rc"] = e0_queue(d, "--only", ",".join(two), "--retry", ",".join(two), "--why",
+                                 "E0 故障注入：两个测试作业的进程组被 SIGKILL", check=False)
+    log["B_after_retry"] = st_of(two)
+    # C：队列停止期间作业消失
+    f3 = "eeft/f3_i7"
+    q = start("--only", f3)
+    r = e0_wait(lambda: running_for(f3, 40), 300)
+    os.killpg(q.pid, signal.SIGKILL)
+    q.wait()
+    os.killpg(r["pid"], signal.SIGKILL)
+    e0_wait(lambda: not t_alive(r["pid"]), 30)
+    log["C_restart_rc"] = e0_queue(d, "--only", f3, check=False)
+    log["C_after_restart"] = st_of([f3])
+    log["C_retry_without_mark_rc"] = e0_queue(d, "--only", f3, "--retry", f3, "--why", "未经确认的重跑（应被拒绝）", check=False)
+    log["C_mark_and_retry_rc"] = e0_queue(d, "--only", f3, "--mark_infra", f3, "--retry", f3, "--why",
+                                          "E0 故障注入：队列被杀后测试作业的进程组也被 SIGKILL（用户确认的原因）", check=False)
+    log["C_after"] = st_of([f3])
+    # D：队列被杀、作业仍在 → 接着等
+    f4 = "eeft/f4_i7"
+    q = start("--only", f4)
+    r = e0_wait(lambda: running_for(f4, 5), 120)
+    os.killpg(q.pid, signal.SIGKILL)
+    q.wait()
+    log["D_alive_before_restart"] = t_alive(r["pid"])
+    log["D_rc"] = e0_queue(d, "--only", f4, check=False)
+    ev = [json.loads(x) for x in open(d / "queue.jsonl")]
+    log["D_attached"] = any(e["event"] == "attach" and e.get("name") == f4 for e in ev)
+    log["D_after"] = st_of([f4])
+    # E：控制文件末尾破损
+    good = (d / "queue.jsonl").read_bytes()
+    with open(d / "queue.jsonl", "ab") as fp:
+        fp.write(b'{"t": 1, "event": "half' + b"\0" * 300)
+    broken = (d / "queue.jsonl").read_bytes()
+    log["E_run_with_broken_rc"] = e0_queue(d, check=False)
+    r = subprocess.run([sys.executable, "-u", "scripts/demogen.py", "e", "--step", "repair", "--dir", rel(d), "--file", "queue.jsonl",
+                        "--why", "E0 故障注入：末尾写入半行与 300 字节 NUL"], cwd=ROOT, capture_output=True, text=True, env=env)
+    rec = [json.loads(x) for x in open(d / "recovery.jsonl")][-1]
+    repaired = (d / "queue.jsonl").read_bytes()
+    log["E_repair"] = {"rc": r.returncode, "out": r.stdout.strip()[-300:], "record": rec,
+                       "prefix_bytewise": repaired[:len(good)] == good, "backup_is_broken_original": (ROOT / rec["backup"]).read_bytes() == broken,
+                       "only_repair_event_added": repaired[len(good):].count(b"\n") == 1 and b'"repair"' in repaired[len(good):]}
+    log["E_run_after_repair_rc"] = e0_queue(d, check=False)
+    # F：产物的副本：有 NUL、截断、缺行都不能算通过
+    qd = E0D / "q"
+    qplan = json.load(open(qd / "plan.json"))
+    qjobs = {j["name"]: j for j in qplan["jobs"]}
+    qst = e_state_load(qd, qplan)
+    src_job = qjobs["eeft/insitu_i7_ev_trace"]
+    src = ROOT / e_out(src_job, qst["jobs"][src_job["name"]])
+    cdir = E0D / "fault_copies"
+    cdir.mkdir(exist_ok=False)
+    cases = {}
+    for case in ("clean", "results_nul", "results_truncated", "log_nul", "trace_nul", "trace_missing_line", "trace_half_line"):
+        cd = cdir / case
+        shutil.copytree(src, cd)
+        for suf in (".log", ".trace"):
+            shutil.copy(str(src) + suf, str(cd) + suf)
+        rp, lp, tp = cd / "results.json", Path(str(cd) + ".log"), Path(str(cd) + ".trace")
+        if case == "results_nul":
+            rp.write_bytes(rp.read_bytes() + b"\0" * 64)
+        elif case == "results_truncated":
+            rp.write_bytes(rp.read_bytes()[:-200])
+        elif case == "log_nul":
+            lp.write_bytes(lp.read_bytes() + b"\0" * 64)
+        elif case == "trace_nul":
+            tp.write_bytes(tp.read_bytes() + b"\0" * 64)
+        elif case == "trace_missing_line":
+            lines = tp.read_bytes().split(b"\n")
+            mid = len(lines) // 2                                   # 删掉中间的一行
+            tp.write_bytes(b"\n".join(lines[:mid] + lines[mid + 1:]))
+        elif case == "trace_half_line":
+            tp.write_bytes(tp.read_bytes()[:-10])
+        c = e_job_check(dict(src_job, out=rel(cd)), {"attempt": 0}, qjobs, qst)
+        cases[case] = {"ok": c["ok"], "failed": c["failed"]}
+    log["F"] = cases
+    with open(E0D / "fault.json", "x") as fp:
+        json.dump(log, fp, ensure_ascii=False, indent=1, default=float)
+    print(json.dumps(log, ensure_ascii=False, indent=1, default=float)[:6000])
+
+
+E0_EP_KEYS = ("success", "steps", "achieved", "unavailable", "goal_true_at_start", "seed", "start", "fixtures")   # eval_libero.py 的 EPISODE_KEYS
+
+
+def e0_load(d, name):
+    """E0 某个作业目录里的作业 → (job, results.json, {回合种子: 回合}, 跳过的回合 {种子: 记录})。"""
+    from cerebel.evaluation.follow import load_run
+    plan = json.load(open(d / "plan.json"))
+    jobs = {j["name"]: j for j in plan["jobs"]}
+    st = e_state_load(d, plan)
+    j = jobs[name]
+    rec = st["jobs"][name]
+    assert rec["status"] == "done", (name, rec["status"])
+    path = ROOT / e_out(j, rec) / "results.json"
+    rep = json.load(open(path))
+    res, eps = load_run(path)
+    return j, rep, eps, {e["seed"]: e for e in res.get("skipped_episodes", [])}
+
+
+def e0_old(path):
+    from cerebel.evaluation.follow import load_run
+    rep = json.load(open(ROOT / path))
+    res, eps = load_run(ROOT / path)
+    return rep, eps, {e["seed"]: e for e in res.get("skipped_episodes", [])}
+
+
+def e0_same(a, b, events=True, seeds=None):
+    """逐回合对照（同回合种子）：EPISODE_KEYS 都相同；events=True 时事件记录也逐位相同。"""
+    seeds = sorted(set(a) & set(b)) if seeds is None else seeds
+    diff = [s for s in seeds if any(a[s].get(k) != b[s].get(k) for k in E0_EP_KEYS) or (events and a[s].get("events") != b[s].get("events"))]
+    return {"n": len(seeds), "same": len(seeds) - len(diff), "differ": diff[:20], "only_a": sorted(set(a) - set(b))[:20],
+            "only_b": sorted(set(b) - set(a))[:20], "ok": not diff and set(a) == set(b)}
+
+
+def e0_analyze(cli):
+    """E0 的报告：步 1 清单摘要、默认路径回归、步 3 的 ①～⑨ → e0/results.json、report.md（只描述；停下点逐项标出）。"""
+    import subprocess
+    from cerebel.evaluation import d5 as D
+    from cerebel.evaluation import follow as F
+    q = E0D / "q"
+    R, stops = {}, []
+    # 步 1：E1 清单（试运行不核）
+    p1 = json.load(open(E1_DIR / "plan.json")) if not E0_DRY else {"n_jobs": 0, "episodes_total": 0, "counts": {}, "run_version": None, "models": []}
+    R["manifest"] = {"n_jobs": p1["n_jobs"], "episodes_total": p1["episodes_total"], "counts": p1["counts"], "run_version": p1["run_version"],
+                     "models": [{k: m[k] for k in ("id", "t_dir", "ckpt", "sha256", "ema", "rep", "exists", "bytes")} for m in p1["models"]],
+                     "ok": p1["episodes_total"] == E_PLANNED and p1["n_jobs"] == 774 and all(m["exists"] for m in p1["models"])}
+    # 默认路径回归：改代码前后同样的命令（pre / post），results.json 去掉输出路径后逐字节相同、逐步摘要逐步相同
+    reg = {"exp3c_report_same": None}
+    pre, post = E0D / "pre", E0D / "post"
+    for t in (sorted(pre.glob("*.trace")) if not E0_DRY else []):
+        name = t.stem
+        a, b = json.load(open(pre / name / "results.json")), json.load(open(post / name / "results.json"))
+        for x in (a, b):
+            x["eval_args"].pop("out")
+        same_json = json.dumps(a, ensure_ascii=False, indent=1) == json.dumps(b, ensure_ascii=False, indent=1)
+        r = subprocess.run([sys.executable, "scripts/refactor/trace_diff.py", str(t), str(post / t.name)], cwd=ROOT, capture_output=True, text=True)
+        reg[name] = {"results_same": same_json, "trace_same": r.returncode == 0, "trace_msg": r.stdout.strip().splitlines()[-1]}
+    if not E0_DRY:
+        reg["exp3c_report_same"] = (pre / "exp3c_report.txt").read_bytes() == (post / "exp3c_report.txt").read_bytes()
+    R["regression"] = reg
+    if not E0_DRY and (not all(v["results_same"] and v["trace_same"] for k, v in reg.items() if isinstance(v, dict)) or not reg["exp3c_report_same"]):
+        stops.append("默认路径回归不逐位相同")
+    # ① 旧 3c 复跑
+    _, rep1, r1, _ = e0_load(q, "eeft/insitu_i7_ev")
+    _, old1, _ = e0_old("runs/libero/names_aug_objaug_eeft/exp3c_i7_base/results.json")
+    R["1_rerun_3c"] = {"compare_to": rep1["compare"], "with_events": e0_same(r1, old1)}
+    if not (R["1_rerun_3c"]["with_events"]["ok"] and rep1["compare"]["same"] == rep1["compare"]["n"] == 100):
+        stops.append("① 旧 3c 复跑不逐回合相同")
+    # ② 开关不影响结局
+    _, _, r2, _ = e0_load(q, "eeft/insitu_i7_noev")
+    _, _, r3, _ = e0_load(q, "eeft/insitu_i7_ev_trace")
+    R["2_switches"] = {"events_off_vs_on": e0_same(r1, r2, events=False), "trace_on_vs_off": e0_same(r1, r3)}
+    if not all(v["ok"] for v in R["2_switches"].values()):
+        stops.append("② 开关改变了结局")
+    # ③ 适配器（只报告）
+    _, _, ra, _ = e0_load(q, "names/insitu_i7_ev")
+    _, od, _ = e0_old("runs/libero/names/exp3c_i7_base/results.json")
+    seeds = sorted(ra)
+    both = [s for s in seeds if ra[s]["success"] and od[s]["success"]]
+    tc = np.array([ra[s]["target_check"]["max_pos"] for s in seeds]) * 1000
+    to = np.degrees(np.array([ra[s]["target_check"]["max_ori"] for s in seeds]))
+    dsteps = np.array([ra[s]["steps"] - od[s]["steps"] for s in both])
+    R["3_adapter"] = {"n": len(seeds), "success_abs": sum(ra[s]["success"] for s in seeds), "success_delta": sum(od[s]["success"] for s in seeds),
+                      "agree": sum(ra[s]["success"] == od[s]["success"] for s in seeds), "both_success": len(both),
+                      "only_abs": sum(ra[s]["success"] and not od[s]["success"] for s in seeds),
+                      "only_delta": sum(od[s]["success"] and not ra[s]["success"] for s in seeds),
+                      "same_steps": int((dsteps == 0).sum()), "steps_diff_both_success": {"median": float(np.median(dsteps)), "mean_abs": float(np.abs(dsteps).mean()),
+                                                                                         "max_abs": int(np.abs(dsteps).max())},
+                      "target_check_pos_mm": {"median": float(np.median(tc)), "p95": float(np.percentile(tc, 95)), "max": float(tc.max())},
+                      "target_check_ori_deg": {"median": float(np.median(to)), "p95": float(np.percentile(to, 95)), "max": float(to.max())}}
+    R["3_adapter"]["p_mcnemar"] = F.mcnemar_exact(R["3_adapter"]["only_abs"], R["3_adapter"]["only_delta"])
+    # ④ 同方向 0.5 毫米
+    four = {}
+    for main, ref, base_name in (("eeft/obs5_i7", "eeft/ref_obs5_i7", "eeft/insitu_i7_ev"), ("eeft/obsdemo_i7", "eeft/ref_obsdemo_i7", "eeft/insitu_i7_ev"),
+                                 ("eeft/irr5_i2_akita_black_bowl_1", "eeft/ref_irr5_i2_akita_black_bowl_1", "eeft/insitu_i2_ev")):
+        jm, repm, m, msk = e0_load(q, main)
+        jr, repr_, r, rsk = e0_load(q, ref)
+        dirc = F.ref_direction(m, r)
+        missing_ok = sorted(rsk) == sorted(msk) and all(rsk[s]["displace"]["why"] == "main_skipped" for s in rsk)
+        _, _, base, _ = e0_load(q, base_name)
+        rows_m, dm = F.pair_rows(base, m, jm["k"], repm["per_instruction"][0]["goal"], rep="target")
+        rows_r, dr = F.pair_rows(base, r, jr["k"], repr_["per_instruction"][0]["goal"], rep="target")
+        four[main] = {"direction": dirc, "main_skipped": sorted(msk), "ref_missing": sorted(rsk), "missing_consistent": missing_ok,
+                      "ok": dirc["same"] == dirc["n"] == len(m) and not dirc["missing_main"] and not dirc["extra"] and missing_ok,
+                      "main": F.response_summary(rows_m), "ref": F.response_summary(rows_r),
+                      "main_missing": dm["missing"], "ref_missing_pairs": dr["missing"],
+                      "main_G_mean": float(np.mean([x["G_cmd"] for x in rows_m])) if rows_m else None,
+                      "main_S_mean": float(np.mean([x["S_cmd"] for x in rows_m])) if rows_m else None,
+                      "fallback": sum(not e["displace"].get("in_range", True) for e in m.values()) if jm["displace"] == "obs_demo" else None}
+    R["4_ref_direction"] = four
+    if not all(v["ok"] for v in four.values()):
+        stops.append("④ 0.5 毫米参照的方向不一致")
+    # ⑤ 真实挪动
+    _, _, xn, xns = e0_load(q, "names/real5_i1")
+    _, _, xe, xes = e0_load(q, "eeft/real5_i1")
+    keys = ("ok", "offset", "tries", "attempts", "actual", "start_pos_full", "settled_pos_full")
+    diff = [s for s in sorted(set(xn) | set(xe)) if s not in xn or s not in xe or any(xn[s]["displace"].get(k) != xe[s]["displace"].get(k) for k in keys)]
+    skip_same = sorted(xns) == sorted(xes) and all(xns[s]["displace"] == xes[s]["displace"] for s in xns)
+    _, oldr, oldsk = e0_old("runs/libero/names/exp3_i1_real/results.json")
+    vs_old = {"skipped_same": sorted(oldsk) == sorted(xns), "offset_same": sum(s in oldr and oldr[s]["displace"]["offset"] == xn[s]["displace"]["offset"] for s in xn),
+              "tries_same": sum(s in oldr and oldr[s]["displace"]["tries"] == xn[s]["displace"]["tries"] for s in xn), "n": len(xn),
+              "old_retried": sum(e["displace"]["tries"] > 1 for e in oldr.values()), "old_valid": len(oldr), "old_skipped": len(oldsk)}
+    sup = json.load(open(OUT / "g1" / "support.json"))
+    U, O = D.support_points(sup, 1, "union"), D.support_points(sup, 1, "original")
+    strat = []
+    for s, e in sorted(xe.items()):
+        dsp = e["displace"]
+        a = np.array(dsp["settled_pos_full"]) - np.array(dsp["start_pos_full"])
+        strat.append({"seed": s, "sector": D.sector(a[:2]), "d_sup_union": D.d_sup(dsp["settled_pos_full"][:2], U),
+                      "d_sup_original": D.d_sup(dsp["settled_pos_full"][:2], O), "actual_mm": float(1000 * np.hypot(a[0], a[1]))})
+    _, _, b1, _ = e0_load(q, "eeft/insitu_i1_ev")
+    cell = D.r_paired_cell(b1, xe)
+    by_sector, by_dsup = {}, {}
+    for row in strat:
+        s = row["seed"]
+        for key, tab in ((row["sector"], by_sector), (min(int(row["d_sup_union"] * 100), 3), by_dsup)):
+            t = tab.setdefault(key, [0, 0])
+            if b1[s]["success"]:
+                t[1] += 1
+                t[0] += bool(xe[s]["success"])
+    R["5_real"] = {"n_valid": len(xe), "n_skipped": len(xes), "retried": sum(e["displace"]["tries"] > 1 for e in xe.values()),
+                   "cross_model_differ": diff[:20], "cross_model_skipped_same": skip_same, "ok": not diff and skip_same, "vs_old_delta_env": vs_old,
+                   "r_paired_eeft": {k: (float(v) if isinstance(v, D.Fraction) else v) for k, v in cell.items()},
+                   "by_sector": {k: by_sector[k] for k in sorted(by_sector)}, "by_d_sup_cm": {k: by_dsup[k] for k in sorted(by_dsup)},
+                   "d_sup_union_mm": {"median": float(1000 * np.median([x["d_sup_union"] for x in strat])), "max": float(1000 * max(x["d_sup_union"] for x in strat))},
+                   "d_sup_original_mm": {"median": float(1000 * np.median([x["d_sup_original"] for x in strat])), "max": float(1000 * max(x["d_sup_original"] for x in strat))},
+                   "actual_mm": {"min": min(x["actual_mm"] for x in strat), "max": max(x["actual_mm"] for x in strat)}}
+    if not R["5_real"]["ok"]:
+        stops.append("⑤ 挪动向量跨模型不同")
+    # ⑥ 无关物体清单
+    R["6_lists"] = json.load(open(E0D / "lists.json"))
+    # ⑦ 零扰动
+    _, _, r4, _ = e0_load(q, "eeft/insitu_i7_ev_trace_rep")
+    t3, t4 = (ROOT / (e0_load(q, n)[0]["out"] + ".trace") for n in ("eeft/insitu_i7_ev_trace", "eeft/insitu_i7_ev_trace_rep"))
+    r = subprocess.run([sys.executable, "scripts/refactor/trace_diff.py", str(t3), str(t4)], cwd=ROOT, capture_output=True, text=True)
+    R["7_zero"] = {"episodes": e0_same(r3, r4), "trace_diff_rc": r.returncode, "trace_diff": r.stdout.strip().splitlines()[-1],
+                   "determinism": {k: v for k, v in F.determinism(r3, r4).items() if k != "differing"}}
+    if not (R["7_zero"]["episodes"]["ok"] and r.returncode == 0):
+        stops.append("⑦ 零扰动摘要不同")
+    # ⑧ 并发与吞吐
+    conc, ref_eps = {}, {}
+    for n in E0_CONC:
+        d = E0D / f"conc_{n}"
+        if not (d / "queue_state.json").exists():
+            continue
+        plan = json.load(open(d / "plan.json"))
+        evs = [json.loads(x) for x in open(d / "queue.jsonl")]
+        res = [json.loads(x) for x in open(d / "resources.jsonl")]
+        t0 = min(e["t"] for e in evs if e["event"] == "launch")
+        t1 = max(e["t"] for e in evs if e["event"] == "exit")
+        same, eps_tot, steps_tot = [], 0, 0
+        for j in plan["jobs"]:
+            _, _, eps, _ = e0_load(d, j["name"])
+            eps_tot += len(eps)
+            steps_tot += sum(e["steps"] for e in eps.values())
+            if n == E0_CONC[0]:
+                ref_eps[j["name"]] = eps
+            same.append(e0_same(ref_eps[j["name"]], eps)["ok"])
+        during = [x for x in res if t0 <= x["t"] <= t1]
+        apps = [sum(v for v in x.get("gpu_apps", {}).values()) for x in during]
+        conc[n] = {"jobs": len(plan["jobs"]), "episodes": eps_tot, "steps": steps_tot, "wall_s": t1 - t0, "episodes_per_h": eps_tot / (t1 - t0) * 3600,
+                   "steps_per_s": steps_tot / (t1 - t0), "outcomes_same_as_conc1": all(same),
+                   "gpu_peak_mib": max((x.get("gpu_used_mib", 0) for x in during), default=None), "gpu_apps_peak_mib": max(apps, default=None),
+                   "gpu_util_mean": float(np.mean([x["gpu_util"] for x in during if "gpu_util" in x])) if during else None,
+                   "mem_avail_min_mib": min((x["mem_avail_mib"] for x in during), default=None),
+                   "cpu_percent_mean": float(np.mean([x["cpu_percent"] for x in during if "cpu_percent" in x])) if during else None,
+                   "cpu_percent_max": max((x.get("cpu_percent", 0) for x in during), default=None),
+                   "load1_max": max((x["load1"] for x in during), default=None), "samples": len(during)}
+    base = conc[E0_CONC[0]]["steps_per_s"]
+    for v in conc.values():
+        v["speedup"] = v["steps_per_s"] / base
+    R["8_concurrency"] = conc
+    if not all(v["outcomes_same_as_conc1"] for v in conc.values()):
+        stops.append("⑧ 结局随并发改变")
+    # ⑨ 中断
+    fr = E0D / "fault"
+    fj = json.load(open(E0D / "fault.json"))
+    pairs = {"eeft/f1_i7": "eeft/ref_i7", "names/f2_i1": "names/ref_i1", "eeft/f3_i7": "eeft/ref_i7", "eeft/f4_i7": "eeft/ref_i7"}
+    rer = {}
+    for a, b in pairs.items():
+        ja, _, ea, _ = e0_load(fr, a)
+        _, _, eb, _ = e0_load(fr, b)
+        rer[a] = dict(e0_same(eb, ea, events=False), out=e_out(ja, e_state_load(fr, json.load(open(fr / "plan.json")))["jobs"][a]))
+    R["9_fault"] = {"steps": fj, "reruns_vs_reference": rer}
+    flow_ok = (fj["B_kill"]["after"]["eeft/f1_i7"]["kind"] == "infra" and fj["B_restart_without_retry_rc"] != 0 and fj["B_retry_rc"] == 0
+               and fj["C_after_restart"]["eeft/f3_i7"]["status"] == "unknown" and fj["C_retry_without_mark_rc"] != 0 and fj["C_mark_and_retry_rc"] == 0
+               and fj["D_attached"] and fj["D_rc"] == 0 and fj["E_run_with_broken_rc"] != 0 and fj["E_repair"]["rc"] == 0
+               and fj["E_repair"]["prefix_bytewise"] and fj["E_repair"]["backup_is_broken_original"] and fj["E_run_after_repair_rc"] == 0
+               and fj["F"]["clean"]["ok"] and not any(v["ok"] for k, v in fj["F"].items() if k != "clean"))
+    R["9_fault"]["flow_ok"] = flow_ok
+    if not all(v["ok"] for v in rer.values()):
+        stops.append("⑨ 重跑结局不同")
+    if not flow_ok:
+        stops.append("⑨ 队列的故障处理与预期不同")
+    R["neg"] = json.load(open(E0D / "neg.json"))
+    if not R["neg"]["ok"]:
+        stops.append("反例没有被拒绝")
+    R["stops"] = stops
+    with open(E0D / "results.json", "x") as fp:
+        json.dump(R, fp, ensure_ascii=False, indent=1, default=float)
+    print(json.dumps({k: (v if k in ("stops",) else "…") for k, v in R.items()}, ensure_ascii=False))
+    print("停下点：", stops or "无")
+
+
+def cmd_e0(args):
+    global E0D, E0_DRY
+    if args.outdir:
+        E0D, E0_DRY = Path(args.outdir).resolve(), True
+        assert e_dry(E0D), "--outdir 只用于仓库外的暂存目录（试运行）"
+    fn = {"manifest": e1_plan, "lists": e0_lists, "plan": e0_plan, "neg": e0_neg, "conc": e0_conc, "fault": e0_fault,
+          "analyze": e0_analyze}.get(args.step)
+    if fn is None:
+        raise SystemExit("e0 要给 --step manifest|lists|plan|neg|conc|fault|analyze")
+    return fn(args)
+
+
 def cmd_g1(args):
     step = args.step
     if step == "requests":
@@ -10942,7 +12025,7 @@ def cmd_p25(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4", "p4b", "g1", "g2a", "g2b", "g0c", "g2d", "g2f", "g2o", "g3a", "g3b", "t"))
+    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4", "p4b", "g1", "g2a", "g2b", "g0c", "g2d", "g2f", "g2o", "g3a", "g3b", "t", "e", "e0"))
     ap.add_argument("--force", action="store_true")                 # 覆盖已有报告（只在核对代码时用）
     ap.add_argument("--group", default=None)                        # p25：A / B / C / D
     ap.add_argument("--report", action="store_true")                # p25 / p26：合并、出报告
@@ -10969,14 +12052,19 @@ def main():
     ap.add_argument("--write", action="store_true")                 # g2f / g2o：写出变体文件、回读、报告                  # g2a：建立输出目录（已存在时拒绝）
     ap.add_argument("--tasks", default=None)                        # g2o --legacy：只处理这些任务（逗号分隔；暂存目录里的冒烟用）
     ap.add_argument("--run", default=None)                          # t --step gate：核这个目录（反例测试）；t --step check：组名
-    ap.add_argument("--retry", default=None)                        # t --step run：基础设施故障的组在 <组名>_retry1 从头重跑一次
+    ap.add_argument("--retry", default=None)                        # t / e --step run：基础设施故障的组（e：作业，逗号分隔）在 <名>_retry1 从头重跑一次
     ap.add_argument("--why", default="")                            # t --step run --retry：故障原因与排除办法
     ap.add_argument("--dry_steps", type=int, default=0)             # t --step plan：试运行（只用于 --outdir 暂存目录）的 --max_steps
     ap.add_argument("--dry_groups", default=None)                   # t --step plan：试运行的组（逗号分隔，如 C4_s0,C1_s0）
     ap.add_argument("--tag", default="")                            # g1 --step regression / regression_merge：输出文件名的后缀（默认无）
+    ap.add_argument("--dir", default=None)                          # e --step run / check / repair：作业目录（里面有 plan.json）
+    ap.add_argument("--jobs", type=int, default=0)                  # e --step run：并发数（默认用 plan 的 jobs_max）
+    ap.add_argument("--only", default=None)                         # e --step run：只派发这些作业（逗号分隔）
+    ap.add_argument("--mark_infra", default=None)                   # e --step run：状态未知的作业按用户确认的原因（--why）记为 infra（逗号分隔）
+    ap.add_argument("--file", default=None)                         # e --step repair：控制文件名
     args = ap.parse_args()
     {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25, "p26": cmd_p26, "p26b": cmd_p26b, "p26c": cmd_p26c, "p4": cmd_p4,
-     "p4b": cmd_p4b, "g1": cmd_g1, "g2a": cmd_g2a, "g2b": cmd_g2b, "g0c": cmd_g0c, "g2d": cmd_g2d, "g2f": cmd_g2f, "g2o": cmd_g2o, "g3a": cmd_g3a, "g3b": cmd_g3b, "t": cmd_t}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
+     "p4b": cmd_p4b, "g1": cmd_g1, "g2a": cmd_g2a, "g2b": cmd_g2b, "g0c": cmd_g0c, "g2d": cmd_g2d, "g2f": cmd_g2f, "g2o": cmd_g2o, "g3a": cmd_g3a, "g3b": cmd_g3b, "t": cmd_t, "e": cmd_e, "e0": cmd_e0}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
 
 
 if __name__ == "__main__":

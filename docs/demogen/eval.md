@@ -156,3 +156,73 @@ E0 不执行 E1。
   与 E1 的环境相同；旧 names 在增量模式下的 exp3_i1_real 只作对照。
 - E0 的记录在 `runs/demogen/e0/`；E1 的清单写到 `runs/demogen/e1/plan.json`（只有元数据，E0 不在 e1/ 下产生任何评估结果）。
 EOF
+### E0 实现时定下的细节（工具提交时写定，跑步 3 之前）
+
+**工具**
+- eval_libero.py 的新选项（默认关，关着时 results.json 逐字节不变）：`--record_full`、`--displace obs_ref --displace_from`、
+  `--expect_sha256`、`--expect_ema`，说明见 [环境评估](../eval.md)"评估用的新选项"。
+- follow：`representation`、`pair_rows(rep=)`、缺配原因、重号报错、`ref_direction`；有 `offset_full` 时用它。
+- `cerebel.evaluation.d5`：D5 四级判定与非劣。点估计、R_paired 与自助法下界都用分数精确算：
+  下界按 numpy.percentile 的默认线性插值，在分数上精确求；恰在边界上的点估计算达标，恰等于 −界限的下界不算严格大于。
+- `scripts/demogen.py e --step plan | run | check | repair`（E1 也用）与 `e0 --step manifest | lists | plan | neg | conc | fault | analyze`。
+
+**评估队列的规则**
+- 派发：按 plan 的顺序；参照作业等它的主测完成后才派；派发前核 checkpoint 文件的 SHA-256。
+  每个作业都带 `--expect_sha256`、`--expect_ema`；输出目录已存在就拒绝。
+- 作业完成的核对（全部满足才记为完成）：
+  - 日志与 results.json 没有 NUL；results.json 能解析，只有这一条指令；
+  - 回合种子恰为计划的范围：跑了的加上记为跳过 / 缺失的，不重也不缺；
+  - 命令参数与身份核对相符；
+  - 按条件核记录齐全：事件、全精度偏移、落稳位置、参照方向字段、跳过的原因、增量模型的 target_check；
+  - 开了逐步摘要的作业：摘要没有 NUL、以换行结尾、每行格式正确；原位作业另核每个回合恰好一行 reset，step 行数等于该回合的步数。
+- 失败的种类：
+  - infra：进程被信号杀掉，或进程不在而产物不完整、经用户确认；
+  - check：退出码 0 但产物核对不符；
+  - error：其他非零退出，如报错、身份不符被拒；
+  - identity：派发前文件哈希不符；
+  - exists：输出已存在。
+  任何失败都停止派发，在跑的作业跑完后停下。
+- 重启：
+  - 进程仍在（PID 与启动时刻都相符）就接着等；
+  - 进程不在、产物完整且核对通过，记为完成；
+  - 产物不完整，记为状态未知并拒绝继续。要用户确认原因后用 `--mark_infra <作业> --why` 记为 infra，再 `--retry <作业,…> --why`
+    （一次可以给多个）在 `<目录>_retry1` 整作业从头重跑一次，原目录保留。
+- 控制文件：
+  - queue_state.json 原子写（临时文件、fsync、rename、目录 fsync）；queue.jsonl、recovery.jsonl 逐行追加并 fsync。
+  - run 开始时任一控制文件有 NUL、半行或不能解析就拒绝。
+  - `repair` 只处理末尾的 NUL 与半行：原件存到 recovery/，记 SHA-256；之前的完整行逐字节核对不变；在 recovery.jsonl 与 queue.jsonl 记下恢复。
+    破损不只在末尾就拒绝。
+- 运行版本：src、scripts、tests、environment.yml 相对 plan 的提交没有改动，也没有未跟踪的文件；文档可以改。
+
+**E0 的作业**（都在 `runs/demogen/e0/`，旧模型 names_aug_objaug_eeft 记为 eeft、names；都在绝对模式下）
+- q（4 个并发）：
+  - eeft #7 原位 100 回合，有三份：记事件并 `--compare_to` 旧 3c 基线、不记事件、记事件并开逐步摘要；另有一份完全相同的复跑；
+  - names #7 原位 100（③）；
+  - eeft #7 目标 obs 5 厘米 100 及其参照 100（④）；
+  - eeft #7 obs_demo 20 及其参照 20；eeft #2 原位 20、无关物体（碗）obs 5 厘米 20 及其参照 20；
+  - names、eeft 的 #1 真实挪动各 100（⑤）；eeft #1 原位 100，供 R_paired 与分层的管线演示，只描述。
+- conc_1、conc_2、conc_4、conc_8、conc_16（⑧）：同样的 16 个作业，每个 20 回合。
+  - 两个模型各 8 个：原位 #0、#3、#6、#10、#1、#7、#2，加 #1 真实挪动；
+  - 依次加并发，资源超限（整卡显存 > 20 GiB 或 MemAvailable < 12 GiB）或合计吞吐不到上一档的 1.1 倍（至少跑到 4）就不再加。
+- fault（⑨，自建的测试作业，30 回合）：按 `e0 --step fault` 的 A～F 顺序注入故障：
+  - 杀掉两个在跑的作业，再一次重跑两个；
+  - 杀掉队列再杀作业，记为状态未知、确认后重跑；
+  - 杀掉队列、作业仍在，接着等；
+  - 控制文件末尾写半行与 NUL，repair；
+  - 在副本上做 NUL、截断与缺行的产物。
+- neg：五个应被 eval_libero.py 拒绝的反例：文件哈希不符、EMA 摘要不符、参照的主测是别的模型、参照的主测是别的物体、主测没有全精度偏移。
+
+**步 3 的判据细节**
+- ①：与旧 exp3c_i7_base 逐回合比较 eval_libero.py 的 EPISODE_KEYS 与事件记录，100/100 相同；`--compare_to` 也是 100/100。
+- ②：不记事件对记事件，EPISODE_KEYS 相同；开逐步摘要对不开，EPISODE_KEYS 与事件都相同。
+- ④：每个参照回合的单位方向、主测偏移与参照偏移逐位相同（`follow.ref_direction`）；参照的缺失恰为主测跳过的回合。
+- ⑤：两个模型逐回合核挪动记录的 ok、offset、tries、attempts、actual、start_pos_full、settled_pos_full 与跳过记录，要求逐位相同。
+  与旧 names 在增量模式下的 exp3_i1_real 只作描述。
+- ⑦：两次运行的 EPISODE_KEYS 与事件相同，trace_diff.py 全部相同。
+- ⑧：每档每个作业逐回合的 EPISODE_KEYS 与事件都等于 conc_1。
+- ⑨：重跑（含接着等完的作业）与不中断的参照作业逐回合的 EPISODE_KEYS 相同；队列的每一步反应如上。
+- 默认路径：pre 与 post 的 results.json 去掉输出路径后逐字节相同，逐步摘要相同，exp3c 报告逐字相同。
+
+**E1 的并发数与耗时估计**
+- 并发数取满足三条的最大一档：结局与 conc_1 相同、资源在限内、吞吐比上一档至少高 1.1 倍。
+- 耗时 = E1 的总步数估计 ÷ 该档的合计步数吞吐。总步数用 E0 里各类回合的平均步数外推，只作估计。

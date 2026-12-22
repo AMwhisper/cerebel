@@ -190,5 +190,83 @@ def test_real_exp3c_point_estimates():
     assert math.isclose(F.retention(*F.model_rows_3c(root, "names_s1")[1][7][:2])["p_mcnemar"], 0.0524, abs_tol=5e-4)
 
 
+
+# ---------------- E1 起：按表示分流与合成反例（漏配、重号、零分母、未闭合、方向不一致） ----------------
+def test_representation_routing():
+    """绝对目标不算增量公式与 G_inc；增量经适配器报 target_check、不算公式；不给 rep 时与以前相同（公式照算）。"""
+    rep = lambda space, control: F.representation({"train_args": ({"action_space": space} if space else {}),
+                                                   "eval_args": {"control": control}})
+    assert (rep("eef_target", "absolute"), rep("eef_delta", "absolute"), rep(None, "delta"), rep(None, "absolute")) == \
+        ("target", "delta_abs", "delta", "delta_abs")
+    with pytest.raises(AssertionError):
+        rep("eef_target", "delta")
+    # 绝对目标策略：动作的前 3 维是目标位置（这里 0.6 米），套增量公式会得到几十毫米的假残差
+    base = {1: ep(1, 0, True, goal_xy=(0.1, 0.1), ctrl_xy=(0.03, 0.12), act_xy=(0.6, 0.1))}
+    pert = {1: ep(1, 0, True, goal_xy=(0.11, 0.1), ctrl_xy=(0.03, 0.12), act_xy=(0.61, 0.1), displace=demo_offset(0.02, 0))}
+    _, old = F.pair_rows(base, pert, 7, GOAL)
+    assert old["formula"] > 0.01                                        # 以前的做法：假残差
+    (r,), d = F.pair_rows(base, pert, 7, GOAL, rep="target")
+    assert d["formula"] is None and math.isnan(r["G_inc"]) and r["G_cmd"] == pytest.approx(0.5)
+    for e, mp in ((base[1], 0.002), (pert[1], 0.004)):
+        e["target_check"] = {"max_pos": mp, "max_ori": mp / 10, "steps": 60}
+    (r,), d = F.pair_rows(base, pert, 7, GOAL, rep="delta_abs")
+    assert d["formula"] is None and d["target_check"] == {"max_pos": 0.004, "max_ori": 0.0004, "episodes": 2}
+    assert not math.isnan(r["G_inc"])
+    del pert[1]["target_check"]
+    with pytest.raises(ValueError, match="target_check"):
+        F.pair_rows(base, pert, 7, GOAL, rep="delta_abs")
+
+
+def test_negative_missing_pair_and_duplicate_seed(tmp_path):
+    """漏配（扰动回合的种子不在基线里）与重号（同一文件里回合种子重复）直接报错。"""
+    base = {1: ep(1, 0, True, goal_xy=(0, 0), ctrl_xy=(0, 0))}
+    pert = {2: ep(2, 1, True, goal_xy=(0, 0), ctrl_xy=(0, 0), displace=demo_offset(0.02, 0))}
+    with pytest.raises(ValueError, match="漏配"):
+        F.pair_rows(base, pert, 7, GOAL)
+    with pytest.raises(ValueError, match="漏配"):
+        F.retention(base, pert)
+    import json
+    rep = {"per_instruction": [{"index": 7, "episodes": [base[1], dict(base[1], success=False)]}]}
+    path = tmp_path / "results.json"
+    path.write_text(json.dumps(rep))
+    with pytest.raises(ValueError, match="重号"):
+        F.load_run(path)
+
+
+def test_negative_zero_offset_and_unclosed_reasons():
+    """零分母（观测偏移为 0）与未闭合的配对不进 rows，按原因逐种子记进 diag["missing"]。"""
+    base = {s: ep(s, s, True, goal_xy=(0, 0), ctrl_xy=(0, 0)) for s in range(4)}
+    pert = {s: ep(s, s, True, goal_xy=(0.01, 0), ctrl_xy=(0, 0), displace=demo_offset(0.02, 0)) for s in range(4)}
+    pert[1]["displace"] = demo_offset(0.0, 0.0)
+    base[2]["events"]["t_c"] = None
+    pert[3]["events"]["t_c"] = None
+    rows, d = F.pair_rows(base, pert, 7, GOAL)
+    assert [r["seed"] for r in rows] == [0]
+    assert d["missing"] == {"zero_offset": [1], "unclosed_base": [2], "unclosed_pert": [3]}
+    pert[0]["displace"] = dict(demo_offset(0.02, 0), offset_full=[0.0200000001, 0.0, 0.0])   # 有全精度记录时用它
+    assert F.displacement(pert[0])[0].tolist() == [0.0200000001, 0.0]
+
+
+def test_negative_ref_direction():
+    """0.5 毫米参照的方向：与主测同一回合全精度偏移的单位方向逐位相同才算一致；不一致、主测缺的回合分别列出。"""
+    from cerebel.evaluation.diagnostics import ref_offset
+    main = {}
+    for s, th in enumerate((0.3, 1.7, 2.9, 4.4)):
+        off = [0.05 * math.cos(th), 0.05 * math.sin(th), 0.0]
+        main[s] = {"displace": {"offset_full": off}}
+    ref = {}
+    for s in (0, 1, 2):
+        off, u = ref_offset(main[s]["displace"]["offset_full"], 0.0005)
+        ref[s] = {"displace": {"offset_full": off, "unit": u, "main_offset_full": main[s]["displace"]["offset_full"], "scale": 0.0005}}
+    r = F.ref_direction(main, ref)
+    assert (r["n"], r["same"], r["differing"], r["missing_main"], r["extra"]) == (3, 3, [], [], [3])
+    ref[1]["displace"]["unit"] = [ref[1]["displace"]["unit"][0] + 1e-16, ref[1]["displace"]["unit"][1]]   # 方向差一点
+    ref[9] = ref[0]                                                     # 主测没有的回合
+    r = F.ref_direction(main, ref)
+    assert r["same"] == 2 and r["differing"] == [1] and r["missing_main"] == [9]
+    assert ref_offset([0.0, 0.0, 0.0], 0.0005) == (None, None)        # 零偏移拿不到方向
+    off, u = ref_offset([0.03, -0.04, 0.0], 0.0005)
+    assert u == pytest.approx([0.6, -0.8], abs=1e-15) and off == [0.0005 * u[0], 0.0005 * u[1], 0.0]
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))

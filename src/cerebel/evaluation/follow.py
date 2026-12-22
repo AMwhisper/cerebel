@@ -23,6 +23,16 @@
 无关物体每次只扰动一个，而且不能是任务依赖的物体（目标谓词里出现的物体）：否则报错。
 汇总：每条指令内对回合取均值 / 中位，再对指令等权平均。95% 区间用配对聚类自助法：簇 = (指令, 初始状态)，
 每条指令内对初始状态有放回重抽；同一次重抽在要比较的模型、种子之间共用（配对）。区间只反映回合抽样，不含训练种子间的差异。
+
+按表示分流（示教生成 v2 的 E1 起；pair_rows 的 rep，不给时与以前完全相同，实验 3c 的报告不变）：
+  delta      增量策略、增量模式环境：算增量公式 eef_ctrl + 0.05·clip(a) 与 goal_pos 的残差、G_inc
+  delta_abs  增量策略经适配器在绝对模式环境里跑：不算增量公式（适配器按 State 的末端换算，公式不是恒等式），
+             改报适配器的 target_check（目标误差，eval_libero.py 的 TargetCheck）；G_inc 照算
+  target     末端目标位姿策略（绝对模式）：动作就是目标，不算增量公式与 G_inc（旧 eeft 的 #7 曾因此出现 64.7 毫米的假残差）
+representation(results.json) 按 train_args.action_space 与 eval_args.control 给出。
+缺配原因（pair_rows 的 diag["missing"]，逐回合种子）：unclosed_base / unclosed_pert（没有闭合事件）、zero_offset（观测偏移为 0，
+G 的分母为零）；扰动回合的种子不在基线里（漏配）与同一文件里回合种子重复（重号）直接报错。
+0.5 毫米参照的方向核对见 ref_direction：参照回合的单位方向必须与主测同一回合实际观测偏移的单位方向逐位相同。
 """
 import argparse
 import json
@@ -44,13 +54,29 @@ _INIT = re.compile(r"init_states\[(\d+)\]$")
 # 读取与配对
 # ======================================================================
 def load_run(path, index=None):
-    """results.json → (这条指令的 per_instruction 记录, {回合种子: 回合})。index：指令编号；None 时文件里必须只有一条指令。"""
+    """results.json → (这条指令的 per_instruction 记录, {回合种子: 回合})。index：指令编号；None 时文件里必须只有一条指令。
+    同一条指令里回合种子重复（重号）就报错，不静默覆盖。"""
     pi = json.load(open(path))["per_instruction"]
     pl = pi if isinstance(pi, list) else list(pi.values())
     if index is not None:
         pl = [x for x in pl if x.get("index") == index]
     assert len(pl) == 1, f"{path}：找到 {len(pl)} 条指令记录（index={index}）"
-    return pl[0], {e["seed"]: e for e in pl[0]["episodes"]}
+    eps = {}
+    for e in pl[0]["episodes"]:
+        if e["seed"] in eps:
+            raise ValueError(f"{path}：回合种子 {e['seed']} 重复（重号）")
+        eps[e["seed"]] = e
+    return pl[0], eps
+
+
+def representation(report):
+    """results.json（已读入的字典）→ 表示分流的 rep：delta / delta_abs / target（见模块说明）。"""
+    space = (report.get("train_args") or {}).get("action_space", "eef_delta")
+    control = report["eval_args"].get("control", "delta")
+    if space == "eef_target":
+        assert control == "absolute", "末端目标位姿策略只能在绝对模式下评估"
+        return "target"
+    return "delta_abs" if control == "absolute" else "delta"
 
 
 def cluster_key(ep):
@@ -74,9 +100,9 @@ def displacement(ep):
 
     eval_libero.py 的 displace 有两种记法：obs_demo 是 DemoPointOffset 的摘要（offset 3 维、按 0.01 毫米舍入，物体在 objects）；
     obs、real 是 choose_displacement 的结果（offset 3 维、完整精度，物体在 object；real 时观测如实，偏移就是真实挪动）。
-    一次只扰动一个物体。"""
+    有全精度记录 offset_full（--record_full，obs_ref 总有）时用它。一次只扰动一个物体。"""
     d = ep["displace"]
-    off = np.array(d["offset"])
+    off = np.array(d.get("offset_full", d["offset"]))
     obj = d.get("object") or d["objects"]
     if isinstance(obj, list):
         assert len(obj) == 1, "一次只能扰动一个物体"
@@ -84,15 +110,25 @@ def displacement(ep):
     return off[:2], obj
 
 
-def pair_rows(base, pert, k, goal=None):
+def pair_rows(base, pert, k, goal=None, rep=None):
     """一个模型、一条指令（编号 k）：逐配对回合的位置响应与诊断量 → (rows, diag)。
 
-    base / pert：{回合种子: 回合}（load_run 的第二项）。rows 只含两边都闭合过夹爪的配对；diag 是全部配对的诊断量
-    （成功、未闭合、提前接触 = 夹爪先碰到物体后下闭合命令、增量公式与 goal_pos 的最大差、事件后一步的 OSC 跟踪误差）。
-    goal：目标谓词（per_instruction 的 goal）；给了就检查被扰动的无关物体不是任务依赖的物体。"""
+    base / pert：{回合种子: 回合}（load_run 的第二项）。rows 只含两边都闭合过夹爪、观测偏移不为零的配对；diag 是全部配对的诊断量
+    （成功、未闭合、提前接触 = 夹爪先碰到物体后下闭合命令、增量公式与 goal_pos 的最大差、事件后一步的 OSC 跟踪误差），
+    以及缺配原因 missing（{原因: [回合种子]}）。
+    goal：目标谓词（per_instruction 的 goal）；给了就检查被扰动的无关物体不是任务依赖的物体。
+    rep：表示分流（见模块说明）；None = 以前的做法（都算增量公式与 G_inc）。"""
+    assert rep in (None, "delta", "delta_abs", "target"), rep
     seeds = valid_seeds(pert)
-    assert set(seeds) <= set(base), "扰动回合的种子不在基线里"
-    rows, diag = [], dict(n=0, unclosed_b=0, unclosed_p=0, early_b=0, early_p=0, succ_b=0, succ_p=0, formula=0.0, track=[])
+    lost = sorted(set(seeds) - set(base))
+    if lost:
+        raise ValueError(f"扰动回合的种子不在基线里（漏配）：{lost[:10]}")
+    formula = rep in (None, "delta")
+    rows, diag = [], dict(n=0, unclosed_b=0, unclosed_p=0, early_b=0, early_p=0, succ_b=0, succ_p=0, formula=0.0 if formula else None,
+                          track=[], missing={})
+    if rep == "delta_abs":
+        diag["target_check"] = {"max_pos": 0.0, "max_ori": 0.0, "episodes": 0}
+    miss = lambda why, seed: diag["missing"].setdefault(why, []).append(seed)
     for seed in seeds:
         b, p = base[seed], pert[seed]
         diag["n"] += 1
@@ -105,17 +141,32 @@ def pair_rows(base, pert, k, goal=None):
             if e["t_contact"] is not None and (e["t_c"] is None or e["t_contact"] < e["t_c"]):
                 diag["early_" + tag] += 1
             if e["t_c"] is not None:
-                a = np.clip(np.array(e["action"][:3]), -1, 1)
-                diag["formula"] = max(diag["formula"],
-                                      float(np.abs(np.array(e["eef_ctrl"]) + STEP * a - np.array(e["goal_pos"])).max()))
+                if formula:
+                    a = np.clip(np.array(e["action"][:3]), -1, 1)
+                    diag["formula"] = max(diag["formula"],
+                                          float(np.abs(np.array(e["eef_ctrl"]) + STEP * a - np.array(e["goal_pos"])).max()))
                 diag["track"].append(float(np.linalg.norm(np.array(e["eef_ctrl_next"])[:2] - np.array(e["goal_pos"])[:2])))
+        if rep == "delta_abs":
+            for e in (b, p):
+                tc = e.get("target_check")
+                if tc is None:
+                    raise ValueError(f"回合 {seed}：增量策略在绝对模式下没有 target_check")
+                t = diag["target_check"]
+                t.update(max_pos=max(t["max_pos"], tc["max_pos"]), max_ori=max(t["max_ori"], tc["max_ori"]), episodes=t["episodes"] + 1)
         if eb["t_c"] is None or ep["t_c"] is None:
+            if eb["t_c"] is None:
+                miss("unclosed_base", seed)
+            if ep["t_c"] is None:
+                miss("unclosed_pert", seed)
             continue
         do, obj = displacement(p)
         kind = "rel" if obj == ep["object"] else "irr"
         if kind == "irr" and goal is not None and obj in goal_objects(goal):
             raise ValueError(f"无关物体扰动不能用任务依赖的物体：{obj} 在目标谓词 {goal} 里")
         n2 = float(do @ do)
+        if not n2 > 0:                                              # 零分母：观测偏移为 0，G 无定义
+            miss("zero_offset", seed)
+            continue
         x = lambda e, key: np.array(e[key][:2])
         u = lambda e: STEP * np.clip(np.array(e["action"][:2]), -1, 1)
         dp = x(ep, "eef_ctrl") - x(eb, "eef_ctrl")
@@ -124,7 +175,8 @@ def pair_rows(base, pert, k, goal=None):
         du = u(ep) - u(eb)
         perp = dp - (dp @ do) / n2 * do
         rows.append(dict(seed=seed, cluster=(k, cluster_key(b)), kind=kind, object=obj,
-                         G_exec=dp @ do / n2, G_cmd=dg @ do / n2, G_inc=du @ do / n2, G_exec_obs=dpo @ do / n2,
+                         G_exec=dp @ do / n2, G_cmd=dg @ do / n2, G_inc=du @ do / n2 if rep != "target" else float("nan"),
+                         G_exec_obs=dpo @ do / n2,
                          e_perp=float(np.linalg.norm(perp)),
                          E_cmd=float(np.linalg.norm(dg - do) / np.sqrt(n2)), E_exec=float(np.linalg.norm(dp - do) / np.sqrt(n2)),
                          S_cmd=float(np.linalg.norm(dg) / np.sqrt(n2)), dp_cmd=float(np.linalg.norm(dg)),
@@ -175,7 +227,10 @@ def paired_binary(a, b, seeds):
 def retention(base, pert):
     """保持率（定义见模块说明）：pert 的有效回合与 base 同种子配对。lost / gained = 基线成功而扰动失败 / 反过来。"""
     seeds = valid_seeds(pert)
-    assert seeds and set(seeds) <= set(base), "扰动回合的种子不在基线里"
+    assert seeds, "没有有效的扰动回合"
+    lost = sorted(set(seeds) - set(base))
+    if lost:
+        raise ValueError(f"扰动回合的种子不在基线里（漏配）：{lost[:10]}")
     nb = sum(bool(base[s]["success"]) for s in seeds)
     np_ = sum(bool(pert[s]["success"]) for s in seeds)
     n11 = sum(bool(base[s]["success"]) and bool(pert[s]["success"]) for s in seeds)
@@ -195,6 +250,30 @@ def determinism(a, b):
     differing = [s for s in seeds if not same(s) or (s in ev and not same_ev(s))]
     return dict(n=len(seeds), same_outcome_steps=sum(map(same, seeds)), n_events=len(ev), same_events=sum(map(same_ev, ev)),
                 differing=differing, only_a=sorted(set(a) - set(b)), only_b=sorted(set(b) - set(a)))
+
+
+def ref_direction(main, ref):
+    """0.5 毫米参照的方向核对（eval_libero.py --displace obs_ref）：main / ref = {回合种子: 回合}。
+
+    参照回合记下的单位方向 unit 必须与主测同一回合实际观测偏移（offset_full，全精度）重算出的单位方向逐位相同，
+    参照偏移 offset_full 必须等于 scale × unit；主测里没有的回合（挪动无效未跑）在参照里应记为缺失。
+    → {n, same, differing（方向或大小不一致的种子）, missing_main（参照有、主测没有）, extra（主测有、参照没跑也没记缺失）}。"""
+    same, differing, missing_main = 0, [], []
+    for seed, e in sorted(ref.items()):
+        m = main.get(seed)
+        if m is None:
+            missing_main.append(seed)
+            continue
+        v = np.asarray(m["displace"]["offset_full"], dtype=np.float64)[:2]
+        u = v / float(np.hypot(v[0], v[1]))
+        d = e["displace"]
+        sc = d["scale"]
+        ok = (d["unit"] == [float(u[0]), float(u[1])] and d["main_offset_full"] == m["displace"]["offset_full"]
+              and d["offset_full"] == [float(sc * u[0]), float(sc * u[1]), 0.0])
+        same += ok
+        if not ok:
+            differing.append(seed)
+    return dict(n=len(ref), same=same, differing=differing, missing_main=missing_main, extra=sorted(set(main) - set(ref)))
 
 
 def response_summary(rows):

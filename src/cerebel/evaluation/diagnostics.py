@@ -179,7 +179,7 @@ DISPLACE_Z_TOL = 0.01                                               # 落稳前�
 
 
 def choose_displacement(scene, start, seed, fixtures, obj, scale, goal, rng, tries=DISPLACE_TRIES, settle=DISPLACE_SETTLE,
-                        reset_settle=None):
+                        reset_settle=None, full=False):
     """为一个回合选一个有效的水平偏移，并把物体真实挪过去。
 
     每次尝试：scene.reset(start, seed, fixtures, settle=reset_settle)（与不挪时完全相同的起点；None = 场景的 settle_steps）
@@ -191,6 +191,7 @@ def choose_displacement(scene, start, seed, fixtures, obj, scale, goal, rng, tri
     返回 (说明, 状态)：有效时状态是挪动并落稳之后的真实状态（场景停在这里），无效时为 None。
     说明 {"ok", "offset"（选中的偏移，米）, "tries"（用了几次）, "attempts"（每次的偏移与无效原因）,
           "actual"（落稳后物体相对挪动前的实际位移，米）}。
+    full（默认关）：有效时另记挪动前与落稳后物体的位置（世界系，全精度）start_pos_full、settled_pos_full。
     """
     i = OBJECTS.index(obj)
     attempts = []
@@ -217,9 +218,23 @@ def choose_displacement(scene, start, seed, fixtures, obj, scale, goal, rng, tri
                 why = "goal_true"
         attempts.append({"offset": np.round(off, 5).tolist(), "invalid": why})
         if why is None:
-            return {"ok": True, "offset": off.tolist(), "tries": len(attempts), "attempts": attempts,
-                    "actual": np.round(np.array(state["obj_pos"][i]) - p0, 5).tolist()}, state
+            out = {"ok": True, "offset": off.tolist(), "tries": len(attempts), "attempts": attempts,
+                   "actual": np.round(np.array(state["obj_pos"][i]) - p0, 5).tolist()}
+            if full:
+                out.update(start_pos_full=p0.tolist(), settled_pos_full=np.array(state["obj_pos"][i], dtype=np.float64).tolist())
+            return out, state
     return {"ok": False, "offset": None, "tries": len(attempts), "attempts": attempts, "actual": None}, None
+
+
+def ref_offset(main_offset, scale):
+    """0.5 毫米参照（eval_libero.py --displace obs_ref）：主测实际观测偏移的水平单位方向 × scale → (偏移 [x, y, 0], 单位方向 [x, y])。
+    主测偏移的水平长度为 0 时返回 (None, None)（拿不到方向，记为缺失）。全精度 float64，不舍入。"""
+    v = np.asarray(main_offset, dtype=np.float64)[:2]
+    n = float(np.hypot(v[0], v[1]))
+    if not n > 0:
+        return None, None
+    u = v / n
+    return [float(scale * u[0]), float(scale * u[1]), 0.0], [float(u[0]), float(u[1])]
 
 
 # ======================================================================

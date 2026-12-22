@@ -88,3 +88,14 @@ python -u scripts/eval_libero.py --ckpt ... --instr 3,4                         
   零扰动检查 = 同样的命令不加扰动再跑一次。这几种跑法用 2 回合的短运行走通过（只核对管线，不是实验结果）。
 - 偏移的记录精度：`--displace obs / real` 是完整精度；`obs_demo` 按 0.01 毫米舍入（2~3 厘米时相对误差 < 0.04%）。
 
+**评估用的新选项**（示教生成 v2 的 E0 加，默认关；关着时输出逐字节不变，results.json 的 eval_args 也不出现这些键）
+- `--record_full`：挪动的全精度记录。obs / obs_demo 记实际观测偏移 `offset_full`；real 记挪动前与落稳后物体的位置 `start_pos_full`、`settled_pos_full`。
+- `--displace obs_ref --displace_from <主测 results.json> --displace_scale 0.0005`：0.5 毫米参照。逐回合取主测同一回合种子的 `offset_full`
+  的水平单位方向，乘 0.5 毫米，只改观测，不重新抽方向。主测没有这个回合或偏移为零时记为缺失（skipped_episodes 的 why）。
+  主测必须是同一 checkpoint、同一 --seed、同一控制模式、同一物体、带 --record_full，否则拒绝运行。
+- `--expect_sha256`、`--expect_ema`：载入前核 checkpoint 文件的 SHA-256，载入后核 EMA 权重摘要（`policies.loading.weights_digest`，
+  与 train_libero.py 同一算法），不符就拒绝。结果里记 `identity`。
+- follow 的 `pair_rows(..., rep=)` 按表示分流：`delta`（增量模式）算增量公式残差与 G_inc；`delta_abs`（增量策略经适配器在绝对模式下）
+  不算公式、改报 target_check；`target`（末端目标位姿）不算公式与 G_inc。不给 rep 时与以前相同（实验 3c 的报告逐字不变）。
+  缺配原因记在 diag["missing"]；漏配、重号直接报错；`ref_direction` 核 0.5 毫米参照的方向。
+

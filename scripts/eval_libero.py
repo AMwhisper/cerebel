@@ -24,6 +24,14 @@
            两种模式同一回合方向相同）：obs 只改观测位置，real 真实挪动并落稳、观测如实（evaluation.diagnostics.choose_displacement）；
            obs_demo：观测里的水平位置换成训练示教里该物体的另一个初始位置（离真实位置 2~3 厘米，DemoPointOffset）。
            有扰动时每个回合另记第一次下"闭合夹爪"命令时的末端位置与物体的真实 / 观测位置（first_close）。
+           --displace obs_ref --displace_from <主测 results.json>：0.5 毫米参照（示教生成 v2 的 E1）。逐回合读入主测同一回合种子的
+           实际观测偏移（全精度 offset_full），取它的水平单位方向、乘 --displace_scale，只改观测；不重新抽方向。
+           主测没有这个回合（挪动无效、未跑）或偏移为零时，该回合记为缺失（skipped_episodes），不跑。
+评估用的记录与核对（默认关；关着时输出与以前逐字节相同，results.json 的 eval_args 也不出现这些键）：
+           --record_full：挪动的全精度记录（obs / obs_demo：实际观测偏移 offset_full；real：挪动前与落稳后的位置
+           start_pos_full、settled_pos_full）。
+           --expect_sha256 / --expect_ema：载入前核 checkpoint 文件的 SHA-256，载入后核 EMA 权重的摘要
+           （cerebel.policies.loading.weights_digest，与 train_libero.py 的摘要同一算法），不符就拒绝运行。
 
 输出：每条指令的成功率 ± 标准误 √(p(1-p)/n)、成功回合的平均步数、混淆矩阵；
 结果存成 JSON（默认在 checkpoint 旁边的 eval_<名字>_n<回合数>_s<种子>/results.json），视频在同一目录的 videos/ 下。
@@ -35,11 +43,12 @@ import torch                                                        # 策略推�
 from cerebel.config import ROOT                                     # 路径
 from cerebel.data.libero_goal import load_segments, split_by_demo
 from cerebel.envs.libero.specs import COMPOSITE_TASK, SPLIT_INSTRUCTIONS
-from cerebel.policies.loading import load_policy, policy_action_spec   # 按 checkpoint 重建策略、载入 EMA 权重；策略的动作空间
+from cerebel.policies.loading import load_policy, policy_action_spec, weights_digest   # 重建策略、载入 EMA 权重；动作空间；权重摘要
+from cerebel.provenance import sha256_file                          # --expect_sha256
 from cerebel.envs.libero import OBJECTS, LiberoGoalScene, instruction_specs  # 场景、物体顺序、指令表
 from cerebel.evaluation.diagnostics import (DEMO_DIST, DISPLACE_TRIES, NOISE_KINDS, NOISE_SALT,  # 诊断（默认关）
                                             DemoPointOffset, ObsPerturbation, choose_displacement,
-                                            demo_start_positions)
+                                            demo_start_positions, ref_offset)
 from cerebel.obs.libero_goal import ObsHistory                      # 观测历史（与训练数据同一条路径）
 from cerebel.control import LIBERO_OSC_ACTIONS, ControlAdapter      # 策略动作 → 环境控制命令
 from cerebel.actions import exp_so3, rot_angle                     # 绝对模式下核对目标（TargetCheck）
@@ -84,6 +93,47 @@ def compare_runs(results, ref_path):
                 out["same"] += 1
             else:
                 out["differs"].append([res["index"], e["episode"]])
+    return out
+
+
+NEW_DEFAULTS = {"record_full": False, "displace_from": None, "expect_sha256": None, "expect_ema": None}   # 评估用的新选项与默认值
+
+
+def eval_args_record(args):
+    """results.json 里的 eval_args：新选项只在改过默认值时记下，默认路径的输出与以前逐字节相同。"""
+    return {k: v for k, v in vars(args).items() if not (k in NEW_DEFAULTS and v == NEW_DEFAULTS[k])}
+
+
+def load_ref_main(path, args, todo):
+    """--displace obs_ref 的主测：{指令编号: {回合种子: 实际观测偏移（全精度，3 维）或缺失原因}}。
+    主测必须是同一个 checkpoint、同一个 --seed、同一种控制模式、同一个被挪物体，且是只改观测的条件（obs / obs_demo / obs_ref），
+    并带 --record_full 的 offset_full。同一条指令里回合种子重复就拒绝。"""
+    rep = json.load(open(path))
+    ea = rep["eval_args"]
+    want = {"ckpt": os.path.abspath(args.ckpt), "seed": args.seed, "control": args.control, "displace_object": args.displace_object}
+    got = {"ckpt": rep["ckpt"], "seed": ea["seed"], "control": ea["control"], "displace_object": ea["displace_object"]}
+    if want != got or ea.get("displace") not in ("obs", "obs_demo", "obs_ref"):
+        raise SystemExit(f"--displace_from 的主测与本次不配：主测 {got}、displace={ea.get('displace')}；本次 {want}")
+    out = {}
+    for res in rep["per_instruction"]:
+        if res["index"] not in todo:
+            continue
+        m = {}
+        for e in res["episodes"]:
+            if e["seed"] in m:
+                raise SystemExit(f"--displace_from：指令 #{res['index']} 的回合种子 {e['seed']} 重复")
+            off = e["displace"].get("offset_full")
+            if off is None:
+                raise SystemExit(f"--displace_from：回合 {e['seed']} 没有全精度偏移 offset_full（主测要加 --record_full）")
+            m[e["seed"]] = off
+        for e in res.get("skipped_episodes", []):
+            if e["seed"] in m:
+                raise SystemExit(f"--displace_from：指令 #{res['index']} 的回合种子 {e['seed']} 既跑了又记为未跑")
+            m[e["seed"]] = "main_skipped"
+        out[res["index"]] = m
+    missing = [k for k in todo if k not in out]
+    if missing:
+        raise SystemExit(f"--displace_from 里没有指令 {missing}")
     return out
 
 
@@ -237,13 +287,30 @@ def main():
     ap.add_argument("--noise_objects", default=",".join(OBJECTS))   # offset / bias / yawflip 作用的物体，逗号分隔
     ap.add_argument("--noise_prob", type=float, default=0.1)        # yawflip：每帧跳变的概率
     # 诊断（默认关）：被操作物体挪一个固定的水平偏移（每回合方向随机），obs = 只改观测位置，real = 真实挪动、观测如实
-    ap.add_argument("--displace", default=None, choices=("obs", "real", "obs_demo"))   # obs_demo：观测换成示教里的另一个初始位置
+    ap.add_argument("--displace", default=None, choices=("obs", "real", "obs_demo", "obs_ref"))   # obs_demo：观测换成示教里的另一个初始位置
     ap.add_argument("--displace_object", default=None)              # 被挪的物体（OBJECTS 里的名字）
     ap.add_argument("--displace_scale", type=float, default=0.05)   # 偏移大小（米）
+    ap.add_argument("--displace_from", default=None)                # obs_ref：主测的 results.json（逐回合取实际观测偏移的单位方向）
+    # 评估用的记录与核对（默认关）
+    ap.add_argument("--record_full", action="store_true")           # 挪动的全精度记录（offset_full；real：start_pos_full、settled_pos_full）
+    ap.add_argument("--expect_sha256", default=None)                # 载入前核 checkpoint 文件的 SHA-256
+    ap.add_argument("--expect_ema", default=None)                   # 载入后核 EMA 权重的摘要（weights_digest，16 位）
     args = ap.parse_args()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+    identity = None
+    if args.expect_sha256:                                          # 身份核对：载入前核文件哈希
+        sha = sha256_file(args.ckpt)
+        if sha != args.expect_sha256:
+            raise SystemExit(f"checkpoint 文件的 SHA-256 不符：{sha}，应为 {args.expect_sha256}")
+        identity = {"sha256": sha}
+    assert (args.displace == "obs_ref") == bool(args.displace_from), "--displace obs_ref 与 --displace_from 要一起用"
     policy, a, cfg, ck = load_policy(args.ckpt, dev)
+    if args.expect_ema:                                             # 身份核对：载入后的 EMA 权重摘要
+        ema = weights_digest(policy.state_dict())
+        if ema != args.expect_ema:
+            raise SystemExit(f"载入后的 EMA 摘要不符：{ema}，应为 {args.expect_ema}")
+        identity = dict(identity or {}, ema=ema)
     policy_spec = policy_action_spec(a)                             # 旧 checkpoint 没有记录：OSC_POSE 的增量动作
     if policy_spec.kind == "eef_target" and args.control != "absolute":
         raise SystemExit("这个 checkpoint 输出末端目标位姿，要在绝对模式下评估：--control absolute")
@@ -275,6 +342,7 @@ def main():
     demo_points = {}                                                # obs_demo：每条指令训练示教里被操作物体的初始位置
     if args.displace == "obs_demo":
         demo_points = {k: demo_start_positions(cfg, a.n_val_demos, a.split_seed, texts[k], args.displace_object) for k in todo}
+    ref_main = load_ref_main(args.displace_from, args, todo) if args.displace == "obs_ref" else {}
     results, scene, scene_tid = [], None, None
     for k in todo:
         spec, t0 = specs[k], time.time()
@@ -302,10 +370,22 @@ def main():
             start_state, moved = None, None
             if args.displace == "obs_demo":                        # 示教范围内只改观测：第一帧时选点（见 DemoPointOffset）
                 perturb = DemoPointOffset(args.displace_object, demo_points[k], np.random.default_rng([NOISE_SALT, seed]))
+            elif args.displace == "obs_ref":                        # 0.5 毫米参照：主测同一回合的方向，只改观测
+                main = ref_main[k].get(seed, "main_missing")
+                off, unit = (None, None) if isinstance(main, str) else ref_offset(main, args.displace_scale)
+                if off is None:                                     # 拿不到同方向：记为缺失，不跑
+                    why = main if isinstance(main, str) else "main_zero_offset"
+                    skipped.append({"episode": ep, "seed": seed, "start": start_desc,
+                                    "displace": {"ok": False, "why": why, "mode": "obs_ref", "object": args.displace_object}})
+                    continue
+                moved = {"ok": True, "offset": off, "offset_full": off, "unit": unit, "main_offset_full": main,
+                         "scale": args.displace_scale}
+                perturb = ObsPerturbation("offset", args.displace_scale, [args.displace_object], None, offset=[off])
             elif args.displace:                                     # 选方向（与真实挪动同一个随机数种子 → 同一个方向）
                 moved, start_state = choose_displacement(scene, start, seed, fixtures, args.displace_object,
                                                          args.displace_scale, spec["goal"],
-                                                         np.random.default_rng([NOISE_SALT, seed]))
+                                                         np.random.default_rng([NOISE_SALT, seed]),
+                                                         full=args.record_full and args.displace == "real")
                 if not moved["ok"]:                                 # 几个方向都无效：不跑这个回合，单独记下
                     skipped.append({"episode": ep, "seed": seed, "start": start_desc, "displace": moved})
                     continue
@@ -321,8 +401,12 @@ def main():
                 r["obs_noise"] = perturb.summary()
             if args.displace == "obs_demo":
                 r["displace"] = dict(perturb.summary(), mode=args.displace)
+                if args.record_full:                                # 实际观测偏移的全精度值（summary 按 0.01 毫米舍入）
+                    r["displace"]["offset_full"] = perturb.offset.tolist()
             if moved is not None:
                 r["displace"] = dict(moved, mode=args.displace, object=args.displace_object)
+                if args.record_full and args.displace == "obs":
+                    r["displace"]["offset_full"] = list(moved["offset"])
             if rec is not None:
                 r["video"] = str(rec.save(os.path.join(out, "videos", f"{k:02d}_{slug}_ep{ep:02d}_"
                                                                      f"{'succ' if r['success'] else 'fail'}.mp4")))
@@ -344,6 +428,8 @@ def main():
         if args.displace == "obs_demo":
             far = [e["displace"]["dist"] for e in episodes if not e["displace"]["in_range"]]
             warn += f"  示教点：{len(episodes) - len(far)} 回合在 {DEMO_DIST} 米内，{len(far)} 回合用最远的点（{far}）"
+        elif args.displace == "obs_ref":
+            warn += f"  参照：{len(skipped)} 回合拿不到主测方向（未跑）"
         elif args.displace:
             retried = sum(e["displace"]["tries"] > 1 for e in episodes)
             warn += f"  挪动：{len(skipped)} 回合 {DISPLACE_TRIES} 次都无效（未跑），{retried} 回合重抽过方向"
@@ -383,12 +469,14 @@ def main():
               f"不同（指令, 回合）{compare['differs']}")
 
     report = {"ckpt": os.path.abspath(args.ckpt), "epoch": ck["epoch"] + 1, "train_args": ck["args"],
-              "eval_args": vars(args), "instructions": texts, "mean_success_rate": mean_rate,
+              "eval_args": eval_args_record(args), "instructions": texts, "mean_success_rate": mean_rate,
               "per_instruction": results,
               "confusion": {"rows": "下达的指令", "cols": "实际达成的指令（开始时为假、结束时为真）",
                             "counts": counts.tolist(), "available": available.tolist()}}
     if compare:
         report["compare"] = compare
+    if identity is not None:
+        report["identity"] = identity
     with open(os.path.join(out, "results.json"), "w") as f:
         json.dump(report, f, ensure_ascii=False, indent=1)
     print(f"结果已保存到 {os.path.join(out, 'results.json')}")

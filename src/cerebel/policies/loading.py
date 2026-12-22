@@ -1,8 +1,9 @@
 """按 checkpoint 重建策略：build_policy（训练与评估共用，保证结构一致）、load_policy（载入 EMA 权重）、
-policy_action_spec（策略的动作空间：控制适配层据此换算）。
+policy_action_spec（策略的动作空间：控制适配层据此换算）、weights_digest（权重摘要，评估时核 EMA 身份）。
 
 由 scripts/train_libero.py、scripts/eval_libero.py 移来（2026-12 结构重构），运行入口不再互相 import。
 """
+import hashlib
 import types
 
 import torch
@@ -25,6 +26,17 @@ def policy_action_spec(args):
     """策略的动作空间（ControlSpec）。args 是训练时的超参数；旧 checkpoint 没有 action_space，就是 OSC_POSE 的增量动作。"""
     space = getattr(args, "action_space", "eef_delta")
     return {"eef_delta": LIBERO_OSC_ACTIONS, "eef_target": EEF_TARGET_ACTIONS}[space]
+
+
+def weights_digest(state_dict):
+    """权重摘要（核对用；与 train_libero.py 的 weights_digest 同一算法）：按名字排序，名字、dtype、形状与字节都算进去，
+    取 sha256 的前 16 位。评估时核"载入后的 EMA 等于训练记录的 EMA"（eval_libero.py --expect_ema）。"""
+    h = hashlib.sha256()
+    for k in sorted(state_dict):
+        t = state_dict[k].detach().cpu().contiguous()
+        h.update(f"{k}{t.dtype}{tuple(t.shape)}".encode())
+        h.update(t.numpy().tobytes() if t.dtype != torch.bfloat16 else t.view(torch.int16).numpy().tobytes())
+    return h.hexdigest()[:16]
 
 
 def load_policy(path, dev):                                         # 按 checkpoint 里的超参数重建策略，载入 EMA 权重
