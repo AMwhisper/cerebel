@@ -25,10 +25,15 @@
     python -u scripts/demogen.py g1 --step regression_merge                # 合并回归 → regression.json
     python -u scripts/demogen.py g1 --step run --part k --nparts n         # G1 步 3：全量生成（按来源连续分份；已完成的来源跳过）
     python -u scripts/demogen.py g1 --step report                          # G1 步 4：报告 → runs/demogen/g1/，g1_common.hdf5、g1_absolute_only.hdf5
+    python -u scripts/demogen.py t --step plan                             # T 正式训练（docs/demogen/t.md）：18 条命令、参照摘要、运行版本 → runs/demogen/t/
+    python -u scripts/demogen.py t --step gate --run runs/demogen/g3b/smoke_C4   # 反例测试：gate 必须判不通过
+    python -u scripts/demogen.py t --step run                              # 排队、逐轮核对、C4 s0 首轮放行、第一次并发的核对（--retry <组名> 重跑一次）
+    python -u scripts/demogen.py t --step accept                           # 逐组验收 → accept.json；--step report → report.md、results.json
 """
 import argparse
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -10036,6 +10041,861 @@ def cmd_g3b(args):
     return fn(args)
 
 
+# ======================================================================
+# T：正式训练（docs/demogen/t.md"T 正式训练的设计"）
+# ======================================================================
+T_DIR = OUT / "t"
+T_ORDER = [("C4", 0)] + [(c, 0) for c in ("C1", "C2", "C3", "C5", "C6")] + [(c, s) for s in (1, 2) for c in ("C1", "C2", "C3", "C4", "C5", "C6")]
+T_STEPS_EPOCH, T_CONSUMED = 898, 57472                              # 每轮步数、每轮消费的样本数（丢尾 25）
+T_ALLOWED_IGNORE = ("Agents/", ".claude/")                          # 工作区允许的 diff：.gitignore 里本地的两条忽略
+T_ROLES = {"C1": ["states", "aug", "embeddings"], "C2": ["states", "aug", "objaug", "embeddings"],
+           "C3": ["states", "aug", "g2_dual", "g2_fix", "embeddings"],
+           "C4": ["states", "aug", "objaug", "g2_dual", "g2_fix", "g2_obj", "embeddings"],
+           "C5": ["states", "aug", "objaug", "g2_dual", "embeddings"],
+           "C6": ["states", "aug", "objaug", "g2_dual", "g2_fix", "g2_obj", "embeddings"]}   # 每个配置实际读取的文件（MixSource 的规则）
+T_NEG = G3B_DIR / "smoke_C4"                                        # 反例：第 0 轮只消费了 19200
+T_POLL, T_RES_EVERY = 2.0, 10.0                                     # 轮询间隔、资源采样间隔（秒）
+T_LOAD_TRIES, T_LOAD_WAIT = 10, 2.0                                 # 读 checkpoint：最多 10 次，间隔 2 秒
+T_SECOND_AFTER = 2                                                  # 第二组等第一组完成第 2 轮再派发（单跑基线用第 1、2 轮）
+T_CONC_AT = 2                                                       # 第二组完成第 2 轮时做第一次并发的核对
+T_CONC_RULE = {"gpu_peak_mib": 20 * 1024, "mem_avail_min_mib": 12 * 1024, "throughput_ratio_min": 1.1}
+TD = T_DIR                                                          # 本次用的目录（--outdir 只用于暂存目录里的试运行）
+T_LR = []                                                           # 89,800 步的学习率参照（按需算一次）
+
+
+def t_git(*a):
+    import subprocess
+    return subprocess.run(["git", *a], cwd=ROOT, capture_output=True, check=True).stdout
+
+
+def t_sha_file(p):
+    import hashlib
+    h = hashlib.sha256()
+    with open(p, "rb") as fp:
+        for b in iter(lambda: fp.read(1 << 22), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def t_workspace():
+    """工作区（按 cerebel.provenance 的算法）：HEAD、diff 的 SHA-256、未跟踪的文件；ok = diff 只是 .gitignore 新增的两条忽略、没有未跟踪的文件。"""
+    import hashlib
+    head = t_git("rev-parse", "--verify", "HEAD").decode().strip()
+    diff = t_git("diff", "HEAD", "--binary", "--no-color", "--no-ext-diff")
+    files = t_git("diff", "HEAD", "--name-only").decode().split()
+    untracked = [p for p in t_git("ls-files", "--others", "--exclude-standard", "-z").decode().split("\0") if p]
+    lines = diff.decode(errors="replace").splitlines()
+    added = [x[1:] for x in lines if x.startswith("+") and not x.startswith("+++")]
+    removed = [x[1:] for x in lines if x.startswith("-") and not x.startswith("---")]
+    ok = files == [".gitignore"] and sorted(added) == sorted(T_ALLOWED_IGNORE) and not removed and not untracked
+    return {"head": head, "diff_sha256": hashlib.sha256(diff).hexdigest() if diff else None, "diff_files": files, "added": added,
+            "removed": removed, "untracked": untracked, "ok": ok}
+
+
+def t_lr_ref():
+    if not T_LR:
+        from cerebel.demogen import sampler as MS
+        from cerebel.policies.schedule import cosine_lr
+        T_LR.extend(cosine_lr(s, MS.TOTAL_STEPS, 1000) * 1e-4 for s in range(MS.TOTAL_STEPS))
+    return T_LR
+
+
+def t_plan_load():
+    p = TD / "plan.json"
+    if not p.exists():
+        raise SystemExit(f"{p} 不存在，先跑 --step plan")
+    return json.load(open(p))
+
+
+def t_groups(plan, st):
+    """排队顺序里每个位置实际用的组：有重跑时换成同配置、同种子的 <组名>_retry1（新目录）。"""
+    out = []
+    for g in plan["groups"]:
+        if g["name"] in st["retries"]:
+            r = t_group_entry(g["config"], g["seed"], TD, plan["max_steps"], plan["save_every"] if plan["dry"] else None, name=g["name"] + "_retry1")
+            out.append({**r, "retry_of": g["name"]})
+        else:
+            out.append(g)
+    return out
+
+
+def t_group_entry(c, s, d, max_steps=0, save_every=None, name=None):
+    """一组的命令：与 G3b 冒烟相同，只是不给 --max_steps（试运行才给）。"""
+    name = name or f"{c}_s{s}"
+    out, log = d / name, d / f"{name}.log"
+    rel = g3b_rel
+    argv = [sys.executable, "-u", "scripts/train_libero.py", "--mix", c, "--object_names", "--seed", str(s), "--out", rel(out),
+            "--loss_trace", rel(out / "trace.jsonl")]
+    if max_steps:
+        argv += ["--max_steps", str(max_steps)]
+    if save_every:
+        argv += ["--save_every", str(save_every)]
+    return {"name": name, "config": c, "seed": s, "out": rel(out), "trace": rel(out / "trace.jsonl"), "log": rel(log), "argv": argv,
+            "provenance_command": [argv[0], *argv[2:]], "shell": " ".join(["python", *argv[1:]]) + f" > {rel(log)} 2>&1"}
+
+
+def t_plan(cli):
+    """plan：建立 runs/demogen/t/（已存在就拒绝），写下 18 条命令、排队顺序、参照摘要（重算）、运行版本与实际 diff、资源。"""
+    import re
+    import shutil
+    from cerebel.demogen import sampler as MS
+    dry = bool(cli.dry_steps)
+    if dry and (TD == T_DIR or not cli.dry_groups):
+        raise SystemExit("试运行（--dry_steps）只能写到 --outdir 给的暂存目录，并要给 --dry_groups")
+    if TD.exists():
+        raise SystemExit(f"{TD} 已存在，不覆盖")
+    ws = t_workspace()
+    head_files = t_git("show", "--name-only", "--format=", "HEAD").decode().split()
+    prev_files = t_git("show", "--name-only", "--format=", "HEAD^").decode().split()
+    version_ok = "scripts/demogen.py" in head_files and "docs/demogen/t.md" in prev_files
+    if not dry and not (ws["ok"] and version_ok):
+        raise SystemExit(f"工作区或运行版本不符：{ws}，HEAD 改动 {head_files}，HEAD^ 改动 {prev_files}")
+    # ---- 参照摘要 ----
+    log = (G3B_DIR / "smoke_C4.log").read_text()
+    pat = re.compile(r"^数据：(\S+) (.+)（(\d+) 字节）SHA-256 ([0-9a-f]{64})$", re.M)
+    refs = {m[1]: {"path": m[2], "bytes": int(m[3]), "sha256": m[4]} for m in pat.finditer(log)}
+    for role, r in refs.items():
+        r["recomputed"] = t_sha_file(r["path"])
+        r["bytes_now"] = Path(r["path"]).stat().st_size
+        r["equal"] = r["recomputed"] == r["sha256"] and r["bytes_now"] == r["bytes"]
+    split_log = re.search(r"训练 / 验证划分清单的 SHA-256 ([0-9a-f]{64})", log)[1]
+    real = json.load(open(G3B_DIR / "real.json"))
+    norm = {c: real["normalizers"][c]["sha256"] for c in MS.CONFIGS}
+    index_path = G3B_DIR / "index.json"
+    index = json.load(open(index_path))
+    digests = index["digests"]
+    shape_ok = (sorted(digests) == sorted(MS.CONFIGS) and all(sorted(digests[c]) == ["0", "1", "2"] for c in digests)
+                and all(len(digests[c][s]) == 100 and all(len(x) == 64 for x in digests[c][s]) for c in digests for s in digests[c]))
+    ref_ok = (sorted(refs) == sorted(T_ROLES["C4"]) and all(r["equal"] for r in refs.values()) and split_log == G2F_SPLIT_SHA
+              and len({norm[c] for c in ("C1", "C2", "C3", "C4")}) == 1 and len({norm[c] for c in ("C5", "C6")}) == 1
+              and norm["C1"] != norm["C5"] and real["ok"] and index["ok"] and shape_ok)
+    if not ref_ok:
+        raise SystemExit(f"参照摘要不符：{ {k: v['equal'] for k, v in refs.items()} }，划分 {split_log}，归一化 {norm}，index 形状 {shape_ok}")
+    # ---- 命令与资源 ----
+    order = T_ORDER if not dry else [tuple(x.split("_s")) for x in cli.dry_groups.split(",")]
+    order = [(c, int(s)) for c, s in order]
+    epochs = math.ceil(cli.dry_steps / T_STEPS_EPOCH) if dry else MS.HPARAMS["epochs"]
+    save_every = 1 if dry else 10
+    TD.mkdir(parents=True)
+    groups = [t_group_entry(c, s, TD, cli.dry_steps if dry else 0, save_every if dry else None) for c, s in order]
+    du = shutil.disk_usage(ROOT)
+    plan = {"dir": g3b_rel(TD), "dry": dry, "epochs": epochs, "steps": epochs * T_STEPS_EPOCH, "max_steps": cli.dry_steps if dry else 0,
+            "save_every": save_every, "workers": 8, "run_version": ws["head"], "run_version_check": {"head_files": head_files, "prev_files": prev_files,
+                                                                                                     "ok": version_ok},
+            "workspace": ws, "environment_yml_sha256": t_sha_file(ROOT / "environment.yml"),
+            "references": {"data_files": refs, "split_manifest_sha256": G2F_SPLIT_SHA, "split_in_smoke_log": split_log, "normalizer": norm,
+                           "index_json_sha256": t_sha_file(index_path), "roles": T_ROLES},
+            "digests": digests, "order": [g["name"] for g in groups], "groups": groups, "jobs_max": 2,
+            "rules": {"second_after_epoch": T_SECOND_AFTER, "concurrency_check_at_epoch": T_CONC_AT, "concurrency": T_CONC_RULE,
+                      "load_tries": T_LOAD_TRIES, "load_wait_s": T_LOAD_WAIT},
+            "resources": {"disk_free_gib": du.free / 2 ** 30, "nproc": os.cpu_count(), **t_resources()},
+            "created_at": time_now()}
+    with open(TD / "plan.json", "x") as fp:
+        json.dump(plan, fp, ensure_ascii=False, indent=1)
+    print(f"plan：{len(groups)} 组，运行版本 {ws['head'][:12]}，diff {ws['diff_files']} {ws['diff_sha256'] and ws['diff_sha256'][:16]}，"
+          f"参照 {len(refs)} 个文件相同，index {plan['references']['index_json_sha256'][:16]}")
+    for g in groups:
+        print("  " + g["shell"])
+
+
+def t_resources():
+    """资源采样：整卡与逐进程显存（MiB）、利用率、MemAvailable（MiB）、负载、盘。"""
+    import shutil
+    import subprocess
+    r = {"t": time_now()}
+    try:
+        q = subprocess.run(["nvidia-smi", "--query-gpu=memory.used,memory.total,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=20, check=True).stdout.strip().split(",")
+        r.update(gpu_used_mib=float(q[0]), gpu_total_mib=float(q[1]), gpu_util=float(q[2]), gpu_temp=float(q[3]))
+        a = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=20, check=True).stdout.strip()
+        r["gpu_apps"] = {x.split(",")[0].strip(): float(x.split(",")[1]) for x in a.splitlines() if x.strip()}
+    except Exception as e:                                          # 掉卡等：记下原因
+        r["gpu_error"] = repr(e)
+    mem = dict(x.split(":", 1) for x in open("/proc/meminfo").read().splitlines())
+    r["mem_avail_mib"] = int(mem["MemAvailable"].split()[0]) / 1024
+    r["mem_total_mib"] = int(mem["MemTotal"].split()[0]) / 1024
+    r["load1"] = os.getloadavg()[0]
+    r["disk_free_gib"] = shutil.disk_usage(ROOT).free / 2 ** 30
+    return r
+
+
+def t_load_ckpt(path):
+    """读已写完的 checkpoint：等大小与修改时间稳定，读后再核一次没被改写；半写或读失败就重试（最多 T_LOAD_TRIES 次）。"""
+    import time
+    import torch
+    last = None
+    for i in range(T_LOAD_TRIES):
+        try:
+            s1 = path.stat()
+            time.sleep(0.5)
+            s2 = path.stat()
+            if (s1.st_size, s1.st_mtime_ns) != (s2.st_size, s2.st_mtime_ns):
+                raise OSError("文件还在写")
+            ck = torch.load(path, map_location="cpu", weights_only=False)
+            s3 = path.stat()
+            if (s3.st_size, s3.st_mtime_ns) != (s2.st_size, s2.st_mtime_ns):
+                raise OSError("读取期间文件被改写")
+            return ck, {"tries": i + 1, "mtime": s2.st_mtime, "mtime_ns": s2.st_mtime_ns, "size": s2.st_size}
+        except Exception as e:
+            last = repr(e)
+            time.sleep(T_LOAD_WAIT)
+    return None, {"tries": T_LOAD_TRIES, "error": last}
+
+
+class TTrace:
+    """增量读 trace.jsonl（只读完整的行）：buffers 头、逐步 (step, loss, lr)、末行汇总。"""
+
+    def __init__(self, path):
+        self.path, self.pos, self.head, self.steps, self.final, self.bad = Path(path), 0, None, [], None, []
+
+    def poll(self):
+        if not self.path.exists():
+            return
+        with open(self.path, "rb") as fp:
+            fp.seek(self.pos)
+            data = fp.read()
+        end = data.rfind(b"\n")
+        if end < 0:
+            return
+        self.pos += end + 1
+        for line in data[:end + 1].decode().splitlines():
+            try:
+                x = json.loads(line)
+            except ValueError:
+                self.bad.append(line[:200])
+                continue
+            if "buffers" in x:
+                self.head = True
+            elif "final" in x:
+                self.final = x["final"]
+            elif "step" in x:
+                self.steps.append((x["step"], x["loss"], x.get("lr")))
+            else:
+                self.bad.append(line[:200])
+
+
+def t_epoch_items(e, ck, tr, digests):
+    """第 e 轮的核对：mix.epochs[e]（epoch、消费、全长摘要）与 trace 里这一轮的 898 步（连续、loss 有限、学习率逐位）。"""
+    eps = (ck.get("mix") or {}).get("epochs") or []
+    rec = eps[e] if len(eps) > e else None
+    lo, hi = e * T_STEPS_EPOCH, (e + 1) * T_STEPS_EPOCH
+    st = tr.steps[lo:hi]
+    lr = t_lr_ref()
+    items = {"record": rec is not None, "epoch_field": rec is not None and rec.get("epoch") == e,
+             "consumed": rec is not None and rec.get("n") == T_CONSUMED,
+             "digest": rec is not None and e < len(digests) and rec.get("sha256") == digests[e],
+             "trace_steps": len(st) == T_STEPS_EPOCH and [x[0] for x in st] == list(range(lo + 1, hi + 1)),
+             "loss_finite": len(st) > 0 and all(isinstance(x[1], float) and math.isfinite(x[1]) for x in st),
+             "lr": len(st) == T_STEPS_EPOCH and all(x[2] == lr[x[0] - 1] for x in st if 0 < x[0] <= len(lr)),
+             "trace_clean": not tr.bad}
+    info = {"n": rec and rec.get("n"), "sha256": rec and rec.get("sha256"), "steps": len(st),
+            "loss_mean": float(np.mean([x[1] for x in st])) if st else None, "lr_first_last": [st[0][2], st[-1][2]] if st else None}
+    return {"epoch": e, "items": items, "info": info, "ok": all(items.values())}
+
+
+def t_norm_sha(sd):
+    """checkpoint 里 policy 或 EMA 的归一化缓冲区 → normalizer_digest 的总摘要。"""
+    from cerebel.data.demogen_mix import normalizer_digest
+    from cerebel.policies.normalizer import LinearNormalizer
+    nd = LinearNormalizer()
+    nd.load_state_dict({k[len("normalizer."):]: v for k, v in sd.items() if k.startswith("normalizer.")})
+    return normalizer_digest(nd)["sha256"]
+
+
+def t_const_items(ck, g, plan):
+    """常量项：args、mix 记录（文件、划分、归一化）、provenance（提交号、diff、未跟踪、环境、命令行）。"""
+    from cerebel.demogen import sampler as MS
+    a, mix, prov = ck.get("args") or {}, ck.get("mix") or {}, ck.get("provenance") or {}
+    c, s = g["config"], g["seed"]
+    refs = plan["references"]["data_files"]
+    files = mix.get("data_files") or []
+    nref = plan["references"]["normalizer"][c]
+    return {"args_mix": a.get("mix") == c and a.get("seed") == s and a.get("action_space") == MS.CONFIGS[c][0],
+            "args_lr_total": a.get("lr_total_steps") == MS.TOTAL_STEPS,
+            "args_max_steps": a.get("max_steps") == plan["max_steps"],
+            "args_no_aug_noise": a.get("aug") is None and a.get("state_noise") == 0.0,
+            "args_hparams": all(k in a and a[k] == v and type(a[k]) is type(v) for k, v in MS.HPARAMS.items()),
+            "args_defaults": a.get("workers") == plan["workers"] and a.get("save_every") == plan["save_every"],
+            "args_paths": a.get("out") == g["out"] and a.get("loss_trace") == g["trace"],
+            "mix_record_complete": bool(mix) and not [k for k in G3B_RECORD if k not in mix],
+            "mix_config_seed": mix.get("config") == c and mix.get("seed") == s and mix.get("lr_total_steps") == MS.TOTAL_STEPS,
+            "data_roles": [x.get("role") for x in files] == T_ROLES[c],
+            "data_sha": bool(files) and all(x.get("sha256") == refs.get(x.get("role"), {}).get("sha256") for x in files),
+            "data_prov_same": (prov.get("data") or {}).get("files") == files,
+            "split": mix.get("split_manifest_sha256") == G2F_SPLIT_SHA and (prov.get("data") or {}).get("split_manifest_sha256") == G2F_SPLIT_SHA,
+            "normalizer_record": (mix.get("normalizer") or {}).get("sha256") == nref,
+            "normalizer_buffers": "policy" in ck and "ema" in ck and t_norm_sha(ck["policy"]) == nref and t_norm_sha(ck["ema"]) == nref,
+            "prov_commit": prov.get("git_commit") == plan["run_version"],
+            "prov_diff": prov.get("git_dirty") == bool(plan["workspace"]["diff_sha256"]) and prov.get("git_diff_sha256") == plan["workspace"]["diff_sha256"],
+            "prov_untracked": prov.get("git_untracked") == plan["workspace"]["untracked"],
+            "prov_env": prov.get("environment_yml_sha256") == plan["environment_yml_sha256"],
+            "prov_command": prov.get("command") == g["provenance_command"] and prov.get("cwd") == str(ROOT)}
+
+
+def t_gate_eval(run_dir, g, plan):
+    """首轮放行：读已写完的 checkpoint（半写就重试；可用后面的 checkpoint 里累计的 mix.epochs 回查第 0 轮）。"""
+    ck, ld = t_load_ckpt(Path(run_dir) / "latest.pt")
+    res = {"run": g3b_rel(Path(run_dir)), "group": g["name"], "load": ld}
+    if ck is None:
+        return {**res, "ok": False, "failed": ["load"]}
+    tr = TTrace(Path(run_dir) / "trace.jsonl")
+    tr.poll()
+    ep = t_epoch_items(0, ck, tr, plan["digests"][g["config"]][str(g["seed"])])
+    const = t_const_items(ck, g, plan)
+    failed = [k for k, v in {**ep["items"], **const}.items() if not v]
+    return {**res, "ckpt_epoch": ck.get("epoch"), "epochs_in_ckpt": len((ck.get("mix") or {}).get("epochs") or []), "epoch0": ep, "const": const,
+            "trace_steps_total": len(tr.steps), "failed": failed, "ok": not failed}
+
+
+def t_gate(cli):
+    """gate：不给 --run 时核 C4 s0（写 gate.json）；给了 --run 时核那个目录（写 gate_<目录名>.json；反例测试用）。"""
+    import torch
+    plan = t_plan_load()
+    if cli.run:
+        rd = Path(cli.run) if Path(cli.run).is_absolute() else ROOT / cli.run
+        a = torch.load(rd / "latest.pt", map_location="cpu", weights_only=False)["args"]   # 按那个目录的配置与种子，期望 T 的命令
+        g = t_group_entry(a["mix"], a["seed"], rd.parent, name=rd.name)
+        path = TD / f"gate_{rd.name}.json"
+    else:
+        g = t_groups(plan, t_state_load())[0]
+        rd, path = t_abs(g["out"]), TD / "gate.json"
+    if path.exists():
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    res = t_gate_eval(rd, g, plan)
+    with open(path, "x") as fp:
+        json.dump(res, fp, ensure_ascii=False, indent=1, default=float)
+    print(f"gate {g['name']}：{'通过' if res['ok'] else '不通过'}，不符的项 {res['failed']}；第 0 轮 {res.get('epoch0', {}).get('info')}")
+    if not res["ok"]:
+        raise SystemExit(1)
+
+
+def t_state_load():
+    p = TD / "queue_state.json"
+    return json.load(open(p)) if p.exists() else {"groups": {}, "jobs": 2, "gate": None, "concurrency": None, "retries": {}, "stop": None}
+
+
+def t_state_save(st):
+    p = TD / "queue_state.json"
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1, default=float))
+    os.replace(tmp, p)
+
+
+def t_abs(p):
+    return Path(p) if Path(p).is_absolute() else ROOT / p
+
+
+def t_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:                                                            # 僵尸进程不算活着
+        return open(f"/proc/{pid}/stat").read().split(")")[-1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+class TRun:
+    """一组训练的进程与逐轮核对。"""
+
+    def __init__(self, g, plan, st, ev):
+        self.g, self.plan, self.st, self.ev = g, plan, st, ev
+        self.out = t_abs(g["out"])
+        self.tr = TTrace(t_abs(g["trace"]))
+        self.digests = plan["digests"][g["config"]][str(g["seed"])]
+        self.rec = st["groups"].setdefault(g["name"], {"status": "pending", "checked": 0, "epoch_end": {}, "failed": None})
+        self.proc, self.last_ns, self.load_fail = None, None, 0
+        self.checks = None
+
+    def launch(self):
+        import subprocess
+        if self.out.exists() or t_abs(self.g["log"]).exists():
+            raise SystemExit(f"{self.g['name']} 的目录或日志已存在，不覆盖")
+        self.checks = open(TD / "checks" / f"{self.g['name']}.jsonl", "x", buffering=1)
+        log = open(t_abs(self.g["log"]), "x")
+        self.proc = subprocess.Popen(self.g["argv"], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
+                                     env={**os.environ, "PYTHONNOUSERSITE": "1"}, start_new_session=True)
+        log.close()
+        self.rec.update(status="running", pid=self.proc.pid, start=time_now())
+        self.ev("launch", name=self.g["name"], pid=self.proc.pid)
+
+    def attach(self):                                               # 重启 run 时：进程仍在的组接着核对
+        self.checks = open(TD / "checks" / f"{self.g['name']}.jsonl", "a", buffering=1)
+        self.tr.poll()
+        self.rec["attached"] = True
+        self.ev("attach", name=self.g["name"], pid=self.rec["pid"], checked=self.rec["checked"])
+
+    def alive(self):
+        if self.proc is not None:
+            return self.proc.poll() is None
+        return t_alive(self.rec["pid"])
+
+    def kill(self, why):
+        import signal
+        try:
+            os.killpg(self.rec["pid"], signal.SIGTERM)
+        except OSError as e:
+            why += f"（SIGTERM 失败：{e!r}）"
+        self.ev("kill", name=self.g["name"], why=why)
+
+    def poll(self):
+        """新写完的轮次逐轮核对；返回这次新核的轮次结果。"""
+        lp = self.out / "latest.pt"
+        if not lp.exists() or lp.stat().st_mtime_ns == self.last_ns:
+            return []
+        ck, ld = t_load_ckpt(lp)
+        if ck is None:
+            self.load_fail += 1
+            self.ev("load_retry", name=self.g["name"], info=ld, count=self.load_fail)
+            return []
+        self.load_fail, self.last_ns = 0, ld["mtime_ns"]
+        self.tr.poll()
+        n = len((ck.get("mix") or {}).get("epochs") or [])
+        const = t_const_items(ck, self.g, self.plan)
+        out = []
+        for e in range(self.rec["checked"], n):
+            r = t_epoch_items(e, ck, self.tr, self.digests)
+            r["const_ok"], r["const_failed"] = all(const.values()), [k for k, v in const.items() if not v]
+            r["ok"] = r["ok"] and r["const_ok"]
+            r["t_seen"], r["ckpt_epoch"] = time_now(), ck.get("epoch")
+            if e == n - 1:
+                self.rec["epoch_end"][str(e)] = ld["mtime"]
+            self.checks.write(json.dumps(r, default=float) + "\n")
+            out.append(r)
+            if not r["ok"] and not self.rec["failed"]:
+                self.rec["failed"] = {"kind": "check", "epoch": e, "items": [k for k, v in r["items"].items() if not v] + r["const_failed"]}
+        self.rec["checked"] = n
+        return out
+
+
+def t_run(cli):
+    """run：按 plan 的顺序派发、逐轮核对、C4 s0 第 0 轮后 gate、第一次并发的核对、资源采样；遇到停止条件就停止派发。"""
+    import time
+    plan = t_plan_load()
+    neg = TD / f"gate_{T_NEG.name}.json"
+    if not neg.exists() or json.load(open(neg))["ok"]:
+        raise SystemExit(f"反例测试 {neg} 不存在或判为通过，不开跑")
+    ws = t_workspace()
+    if ws["head"] != plan["run_version"] or ws["diff_sha256"] != plan["workspace"]["diff_sha256"] or ws["untracked"] != plan["workspace"]["untracked"]:
+        raise SystemExit(f"工作区与 plan 不同：{ws}")
+    (TD / "checks").mkdir(exist_ok=True)
+    st = t_state_load()
+    if st["stop"]:
+        if not cli.retry:
+            raise SystemExit(f"上次停下：{st['stop']}；处理后用 --retry 或停下汇报")
+    evf = open(TD / "queue.jsonl", "a", buffering=1)
+
+    def ev(kind, **kw):
+        x = {"t": time_now(), "event": kind, **kw}
+        evf.write(json.dumps(x, ensure_ascii=False, default=float) + "\n")
+        print(time.strftime("%H:%M:%S"), kind, json.dumps(kw, ensure_ascii=False, default=float)[:400], flush=True)
+
+    if cli.retry:                                                   # 基础设施故障、原因已排除：同配置同种子新目录从头重跑一次
+        rec = st["groups"].get(cli.retry)
+        if cli.retry in st["retries"] or not rec or rec["status"] != "failed" or (rec.get("failed") or {}).get("kind") != "infra":
+            raise SystemExit(f"{cli.retry} 不能重跑：{rec}（只有基础设施故障、且只重跑一次）")
+        st["retries"][cli.retry] = {"t": time_now(), "why": cli.why}
+        st["stop"] = None
+        ev("retry", name=cli.retry, why=cli.why)
+    groups = t_groups(plan, st)
+    res_fp = open(TD / "resources.jsonl", "a", buffering=1)
+    runs, pending = {}, []
+    for g in groups:
+        rec = st["groups"].get(g["name"])
+        if rec is None or rec["status"] == "pending":
+            pending.append(g)
+        elif rec["status"] == "running":
+            r = TRun(g, plan, st, ev)
+            if r.alive():
+                r.attach()
+                runs[g["name"]] = r
+            else:
+                rec.update(status="failed", failed={"kind": "unknown", "why": "重启 run 时进程已不在"})
+                st["stop"] = f"{g['name']} 在 run 停止期间结束，状态未知"
+        elif rec["status"] == "failed":
+            st["stop"] = st["stop"] or f"{g['name']} 失败"
+    first = groups[0]["name"]
+    last_res, launched_second = 0.0, any(st["groups"].get(g["name"], {}).get("status") not in (None, "pending") for g in groups[1:])
+    t_save = 0.0
+    while True:
+        now = time_now()
+        if now - last_res >= T_RES_EVERY:                           # 资源采样
+            r = t_resources()
+            r["running"] = {}
+            for name, run in runs.items():
+                try:
+                    import psutil
+                    p = psutil.Process(run.rec["pid"])
+                    kids = p.children(recursive=True)
+                    r["running"][name] = {"pid": run.rec["pid"], "rss_mib": p.memory_info().rss / 2 ** 20,
+                                          "rss_children_mib": sum(k.memory_info().rss for k in kids) / 2 ** 20, "children": len(kids)}
+                except Exception as e:
+                    r["running"][name] = {"error": repr(e)}
+            res_fp.write(json.dumps(r, default=float) + "\n")
+            last_res = now
+        for name, run in list(runs.items()):                        # 逐轮核对
+            for x in run.poll():
+                if not x["ok"]:
+                    ev("check_failed", name=name, epoch=x["epoch"], items=run.rec["failed"])
+            if run.rec["failed"] and run.rec["status"] == "running" and run.alive():
+                run.kill(f"第 {run.rec['failed']['epoch']} 轮核对不符")
+                st["stop"] = st["stop"] or f"{name} 第 {run.rec['failed']['epoch']} 轮核对不符：{run.rec['failed']['items']}"
+            if name == first and st["gate"] is None and run.rec["checked"] >= 1:   # 首轮放行
+                gp = TD / "gate.json"
+                res = t_gate_eval(run.out, run.g, plan)
+                with open(gp, "x") as fp:
+                    json.dump(res, fp, ensure_ascii=False, indent=1, default=float)
+                st["gate"] = res["ok"]
+                ev("gate", ok=res["ok"], failed=res["failed"], info=res.get("epoch0", {}).get("info"))
+                if not res["ok"]:
+                    run.kill("首轮放行不通过")
+                    run.rec["failed"] = run.rec["failed"] or {"kind": "gate", "items": res["failed"]}
+                    st["stop"] = "首轮放行不通过"
+            if not run.alive():                                     # 进程结束
+                time.sleep(1.0)
+                run.last_ns = None if run.rec["checked"] < plan["epochs"] else run.last_ns
+                for x in run.poll():
+                    if not x["ok"]:
+                        ev("check_failed", name=name, epoch=x["epoch"], items=run.rec["failed"])
+                run.tr.poll()
+                rc = run.proc.wait() if run.proc is not None else None
+                tb = "Traceback" in t_abs(run.g["log"]).read_text(errors="replace")
+                run.rec.update(end=time_now(), returncode=rc, final_trace=run.tr.final is not None, trace_steps=len(run.tr.steps), traceback=tb)
+                complete = (run.rec["checked"] == plan["epochs"] and run.tr.final is not None and run.tr.final.get("steps") == plan["steps"]
+                            and (rc == 0 or (rc is None and not tb)) and not run.rec["failed"])
+                if complete:
+                    run.rec["status"] = "done"
+                else:
+                    run.rec["status"] = "failed"
+                    if not run.rec["failed"]:
+                        tail = t_abs(run.g["log"]).read_text(errors="replace").splitlines()[-30:]
+                        run.rec["failed"] = {"kind": "infra", "returncode": rc, "checked": run.rec["checked"], "log_tail": tail,
+                                             "resources": t_resources()}
+                    st["stop"] = st["stop"] or f"{name} 失败：{run.rec['failed'].get('kind')}"
+                run.checks.close()
+                ev("exit", name=name, returncode=rc, status=run.rec["status"], checked=run.rec["checked"],
+                   minutes=(run.rec["end"] - run.rec["start"]) / 60)
+                del runs[name]
+        # 第一次并发的核对
+        if st["concurrency"] is None and launched_second and len(groups) > 1:
+            g1, g2 = st["groups"].get(groups[0]["name"]), st["groups"].get(groups[1]["name"])
+            if g2 and g2.get("checked", 0) > T_CONC_AT and g2.get("status") != "pending":
+                st["concurrency"] = t_concurrency(g1, g2)
+                st["jobs"] = st["concurrency"]["jobs"]
+                with open(TD / "concurrency.json", "x") as fp:
+                    json.dump(st["concurrency"], fp, ensure_ascii=False, indent=1, default=float)
+                ev("concurrency", **{k: v for k, v in st["concurrency"].items() if k != "samples"})
+        # 派发
+        while pending and not st["stop"]:
+            if runs and st["gate"] is not True:
+                break
+            if len(runs) >= min(st["jobs"], plan["jobs_max"]):
+                break
+            if launched_second and st["concurrency"] is None and runs:   # 第一次并发的核对做完之前不派第三组
+                break
+            if pending[0]["name"] != first and first in runs and runs[first].rec["checked"] <= T_SECOND_AFTER:
+                break
+            w = t_workspace()
+            if w["head"] != plan["run_version"] or w["diff_sha256"] != plan["workspace"]["diff_sha256"] or w["untracked"] != plan["workspace"]["untracked"]:
+                st["stop"] = f"派发 {pending[0]['name']} 前发现工作区与 plan 不同"
+                ev("workspace_changed", ws=w)
+                break
+            g = pending.pop(0)
+            r = TRun(g, plan, st, ev)
+            r.launch()
+            runs[g["name"]] = r
+            if g["name"] != first and len(runs) > 1 and not launched_second:
+                launched_second = True
+                st["groups"][g["name"]]["first_concurrent"] = True
+        if now - t_save >= 5 or not runs:
+            t_state_save(st)
+            t_save = now
+        if not runs and (not pending or st["stop"]):
+            break
+        time.sleep(T_POLL)
+    t_state_save(st)
+    ev("queue_end", stop=st["stop"], done=[n for n, r in st["groups"].items() if r["status"] == "done"],
+       pending=[g["name"] for g in pending])
+    if st["stop"]:
+        raise SystemExit(f"停下：{st['stop']}")
+
+
+def t_concurrency(r1, r2):
+    """第一次并发：显存峰值、MemAvailable 最低值（第二组派发之后的采样），以及合计吞吐 / 单跑吞吐（每轮秒数 = 相邻两次 latest.pt 写完的时间差）。"""
+    t2 = r2["start"]
+    samples = [json.loads(x) for x in open(TD / "resources.jsonl")]
+    over = [x for x in samples if x["t"] >= t2]
+    e1 = {int(k): v for k, v in r1["epoch_end"].items()}
+    e2 = {int(k): v for k, v in r2["epoch_end"].items()}
+
+    def durs(ends, keep):
+        return [ends[e] - ends[e - 1] for e in sorted(ends) if e - 1 in ends and keep(e, ends)]
+    solo = durs(e1, lambda e, en: en[e] <= t2)
+    c2 = durs(e2, lambda e, en: e >= 1)
+    c1 = durs(e1, lambda e, en: 0 in e2 and en[e - 1] >= e2[0])
+    gpu_peak = max((x.get("gpu_used_mib", float("nan")) for x in over), default=float("nan"))
+    mem_min = min((x["mem_avail_mib"] for x in over), default=float("nan"))
+    med = lambda v: float(np.median(v)) if v else float("nan")
+    ratio = (1 / med(c1) + 1 / med(c2)) / (1 / med(solo)) if solo and c1 and c2 else float("nan")
+    rule = T_CONC_RULE
+    keep = gpu_peak <= rule["gpu_peak_mib"] and mem_min >= rule["mem_avail_min_mib"] and ratio >= rule["throughput_ratio_min"]
+    per_proc = {}
+    for x in over:
+        for pid, mib in (x.get("gpu_apps") or {}).items():
+            per_proc[pid] = max(per_proc.get(pid, 0.0), mib)
+    return {"t": time_now(), "solo_epoch_s": solo, "first_concurrent_epoch_s": c1, "second_concurrent_epoch_s": c2,
+            "solo_median_s": med(solo), "first_median_s": med(c1), "second_median_s": med(c2), "throughput_ratio": ratio,
+            "gpu_peak_mib": gpu_peak, "gpu_per_process_peak_mib": per_proc, "mem_avail_min_mib": mem_min, "n_samples": len(over),
+            "rule": rule, "keep_two": bool(keep), "jobs": 2 if keep else 1}
+
+
+def t_check(cli):
+    """check：对一组已有的轮次做一次同样的核对（只打印，不写文件）。"""
+    plan = t_plan_load()
+    g = next((x for x in t_groups(plan, t_state_load()) + plan["groups"] if x["name"] == cli.run), None)
+    if g is None:
+        raise SystemExit(f"plan 里没有 {cli.run}")
+    ck, ld = t_load_ckpt(t_abs(g["out"]) / "latest.pt")
+    if ck is None:
+        raise SystemExit(f"读不了 checkpoint：{ld}")
+    tr = TTrace(t_abs(g["trace"]))
+    tr.poll()
+    n = len(ck["mix"]["epochs"])
+    rs = [t_epoch_items(e, ck, tr, plan["digests"][g["config"]][str(g["seed"])]) for e in range(n)]
+    const = t_const_items(ck, g, plan)
+    bad = [r["epoch"] for r in rs if not r["ok"]]
+    print(f"{g['name']}：{n} 轮，不符的轮次 {bad}，常量项不符 {[k for k, v in const.items() if not v]}，trace {len(tr.steps)} 步，末行 {tr.final is not None}")
+
+
+def t_weights_digest(sd):
+    """权重摘要（按 train_libero.py 的 weights_digest 另写）：按名字排序，dtype、形状、字节都算进去，取前 16 位。"""
+    import hashlib
+    import torch
+    h = hashlib.sha256()
+    for k in sorted(sd):
+        t = sd[k].detach().cpu().contiguous()
+        h.update(f"{k}{t.dtype}{tuple(t.shape)}".encode())
+        h.update(t.numpy().tobytes() if t.dtype != torch.bfloat16 else t.view(torch.int16).numpy().tobytes())
+    return h.hexdigest()[:16]
+
+
+def t_deep_diff(a, b, path=""):
+    """两份 checkpoint 按内容比较：张量与数组按 dtype、形状、字节；浮点数按值（NaN 视为相同）；其余按 ==。返回不同的位置。"""
+    import torch
+    if isinstance(a, dict) and isinstance(b, dict):
+        out = [f"{path}: 键不同 {sorted(map(str, set(a) ^ set(b)))[:5]}"] if set(a) != set(b) else []
+        for k in sorted(set(a) & set(b), key=str):
+            out += t_deep_diff(a[k], b[k], f"{path}/{k}")
+        return out
+    if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor):
+        x, y = a.detach().cpu().contiguous(), b.detach().cpu().contiguous()
+        if x.dtype != y.dtype or x.shape != y.shape:
+            return [path]
+        if x.dtype == torch.bfloat16:
+            x, y = x.view(torch.int16), y.view(torch.int16)
+        return [] if x.numpy().tobytes() == y.numpy().tobytes() else [path]
+    if isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
+        return [] if a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes() else [path]
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        if type(a) is not type(b) or len(a) != len(b):
+            return [path]
+        out = []
+        for i, (x, y) in enumerate(zip(a, b)):
+            out += t_deep_diff(x, y, f"{path}[{i}]")
+        return out
+    if isinstance(a, float) and isinstance(b, float):
+        return [] if a == b or (math.isnan(a) and math.isnan(b)) else [path]
+    return [] if type(a) is type(b) and a == b else [path]
+
+
+def t_accept(cli):
+    """accept：逐组验收（t.md 第 4 节），写 accept.json。前向在 CPU 上做（T 期间卡上不跑别的）。"""
+    import torch
+    from cerebel.policies.loading import load_policy
+    plan = t_plan_load()
+    path = TD / "accept.json"
+    if path.exists():
+        raise SystemExit(f"{path} 已存在，不覆盖")
+    st = t_state_load()
+    groups = t_groups(plan, st)
+    notdone = [g["name"] for g in groups if st["groups"].get(g["name"], {}).get("status") != "done"]
+    if notdone:
+        raise SystemExit(f"还有没完成的组：{notdone}")
+    t0 = time_now()
+    bases = g3b_bases()
+    batch = {}
+    for space, (cfg, _, va, _) in bases.items():
+        b = next(iter(torch.utils.data.DataLoader(va, 64, shuffle=False, num_workers=0)))
+        batch[space] = (b, cfg.action_dim)
+    refs = plan["references"]["data_files"]
+    files_now = {role: t_sha_file(r["path"]) == r["sha256"] for role, r in refs.items()}
+    lr = t_lr_ref()
+    E, S = plan["epochs"], plan["steps"]
+    want = [f"ep{e:04d}.pt" for e in range(plan["save_every"], E + 1, plan["save_every"])] + ["latest.pt"]
+    last_name = f"ep{E:04d}.pt"
+    out = {"groups": {}, "files_now": files_now}
+    for g in groups:
+        name, c = g["name"], g["config"]
+        rd = t_abs(g["out"])
+        rec = st["groups"][name]
+        present = sorted(p.name for p in rd.glob("*.pt"))
+        ck = torch.load(rd / last_name, map_location="cpu", weights_only=False)
+        cl = torch.load(rd / "latest.pt", map_location="cpu", weights_only=False)
+        tr = TTrace(rd / "trace.jsonl")
+        tr.poll()
+        dg = plan["digests"][c][str(g["seed"])]
+        eps = [t_epoch_items(e, ck, tr, dg) for e in range(E)]
+        mixe = ck["mix"]["epochs"]
+        steps = tr.steps
+        fin = tr.final or {}
+        const = t_const_items(ck, g, plan)
+        finite = all(bool(torch.isfinite(v).all()) for sd in (ck["policy"], ck["ema"]) for v in sd.values() if torch.is_floating_point(v))
+        policy, a, cfg, _ = load_policy(rd / last_name, torch.device("cpu"))
+        b, adim = batch[a.action_space]
+        torch.manual_seed(0)
+        pred = policy.predict_action(b["obs"])["action_pred"]
+        diff = t_deep_diff(ck, cl)
+        checks = {}                                                 # 每轮取最后一条（run 重启后可能重核过同一轮）
+        for x in open(TD / "checks" / f"{name}.jsonl"):
+            x = json.loads(x)
+            checks[x["epoch"]] = x
+        items = {
+            "epochs_100": len(mixe) == E and all(r["items"]["record"] and r["items"]["epoch_field"] and r["items"]["consumed"]
+                                                 and r["items"]["digest"] for r in eps),
+            "last_step": len(steps) == S and [x[0] for x in steps] == list(range(1, S + 1)),
+            "loss_finite": all(isinstance(x[1], float) and math.isfinite(x[1]) for x in steps),
+            "lr_all": len(steps) == S and all(x[2] == lr[x[0] - 1] for x in steps),
+            "trace_clean": not tr.bad and tr.head is True,
+            "final_line": (fin.get("steps") == S and fin.get("val") == ck["val_loss"] and fin.get("val_per_instr") == ck["val_loss_per_instr"]
+                           and fin.get("policy") == t_weights_digest(ck["policy"]) and fin.get("ema") == t_weights_digest(ck["ema"])),
+            "ckpt_epoch": ck["epoch"] == E - 1,
+            **{f"const_{k}": v for k, v in const.items()},
+            "data_files_now": all(files_now.get(x["role"]) for x in ck["mix"]["data_files"]),
+            "weights_finite": finite,
+            "forward_finite": tuple(pred.shape) == (64, a.horizon, adim) and bool(torch.isfinite(pred).all()),
+            "last_eq_latest": not diff,
+            "checkpoints": sorted(want) == present,
+            "checks_all_ok": sorted(checks) == list(range(E)) and all(x["ok"] for x in checks.values()),
+            "process_ok": rec.get("returncode") == 0 or (rec.get("returncode") is None and rec.get("attached") and not rec.get("traceback"))}
+        losses = [x[1] for x in steps[-T_STEPS_EPOCH:]]
+        out["groups"][name] = {
+            "config": c, "seed": g["seed"], "items": items, "failed": [k for k, v in items.items() if not v], "ok": all(items.values()),
+            "diff_last_latest": diff[:10], "present": present, "forward_shape": list(pred.shape),
+            "sha256_last": t_sha_file(rd / last_name), "sha256_latest": t_sha_file(rd / "latest.pt"),
+            "final_train_loss": float(np.mean(losses)) if losses else None, "val_loss": ck["val_loss"],
+            "val_loss_per_instr": ck["val_loss_per_instr"], "weights": {"policy": fin.get("policy"), "ema": fin.get("ema")},
+            "minutes": (rec["end"] - rec["start"]) / 60, "start": rec["start"], "end": rec["end"], "retry_of": g.get("retry_of")}
+        print(f"  {name}：{'通过' if out['groups'][name]['ok'] else '不通过 ' + str(out['groups'][name]['failed'])}  "
+              f"train {out['groups'][name]['final_train_loss']:.4f}  val {ck['val_loss']:.4f}", flush=True)
+    out["ok"] = all(v["ok"] for v in out["groups"].values()) and len(out["groups"]) == len(plan["groups"])
+    out["seconds"] = time_now() - t0
+    with open(path, "x") as fp:
+        json.dump(out, fp, ensure_ascii=False, indent=1, default=float)
+    print(f"accept：{'全部通过' if out['ok'] else '有不通过的组'}（{len(out['groups'])} 组，{out['seconds']:.0f} 秒）")
+    if not out["ok"]:
+        raise SystemExit(1)
+
+
+def t_report(cli):
+    """report：合并 plan、gate、反例、并发核对、accept、事件与资源 → report.md、results.json（只描述）。"""
+    import subprocess
+    import time
+    plan = t_plan_load()
+    out_md, out_js = TD / "report.md", TD / "results.json"
+    if out_md.exists() or out_js.exists():
+        raise SystemExit("报告已存在，不覆盖")
+    st = t_state_load()
+    gate = json.load(open(TD / "gate.json"))
+    neg = json.load(open(TD / f"gate_{T_NEG.name}.json"))
+    conc = json.load(open(TD / "concurrency.json")) if (TD / "concurrency.json").exists() else None
+    acc = json.load(open(TD / "accept.json"))
+    events = [json.loads(x) for x in open(TD / "queue.jsonl")]
+    res = [json.loads(x) for x in open(TD / "resources.jsonl")]
+    groups = t_groups(plan, st)
+    ws, refs = plan["workspace"], plan["references"]
+    G = acc["groups"]
+    spans = {g["name"]: (G[g["name"]]["start"], G[g["name"]]["end"]) for g in groups}
+
+    def overlap(n):
+        s, e = spans[n]
+        return {m: (min(e, e2) - max(s, s2)) / 60 for m, (s2, e2) in spans.items() if m != n and min(e, e2) > max(s, s2)}
+    du = subprocess.run(["du", "-sb", str(TD)], capture_output=True, text=True).stdout.split()[0]
+    hm = lambda t: time.strftime("%m-%d %H:%M", time.localtime(t))
+    L = ["# T 正式训练", "", "设计见 docs/demogen/t.md“T 正式训练的设计”。只描述，不设新门，不跑评估。", ""]
+    L += ["## 1. 运行版本、实际 diff、参照摘要", "",
+          f"- 运行版本：{plan['run_version']}（HEAD 改动 {plan['run_version_check']['head_files']}，上一个提交改动 {plan['run_version_check']['prev_files']}）。",
+          f"- 实际 diff：{ws['diff_files']}，新增 {ws['added']}，删除 {ws['removed']}，SHA-256 {ws['diff_sha256']}；未跟踪的文件 {len(ws['untracked'])} 个。",
+          f"- environment.yml：{plan['environment_yml_sha256']}", "",
+          "| 项 | SHA-256（前 16 位） | 重算相同 |", "|---|---|---|"]
+    L += [f"| {k} | {v['sha256'][:16]} | {'是' if v['equal'] else '否'} |" for k, v in refs["data_files"].items()]
+    L += [f"| 划分清单 | {refs['split_manifest_sha256'][:16]} | 冒烟日志 {'相同' if refs['split_in_smoke_log'] == refs['split_manifest_sha256'] else '不同'} |",
+          f"| 归一化 C1～C4 | {refs['normalizer']['C1'][:16]} | — |", f"| 归一化 C5、C6 | {refs['normalizer']['C5'][:16]} | — |",
+          f"| index.json | {refs['index_json_sha256'][:16]} | — |", ""]
+    L += ["## 2. 首轮放行与反例", "",
+          f"- C4 s0 第 0 轮：{'通过' if gate['ok'] else '不通过'}；读 checkpoint {gate['load'].get('tries')} 次；"
+          f"消费 {gate['epoch0']['info']['n']}，摘要 {str(gate['epoch0']['info']['sha256'])[:16]}；trace {gate['epoch0']['info']['steps']} 步；不符的项 {gate['failed']}。",
+          f"- 反例（G3b 的 smoke_C4）：{'判为不通过（符合预期）' if not neg['ok'] else '判为通过（gate 失效）'}；"
+          f"消费 {neg.get('epoch0', {}).get('info', {}).get('n')}；不符的项 {neg['failed']}。", ""]
+    L += ["## 3. 18 组的验收", "", "| 组 | 验收 | 不符的项 | 开始 | 耗时（分钟） | 并发（同时在跑的组：重叠分钟） |", "|---|---|---|---|---|---|"]
+    for g in groups:
+        v = G[g["name"]]
+        L.append(f"| {g['name']} | {'通过' if v['ok'] else '不通过'} | {', '.join(v['failed']) or '—'} | {hm(v['start'])} | {v['minutes']:.1f} | "
+                 + ("，".join(f"{m} {x:.0f}" for m, x in overlap(g["name"]).items()) or "单跑") + " |")
+    L += ["", f"- 验收项（每组 {len(next(iter(G.values()))['items'])} 项）：" + "、".join(next(iter(G.values()))["items"]), ""]
+    L += ["## 4. 最终的训练 loss 与验证 loss（只记录，不排名，不用于挑选）", "", "| 配置 | 种子 0 | 种子 1 | 种子 2 |", "|---|---|---|---|"]
+    by = {(v["config"], v["seed"]): v for v in G.values()}
+    for c in ("C1", "C2", "C3", "C4", "C5", "C6"):
+        L.append(f"| {c} | " + " | ".join(f"{by[(c, s)]['final_train_loss']:.4f} / {by[(c, s)]['val_loss']:.4f}" if (c, s) in by else "—" for s in (0, 1, 2)) + " |")
+    L += ["", "- 训练 loss 为第 99 轮 898 步的平均，验证 loss 为 ep0100.pt 记录的 EMA 验证 loss。", ""]
+    bad = [x for x in events if x["event"] in ("kill", "check_failed", "retry", "load_retry", "workspace_changed")]
+    fails = {n: {k: v for k, v in r["failed"].items() if k not in ("log_tail", "resources")} | {"log_last": (r["failed"].get("log_tail") or [""])[-1][:200]}
+             for n, r in st["groups"].items() if r.get("failed")}
+    L += ["## 5. 中断与重跑", "", f"- 事件：{len(bad)} 条（kill、check_failed、retry、load_retry、workspace_changed）。" + ("" if not bad else "")]
+    L += [f"  - {x['event']} {json.dumps({k: v for k, v in x.items() if k not in ('t', 'event')}, ensure_ascii=False)[:300]}" for x in bad]
+    L += [f"- 失败的组：{fails or '无'}；重跑：{st['retries'] or '无'}。", ""]
+    gpu = [x["gpu_used_mib"] for x in res if "gpu_used_mib" in x]
+    util = [x["gpu_util"] for x in res if "gpu_util" in x]
+    mem = [x["mem_avail_mib"] for x in res]
+    per = {}
+    for x in res:
+        for name, v in (x.get("running") or {}).items():
+            pid = str(v.get("pid"))
+            if pid in (x.get("gpu_apps") or {}):
+                per[name] = max(per.get(name, 0.0), x["gpu_apps"][pid])
+    first, last = min(v["start"] for v in G.values()), max(v["end"] for v in G.values())
+    L += ["## 6. 资源与成本", "",
+          f"- 显存（整卡，含桌面约 0.4 GiB）：峰值 {max(gpu):.0f} MiB / {res[0].get('gpu_total_mib', float('nan')):.0f} MiB；"
+          f"单组进程峰值 {min(per.values()):.0f}～{max(per.values()):.0f} MiB。" if gpu and per else "- 显存：无采样。",
+          f"- GPU 利用率：平均 {np.mean(util):.0f}%。" if util else "",
+          f"- 内存：MemAvailable 最低 {min(mem) / 1024:.1f} GiB（共 {res[0]['mem_total_mib'] / 1024:.1f} GiB）。",
+          f"- 磁盘：runs/demogen/t/ 共 {int(du) / 2 ** 30:.2f} GiB；结束时盘上剩 {res[-1]['disk_free_gib']:.0f} GiB。",
+          (f"- 第一次并发的核对：单跑每轮 {conc['solo_median_s']:.1f} 秒；并发时两组每轮 {conc['first_median_s']:.1f} / {conc['second_median_s']:.1f} 秒，"
+           f"合计吞吐为单跑的 {conc['throughput_ratio']:.2f} 倍；显存峰值 {conc['gpu_peak_mib']:.0f} MiB，MemAvailable 最低 {conc['mem_avail_min_mib'] / 1024:.1f} GiB；"
+           f"判定：{'保持两组并发' if conc['keep_two'] else '改为串行'}。") if conc else "- 第一次并发的核对：没有做（没有并发）。",
+          f"- 总耗时：{(last - first) / 3600:.2f} 小时（{hm(first)} 到 {hm(last)}）；18 组单组耗时合计 {sum(v['minutes'] for v in G.values()) / 60:.2f} 小时；"
+          f"accept {acc['seconds']:.0f} 秒。", "", "口径：只描述；不设新门；不跑评估。"]
+    data = {"plan": {k: v for k, v in plan.items() if k != "digests"}, "gate": gate, "negative": neg, "concurrency": conc,
+            "accept": acc, "state": st, "disk_bytes": int(du), "events_bad": bad,
+            "resources": {"gpu_peak_mib": max(gpu) if gpu else None, "gpu_per_group_peak_mib": per, "gpu_util_mean": float(np.mean(util)) if util else None,
+                          "mem_avail_min_mib": min(mem) if mem else None, "samples": len(res)},
+            "hours": (last - first) / 3600}
+    out_md.write_text("\n".join(x for x in L if x is not None) + "\n")
+    with open(out_js, "x") as fp:
+        json.dump(data, fp, ensure_ascii=False, indent=1, default=float)
+    print("\n".join(L))
+
+
+def cmd_t(args):
+    global TD
+    TD = Path(args.outdir) if args.outdir else T_DIR
+    fn = {"plan": t_plan, "gate": t_gate, "run": t_run, "check": t_check, "accept": t_accept, "report": t_report}.get(args.step)
+    if fn is None:
+        raise SystemExit("t 要给 --step plan|gate|run|check|accept|report")
+    return fn(args)
+
+
 def cmd_g1(args):
     step = args.step
     if step == "requests":
@@ -10082,7 +10942,7 @@ def cmd_p25(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4", "p4b", "g1", "g2a", "g2b", "g0c", "g2d", "g2f", "g2o", "g3a", "g3b"))
+    ap.add_argument("stage", choices=("p1", "p3", "p2", "p25", "p26", "p26b", "p26c", "p4", "p4b", "g1", "g2a", "g2b", "g0c", "g2d", "g2f", "g2o", "g3a", "g3b", "t"))
     ap.add_argument("--force", action="store_true")                 # 覆盖已有报告（只在核对代码时用）
     ap.add_argument("--group", default=None)                        # p25：A / B / C / D
     ap.add_argument("--report", action="store_true")                # p25 / p26：合并、出报告
@@ -10095,8 +10955,8 @@ def main():
     ap.add_argument("--seg", action="store_true")                   # p26c：截段重放
     ap.add_argument("--warm", action="store_true")                  # p26c：热启动的单因素对照
     ap.add_argument("--phase", default=None, choices=("equiv", "rescue"))   # p4b：等价性（69 条）/ 补救（44 条）
-    ap.add_argument("--step", default=None)                         # g1：requests / regression / regression_merge / run / report；g3a：start / action / obs / exposure / r2 / report；g3b：synth / index / real / smoke / report
-    ap.add_argument("--outdir", default=None)                       # g1 --step run：输出目录（默认 runs/demogen/g1；续跑一致性核对用）
+    ap.add_argument("--step", default=None)                         # g1：requests / regression / regression_merge / run / report；g3a：start / action / obs / exposure / r2 / report；g3b：synth / index / real / smoke / report；t：plan / gate / run / check / accept / report
+    ap.add_argument("--outdir", default=None)                       # g1 --step run：输出目录（默认 runs/demogen/g1；续跑一致性核对用）；t：暂存目录里的试运行
     ap.add_argument("--sources", default=None)                      # g1 --step run：只跑这些来源序号（逗号分隔）
     ap.add_argument("--init", action="store_true")
     ap.add_argument("--build", action="store_true")                 # g2d：合成 HDF5、出报告
@@ -10108,10 +10968,15 @@ def main():
     ap.add_argument("--sample", action="store_true")                # g2f：小样本
     ap.add_argument("--write", action="store_true")                 # g2f / g2o：写出变体文件、回读、报告                  # g2a：建立输出目录（已存在时拒绝）
     ap.add_argument("--tasks", default=None)                        # g2o --legacy：只处理这些任务（逗号分隔；暂存目录里的冒烟用）
+    ap.add_argument("--run", default=None)                          # t --step gate：核这个目录（反例测试）；t --step check：组名
+    ap.add_argument("--retry", default=None)                        # t --step run：基础设施故障的组在 <组名>_retry1 从头重跑一次
+    ap.add_argument("--why", default="")                            # t --step run --retry：故障原因与排除办法
+    ap.add_argument("--dry_steps", type=int, default=0)             # t --step plan：试运行（只用于 --outdir 暂存目录）的 --max_steps
+    ap.add_argument("--dry_groups", default=None)                   # t --step plan：试运行的组（逗号分隔，如 C4_s0,C1_s0）
     ap.add_argument("--tag", default="")                            # g1 --step regression / regression_merge：输出文件名的后缀（默认无）
     args = ap.parse_args()
     {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25, "p26": cmd_p26, "p26b": cmd_p26b, "p26c": cmd_p26c, "p4": cmd_p4,
-     "p4b": cmd_p4b, "g1": cmd_g1, "g2a": cmd_g2a, "g2b": cmd_g2b, "g0c": cmd_g0c, "g2d": cmd_g2d, "g2f": cmd_g2f, "g2o": cmd_g2o, "g3a": cmd_g3a, "g3b": cmd_g3b}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
+     "p4b": cmd_p4b, "g1": cmd_g1, "g2a": cmd_g2a, "g2b": cmd_g2b, "g0c": cmd_g0c, "g2d": cmd_g2d, "g2f": cmd_g2f, "g2o": cmd_g2o, "g3a": cmd_g3a, "g3b": cmd_g3b, "t": cmd_t}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)
 
 
 if __name__ == "__main__":
