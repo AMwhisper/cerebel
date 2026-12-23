@@ -2,26 +2,16 @@
 
 ## 当前停点
 
-**E0 完成，停下等审阅**：停下点都没有触发；没有载入 T 权重，没有产生 T 的评估结果，没有启动 E1。
-设计、计划与结果见 [评估](demogen/eval.md)，记录在 `runs/demogen/e0/`（report.md、results.json）。
+**E1 进行中（甲段）**：补齐 E1 的分析与核对工具（eval_libero.py 的 n = 0 边界、逐步摘要的前缀比较、e --step analyze、带输出目录的清单），
+用 E0 的旧记录与暂存目录里隔离的合成清单验过后冻结提交，再按新提交生成新版清单；之后乙段跑 E1（8 个并发），丙段汇总出报告。
+设计、E0 的审阅与 E1 的执行计划见 [评估](demogen/eval.md)。
 
-- E1 的设计在看到任何 T 闭环结果之前写定（ea8a5c2）：18 组都用绝对模式环境；回合上限 102,600；D5 四级判定；G_rel 诊断单列；预测原样保留。
-- E1 清单：`runs/demogen/e1/plan.json`，774 个作业、102,600 回合，运行版本 8e78041。模型路径与哈希只取自 accept.json。
-- 工具（8e78041）：
-  - eval_libero.py 的新选项默认关，默认路径逐位不变；
-  - follow 按表示分流；新增 `evaluation.d5`；
-  - 评估队列支持多组重跑、经确认的 infra、原子写、只修末尾的恢复。
-  - 标准核对全部通过。
-- 用旧模型验证管线：
-  - 旧 3c 复跑 100/100 相同；开关不改结局；
-  - 0.5 毫米参照方向逐位相同；真实挪动跨模型逐位相同（重抽 36/98，与旧记录一致）；
-  - 无关物体正好 7 对；零扰动摘要相同；
-  - 结局不随并发改变；中断与恢复的每一步都与设计相同。
-- **审阅时要拍板：E1 的并发数**。按规则取 16，吞吐约为 8 的 1.2 倍。
-  但 MemAvailable 只比 12 GiB 的线高 0.15 GiB，CPU 也接近饱和；用 8 则内存充足。
-  估计 16 个并发约 7.5～9 小时，8 个约 9～10 小时。
+- E0 已审阅通过（[评估](demogen/eval.md)"E0 的审阅"）。并发：规则给出的 16 原样保留，长跑用 8（Jingqi 确认）。
+- 原 E1 清单 `runs/demogen/e1/plan.json` 只读；新版清单放新的带版本目录。
+- 停下点：甲段验证任一项不过、新版清单有意外差异、默认路径回归不逐位相同；乙段队列任何失败（进程消失要等 Jingqi 确认）；
+  丙段齐全或对齐核对不过。
 
-**下一步**：审阅 E0 → 定 E1 的并发数 → 启动 E1（`scripts/demogen.py e --step run --dir runs/demogen/e1 --jobs n`）。
+**下一步**：甲段 → 乙段 → 丙段，报告后停下等审阅；不做任何追加实验。
 
 ## 已确定的条件
 
@@ -40,7 +30,7 @@
 
 ## 继续工作
 
-- 先读[本阶段记录](demogen/eval.md)与 `runs/demogen/e0/`；上一阶段见 [t.md](demogen/t.md) 与 `runs/demogen/t/`（report.md 第 7 节是断电与恢复）；
+- 先读[本阶段记录](demogen/eval.md)与 `runs/demogen/e0/`、`runs/demogen/e1*/`；上一阶段见 [t.md](demogen/t.md) 与 `runs/demogen/t/`（report.md 第 7 节是断电与恢复）；
   G3 见 [g3.md](demogen/g3.md) 与 `runs/demogen/g3a/`、`g3b/`；G2 的记录在 [g2.md](demogen/g2.md)。
 - 更远的训练与评估计划见[主实验](demogen/plan.md)和[冻结设计](demogen/design.md)。
 - [历史清单](progress_history.md)保留当时判断，其他实验查[索引](README.md)。
