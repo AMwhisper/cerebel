@@ -2,20 +2,23 @@
 
 ## 当前停点
 
-**E1 完成，等审阅**：在新版清单 `runs/demogen/e1_v2/` 上跑完 E1 并按写定的规则汇总。
-结果见 [评估](demogen/eval.md)"E1 的结果"，完整报告在 `runs/demogen/e1_v2/analysis/`（report.md、results.json）。
+**E1 审阅完成（2026-12-23），按原判定结案；默认中间层不变。**审阅见 [评估](demogen/eval.md)"E1 的审阅"，结果见同文件"E1 的结果"。
+- D5：C3、C4、C6 都是"① 不通过"（R_paired 未达 5 / 7 / 8 格），没有 N_b = 0；暂停扩量规则的主对照未触发；预测 Astra 2/2、Claude 3/4。
+- 决定：不挑赢家、不扩量、不加种子、不改判据。默认中间层仍是 `runs/libero/names_aug_objaug/ep0100.pt`，不假设它能泛化到挪动后的位置。
+- 证据：`runs/demogen/e1_v2/analysis/`（report.md、results.json）；独立复核 `runs/demogen/e1_tools_check/recheck_e1_v2.json`。
 
-- 运行：运行版本 91c786d，8 个并发，墙钟 8.55 小时。774 个作业全部完成，没有失败或重跑；有效回合 102,294 / 102,600，跳过 306 个，都有原因记录。
-- 核对：跑完后的 `e --step check` 774/774 通过；analyze 的齐全与对齐核对全部通过（零扰动 54/54 相同，跨模型挪动记录不符 0）。
-  另写的复核脚本从 774 份 results.json 重算报告的数字，全部相符（`runs/demogen/e1_tools_check/recheck_e1_v2.json`）。
-- D5：C3、C4、C6 都是"① 不通过"，没有 N_b = 0 的格。按写定的规则合取直接判，不做多重比较校正；不声称总体，不挑赢家。
-  - C3：非劣四项都过，R_paired 在 #7 三个种子和 #2 两个种子 < 0.8；
-  - C4：R_paired 7/9 格 < 0.8，#7 的非劣两个种子未达，#7、#2 的合并下界没过；
-  - C6：R_paired 8/9 格 < 0.8，#7、#2 的非劣有种子未达，11 条平均、#7、#2 的合并下界没过。
-- 暂停扩量规则：主对照 C3、C4 没有触发（#7、#2 都有种子的 G_rel ≥ 0.3）。C6 的 #7 三个种子都 < 0.3，只作对照显示。
-- 预测：Astra 两条方向性预测符合；Claude 四条里三条符合，"C4−C3 的 G_rel 差值中位数 > −0.1"不符（#7 −0.257、#2 −0.202）。
+**V2.0 数据可用性清单（只读）完成，已审阅**（见清单第 7 节）：[二代 · 数据可用性清单](gen2/data_inventory.md)。盘点脚本与输出在 `runs/gen2_inventory/`（不进 git）。
+- 范围：三个中层局部效果判断，即 #3 上层抽屉已开、#4 碗已放进上层抽屉并放稳、碗已拿稳（持物中）。
+- 结论：现成数据够做终局层面的对照，不够做逐步检测器的训练与评估。
+  - 有逐步状态的只有示教（正常成功）和旧任务链的少数运行：任务 3 300 回合、旧任务链 C2 400 回合，来自 3 个增量旧模型、同一组 50 个起点；
+  - 这些运行都没有逐步已发命令，也没有逐步抓取或接触标签；
+  - 完成事件之后几乎没有观察窗口；
+  - 有逐步记录的失败很少：任务 3 阶段 1 失败 27 条，阶段 2 失败 36 个。
+- 已核事实：审阅时的四条复核都相符，补充见清单第 3 节。
 
-**下一步**：等审阅。不做任何追加实验（不加种子、不扩量、不改判据）。
+**下一步**：V2.0 数据可用性清单已由 Claude 单独审阅（2026-12-23，Astra 未参与）；下一步由 Jingqi 定，暂不开始（不补录、不跑仿真）。
+
+**停止条件**：不补录、不跑仿真、不训练，不改 src/、scripts/、tests/。
 
 ## 已确定的条件
 
@@ -34,7 +37,8 @@
 
 ## 继续工作
 
-- 先读[本阶段记录](demogen/eval.md)与 `runs/demogen/e0/`、`runs/demogen/e1*/`；上一阶段见 [t.md](demogen/t.md) 与 `runs/demogen/t/`（report.md 第 7 节是断电与恢复）；
+- 二代 V2.0 的数据清单见 [gen2/data_inventory.md](gen2/data_inventory.md) 与 `runs/gen2_inventory/`。
+- 示教生成 v2 先读[本阶段记录](demogen/eval.md)与 `runs/demogen/e0/`、`runs/demogen/e1*/`；上一阶段见 [t.md](demogen/t.md) 与 `runs/demogen/t/`（report.md 第 7 节是断电与恢复）；
   G3 见 [g3.md](demogen/g3.md) 与 `runs/demogen/g3a/`、`g3b/`；G2 的记录在 [g2.md](demogen/g2.md)。
 - 更远的训练与评估计划见[主实验](demogen/plan.md)和[冻结设计](demogen/design.md)。
 - [历史清单](progress_history.md)保留当时判断，其他实验查[索引](README.md)。
