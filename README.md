@@ -2,50 +2,112 @@
 
 [中文](README_zh.md) | **English**
 
-**Cerebel** is the *middle layer* of a hierarchical robot control system. The name comes from the cerebellum: it turns high-level intent into coordinated, precise motion.
+**Cerebel is the middle layer of a hierarchical robot control system.**
+Named after the cerebellum, it turns language instructions into coordinated motion
+using numeric scene state and proprioception.
 
-```
-High level: multimodal LLM (slow, ~1 Hz)      — understands the task, splits it into subtasks,
-   │                                             picks skills, decides when the whole task is done
-   │  atomic instruction (language)
-   ▼
-Middle layer: Cerebel (this project)          — atomic instruction + numeric object/fixture state
-   ▲                                             + proprioception → actions
-   │  numeric state of objects / fixtures
-   │
-Fast perception: pose tracker (≥10 Hz)        — continuously reports object poses
-                                                 (ground truth in simulation)
-```
+[Installation](#installation) · [Training and evaluation](#training-and-evaluation) ·
+[Skill learning](#proposed-architecture-for-skill-learning) · [Project notes in Chinese](docs/README.md)
 
-The middle layer **never sees raw images**. Its inputs are a language instruction, numeric object/fixture state, and proprioception; images go to the high level.
+## Current architecture
 
-## Design principles
+For “open the top drawer and put the bowl inside,” the planner issues two instructions.
+Cerebel executes each one and reports events such as completion or a stall.
+The planner decides whether the **whole task** is complete.
 
-- **Generality over benchmark success rate.** No hand-crafted special cases for particular objects or simulators. Every object uses the same representation, so any perception module that outputs object poses can be plugged in directly.
-- **Clear interfaces, replaceable modules.** The high level, the middle layer and the environment are connected through fixed protocols, so users can choose their own high-level model, or swap the simulator for another one or a real robot.
-- **Pretrained language encoder, not a learned ID table.** The middle layer must understand instructions that are worded differently but mean the same thing.
-- **Contact sensors (tactile, force) feed the middle layer directly** in the future; semantic sensors (vision, speech) go to the high level.
-
-## Current environment and models
-
-- **Simulator**: [LIBERO-Goal](https://github.com/Lifelong-Robot-Learning/LIBERO) (10 tasks sharing one kitchen scene), robosuite + MuJoCo, end-effector delta control (OSC) at 20 Hz.
-- **Middle layer**: a Transformer diffusion policy with a token interface — objects and fixture sites are set modalities (order-independent), fixture joints and proprioception are low-dimensional modalities, and the instruction is a frozen CLIP text embedding. It knows 11 atomic instructions (the compound task "open the top drawer and put the bowl inside" is split into two).
-- **Fast perception**: simulator ground truth for now.
-- **High level**: either a scripted plan (for evaluation) or an LLM through the OpenAI API, which looks at the front camera, receives the middle layer's events, picks instructions from the skill library, and makes the final call on whether the whole task is done.
-- **Training data**: object and fixture state recovered by replaying the LIBERO demos frame by frame, plus counterfactual augmentation (changing task-irrelevant fixture joints or objects) so that a skill does not depend on task-irrelevant state.
-
-## Layers and interfaces
-
-```
-High level Planner ── instruction ──▶ MiddleLayer ── motion command ──▶ control adapter ──▶ Scene
-        ▲                                 │   ▲                                                │
-        └───────────── event ─────────────┘   └──────── state (latest from the scene) ◀───────┘
+```mermaid
+flowchart LR
+    P["Planner"] -->|Instruction| M["Cerebel"]
+    M -->|Event| P
+    M -->|Motion| A["Control adapter"]
+    A --> S["Simulator"]
+    S -->|Numeric state| M
 ```
 
-- `cerebel/protocols.py` (numpy only) defines the data types (state, state spec, control spec, motion commands, events and commands) and three protocols: `Scene` (environment), `Planner` (high level) and `MiddleLayer`. Any implementation that satisfies a protocol can be swapped in.
-- `cerebel/control.py`: the control adapter turns the middle layer's motion commands into the environment's control commands (scales, gripper conventions). Unsupported combinations raise; out-of-range commands are counted, not clipped.
-- State has a single source, the environment: the run loop holds the latest state returned by the scene.
-- Dependency rules are enforced by a test (`tests/test_layering.py`): the protocols, the control adapter, the runtime and the high level do not depend on LIBERO, the training data or ROS. LIBERO only appears under `cerebel/envs/libero/` and is loaded on demand. ROS2 will be added later as one replaceable transport layer, not part of the core.
+The vision-language planner can inspect camera images. **Cerebel never receives raw images.**
+Fast perception supplies the spatial information needed to guide motion, a design
+inspired by the dorsal visual stream. The simulator currently supplies this state
+directly. The design targets pose updates at 10 Hz or faster, while the planner
+can check progress about once a second and react to events between checks.
+
+### Design principles
+
+- **Use a common representation.** Every object has the same pose format. Avoid rules specific to a particular object or benchmark.
+- **Keep modules replaceable.** The planner, middle layer and scene communicate through explicit protocols.
+- **Preserve language.** A pretrained text encoder lets us test whether a skill transfers to a paraphrased instruction.
+- **Keep feedback local.** Future force and tactile measurements would go directly to the middle layer.
+
+### Environment and models
+
+- [LIBERO-Goal](https://github.com/Lifelong-Robot-Learning/LIBERO) provides 10 tasks in one kitchen scene.
+  The arm runs at 20 Hz in robosuite and MuJoCo.
+- One Transformer diffusion policy serves **11 instructions**. The drawer task is split into two at the
+  first frame where the simulator reports the top drawer open. Other instructions can span an entire
+  pick-and-place sequence. [Observations and task boundaries](docs/observations.md)
+- The policy uses frozen CLIP text embeddings, sets of object and site tokens, fixture joint values
+  and proprioception. Training uses replayed demonstrations and counterfactual changes to
+  task-irrelevant fixtures and objects. [Data pipeline](docs/data.md)
+- A scripted planner or a multimodal model via the OpenAI API selects instructions.
+  The model can inspect the front camera and react to events. [Planner details](docs/upper.md)
+
+### Interfaces
+
+[Scene, Planner and MiddleLayer](src/cerebel/protocols.py) define the contracts.
+The runtime keeps the latest state returned by the scene. The [control adapter](src/cerebel/control.py)
+converts motion commands to the selected control mode and rejects unsupported combinations.
+[Dependency tests](tests/test_layering.py) keep the core independent of LIBERO, training data and ROS.
+
+## Proposed architecture for skill learning
+
+**The following capabilities are proposed and remain untested.**
+The current policy can put a bottle on a rack. Its interface has no
+separate command to pick up the bottle and wait for a destination. Can that skill be learned
+from complete demonstrations, then reused in a longer routine?
+
+```mermaid
+flowchart TB
+    D["Full demonstrations"] --> F["Discover and test candidate skills"]
+    P["Planner"] -->|Goal and object| C
+    subgraph B["Proposed middle layer"]
+        L["Verified skill library"] --> C["Select or switch skills"]
+        C --> E["Closed-loop skill execution"]
+    end
+    F --> L
+    O["Scene state and proprioception"] --> C
+    O --> E
+    E --> A["Control adapter and robot"]
+    A -. Practice outcomes .-> C
+```
+
+**Discover a skill.** Look for recurring changes in the relationship between the gripper and
+objects across demonstrations. Merge neighboring segments at multiple time scales without
+providing phase labels or task IDs. For each candidate, learn when it can start, how to act on
+feedback and when to stop. Only register it after verifying its effect from new starting states.
+The selector can then match a desired effect, such as holding an object securely, to a skill
+that can start in the current state. A human-readable name can come later.
+
+**Test reuse.** Ask the candidate to lift a bowl with the destination withheld. Once it stops,
+check that the bowl is held securely. From the same handoff state, test both placing it on a plate
+and placing it on the stove. Compare against fixed-length segments and simple gripper event rules.
+The bottle demonstrations suggest two different grasps. Try each with both the rack and the
+cabinet top before deciding whether a single grasp works for both.
+
+**Learn through practice.** The planner first demonstrates a sequence. A proposed selection policy
+would then practice when to switch between existing skills, keeping their motion policies frozen.
+For example, compare switching to bowl placement now with pulling the drawer a little farther first.
+After a restart, test whether one goal suffices without further guidance. Compare against a conditional
+script and an equal amount of additional imitation. Count a planner takeover separately from
+independent success.
+
+**Reuse missed placements.** A controlled release that misses its target can supply another training
+example with the actual resting position as the goal. Keep the original failure on record and screen
+out slips and uncontrolled bounces. During execution the policy receives only the requested goal and
+observations available so far.
+
+The proposed segmentation draws on [BUDS](https://arxiv.org/abs/2109.13841) and
+[CompILE](https://arxiv.org/abs/1812.01483). The proposed relabeling borrows from
+[HER](https://arxiv.org/abs/1707.01495) and uses the supervised approach of
+[GCSL](https://arxiv.org/abs/1912.06088).
 
 ## Installation
 
@@ -76,13 +138,19 @@ Notes:
 hf download yifengzhu-hf/LIBERO-datasets --repo-type dataset --include "libero_goal/*" --local-dir data/LIBERO-datasets
 
 python scripts/extract_states.py         # replay the demos frame by frame; extract object / fixture / robot state
-python scripts/verify_extraction.py      # verify the extraction against independent sources (XML text, raw records)
 python scripts/compute_split_points.py   # split point of the compound task (first frame where the top drawer's open predicate holds)
 python scripts/encode_instructions.py    # CLIP embeddings: instructions, paraphrases, element names
 python scripts/compute_start_regions.py  # start region of each instruction (for repositioning between skills)
 python -u scripts/augment_fixtures.py    # counterfactual fixture-joint augmentation
 python -u scripts/augment_objects.py     # object-state augmentation
 python -m cerebel.data.libero_goal       # dataset self-check
+```
+
+If you kept the older fixed-placement extraction, the following command checks both versions
+against the recorded XML and robot state. Skip this comparison on a fresh install.
+
+```bash
+python scripts/verify_extraction.py --old data/cerebel/libero_goal_states_v1_fixed_placement.hdf5
 ```
 
 The raw LIBERO hdf5 files **do not contain object poses**, only images and robot state; object and fixture state is read after setting the simulator state at every frame (open-loop replay of the demo actions accumulates error). Fixture placement (cabinet, stove, wine rack) is not in the simulator state either: each demo's recorded placement lives only in its `model_file` and must be restored before replay.
@@ -123,8 +191,13 @@ The 72-dim observation (`cerebel.obs.libero_goal.build_obs`) uses one uniform fo
 | 70–71 | Gripper finger positions |
 
 - **6D orientation** = the first two columns of the rotation matrix: continuous and unique, unlike quaternions (±q double cover and jumps).
-- **Token interface**: the 72 dims are split into objects (set), sites (set), fixture, proprio and instruction; each feature is normalized, with set elements sharing statistics.
-- **Actions** (7-dim): Δposition 3 + Δorientation (axis-angle) 3 + gripper 1 (-1 open, +1 close). These are deltas, not absolute positions.
+- **Policy inputs.** The 72 values describe objects, sites, fixture joints and the robot.
+  The language embedding is a separate input. Elements within each set share normalization statistics.
+- **Default actions** (`eef_delta`, 7 values) encode a position change, an axis-angle rotation
+  and a gripper command (−1 open, +1 close).
+- **Target poses** (`--action_space eef_target`, 10 values) encode a position and 6D orientation
+  in the robot base frame plus the gripper command. Evaluate these checkpoints with
+  `scripts/eval_libero.py --control absolute`. [Control conventions](docs/architecture.md)
 
 ## Project layout
 
@@ -138,12 +211,14 @@ cerebel/
 │   ├── obs/                # observation definition (shared by the runtime and the training data)
 │   ├── policies/           # Transformer diffusion policy and its normalizer; rebuilding a policy from a checkpoint
 │   ├── data/               # training datasets (LIBERO-Goal; Push-T, legacy)
+│   ├── demogen/            # demonstration generation, replay and validation
 │   ├── evaluation/         # task-chain definitions, diagnostic observation transforms, evaluation metrics, failure classification
 │   ├── interface/          # any sensor modality → tokens
 │   └── envs/
 │       ├── libero/         # LIBERO-Goal scene (Scene implementation), object tables, fixture placement, offline-tool entry point
 │       └── render.py       # video recording
 ├── scripts/                # data pipeline, training, evaluation, task chains, LLM high level, interactive mode, analysis; refactor/ holds the verification tools for code changes
+├── docs/                   # architecture, experiments and verification notes (Chinese)
 ├── tests/                  # unit tests: python tests/<file>.py or pytest tests/
 ├── runs/                   # checkpoints and logs, not tracked by git
 ├── data/                   # not tracked by git
