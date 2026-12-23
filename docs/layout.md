@@ -81,7 +81,8 @@ cerebel/
 │   ├── filter_object_variants.py  # 从物体变体文件里删掉一类变体（留一法），其余原样复制并逐个核对
 │   ├── train_pusht.py       # Push-T 训练（warm-up + 余弦学习率、EMA、梯度裁剪、可选环境评估；Push-T 遗留）
 │   ├── demogen.py           # 示教生成 v2 的各阶段（p1 / p3 / p2 / p25 / p26 / p26b / p26c / p4 / p4b / g1 / g2a / g2b / g0c / g2d / g2f / g2o / g3a / g3b / t / e / e0）→ runs/demogen/<阶段>/（g2a → g2_audit/，g2b → g2_bowl/，g0c → g2_proxy/，g2d → g2_dual/，g2f → g2_fix/，g2o → g2_obj/，g3a → g3a/，g3b → g3b/，t → t/：T 正式训练的 18 个运行目录、逐轮核对、验收与报告，断电恢复的记录在 t/recovery/；
-│   │                        #   e：E1 的作业清单 → e1/plan.json，评估队列 run / check / repair（--dir 作业目录）；e0 → e0/：用旧模型验证评估管线）
+│   │                        #   e：E1 的作业清单 → e1/plan.json（--outdir 写新版清单，如 e1_v2/），评估队列 run / check / repair（--dir 作业目录），
+│   │                        #   analyze（E1 的齐全与对齐核对、D5、G_rel 诊断与报告 → <目录>/analysis/）；e0 → e0/：用旧模型验证评估管线）
 │   ├── eval_ckpt.py         # 用更多回合单独评估 Push-T checkpoint（从同目录导入 train_pusht，脚本之间仅剩的一处导入；Push-T 遗留）
 │   └── refactor/            # 结构重构的核对工具（见"重构核对工具"）：run_golden.sh、check_golden.sh、trace_diff.py、train_smoke.sh、train_trace_diff.py
 ├── tests/                   # 单元测试：python tests/<文件>.py 或 pytest tests/

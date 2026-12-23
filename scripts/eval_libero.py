@@ -34,6 +34,8 @@
            （cerebel.policies.loading.weights_digest，与 train_libero.py 的摘要同一算法），不符就拒绝运行。
 
 输出：每条指令的成功率 ± 标准误 √(p(1-p)/n)、成功回合的平均步数、混淆矩阵；
+     挪动类条件下一条指令的每个计划回合都跳过了（各有原因）时 n = 0：照常写出跳过记录，成功率、标准误记 null（平均时不计）；
+     没有原因的 n = 0 报错。
 结果存成 JSON（默认在 checkpoint 旁边的 eval_<名字>_n<回合数>_s<种子>/results.json），视频在同一目录的 videos/ 下。
 """
 import argparse, json, os, re, time                                 # 标准库
@@ -135,6 +137,18 @@ def load_ref_main(path, args, todo):
     if missing:
         raise SystemExit(f"--displace_from 里没有指令 {missing}")
     return out
+
+
+def skip_reason(s):
+    """跳过记录的原因（没有原因时返回 None）：real / obs 是每次尝试的无效原因（"moved:…"、"dz=…"、"goal_true" 等），
+    obs_ref 是拿不到主测方向的原因（main_skipped / main_zero_offset / main_missing）。"""
+    d = s.get("displace") or {}
+    if d.get("mode") == "obs_ref":
+        return d.get("why")
+    att = d.get("attempts") or []
+    if d.get("ok") is False and att and len(att) == d.get("tries") and all(a.get("invalid") for a in att):
+        return ";".join(a["invalid"] for a in att)
+    return None
 
 
 def fmt_goal(goal):                                                 # [['in', 'a', 'b']] → "in(a, b)"
@@ -412,11 +426,13 @@ def main():
                                                                      f"{'succ' if r['success'] else 'fail'}.mp4")))
             episodes.append(r)
         n = len(episodes)
+        if n == 0 and not (args.displace and len(skipped) == args.episodes > 0 and all(map(skip_reason, skipped))):
+            raise SystemExit(f"#{k}：没有跑任何回合，而且不是每个计划回合都有带原因的跳过记录")
         succ = [e for e in episodes if e["success"]]
-        p = len(succ) / n
+        p = len(succ) / n if n else None                            # n = 0：每个计划回合都跳过了（各有原因），成功率记 null
         res = {"index": k, "text": spec["text"], "task_id": spec["task_id"], "goal": spec["goal"],
                "start_source": source, "n": n, "successes": len(succ), "success_rate": p,
-               "stderr": float(np.sqrt(p * (1 - p) / n)),
+               "stderr": float(np.sqrt(p * (1 - p) / n)) if n else None,
                "mean_steps_success": float(np.mean([e["steps"] for e in succ])) if succ else None,
                "goal_true_at_start": sum(e["goal_true_at_start"] for e in episodes),
                "episodes": episodes}
@@ -433,7 +449,8 @@ def main():
         elif args.displace:
             retried = sum(e["displace"]["tries"] > 1 for e in episodes)
             warn += f"  挪动：{len(skipped)} 回合 {DISPLACE_TRIES} 次都无效（未跑），{retried} 回合重抽过方向"
-        print(f"#{k:<2d} {len(succ):3d}/{n:<3d} {p:6.1%} ± {res['stderr']:5.1%}  成功平均 {steps:>5} 步  "
+        rate = f"{p:6.1%} ± {res['stderr']:5.1%}" if n else f"{'—':>6} ± {'—':>5}"
+        print(f"#{k:<2d} {len(succ):3d}/{n:<3d} {rate}  成功平均 {steps:>5} 步  "
               f"{time.time() - t0:4.0f}s  {spec['text']}{warn}", flush=True)
     if scene is not None:
         scene.close()
@@ -459,8 +476,9 @@ def main():
             else:
                 cells.append(f"{counts[i, j]:>4}" + ("*" if available[i, j] < res["n"] else " "))
         print(f"  #{i:<2d} " + "".join(cells))
-    mean_rate = float(np.mean([r["success_rate"] for r in results]))
-    print(f"\n{len(results)} 条指令的平均成功率 {mean_rate:.1%}")
+    rates = [r["success_rate"] for r in results if r["success_rate"] is not None]   # n = 0 的指令不参与平均
+    mean_rate = float(np.mean(rates)) if rates else None
+    print(f"\n{len(results)} 条指令的平均成功率 {mean_rate:.1%}" if mean_rate is not None else f"\n{len(results)} 条指令都没有跑任何回合，平均成功率记 null")
     for k, t in enumerate(texts):
         print(f"  #{k:<2d} {t}")
     compare = compare_runs(results, args.compare_to) if args.compare_to else None

@@ -32,6 +32,7 @@
     python -u scripts/demogen.py e --step plan                             # E1 的作业清单（docs/demogen/eval.md；只读 accept.json）→ runs/demogen/e1/plan.json
     python -u scripts/demogen.py e --step run --dir <作业目录> --jobs n    # 评估队列（--retry a,b --why、--mark_infra a --why、--only a,b）
     python -u scripts/demogen.py e --step check --dir <作业目录>           # 重核全部已完成作业的产物；--step repair --file queue.jsonl --why：末尾破损的恢复
+    python -u scripts/demogen.py e --step plan --outdir runs/demogen/e1_v2 # 新版 E1 清单（按当前提交）；--step analyze --dir <清单目录>：E1 的齐全核对与汇总
     python -u scripts/demogen.py e0 --step manifest|lists|plan|neg|conc|fault|analyze   # E0：用旧模型验证评估管线 → runs/demogen/e0/
 """
 import argparse
@@ -10913,7 +10914,9 @@ E_REF_SCALE = 0.0005                                                # 0.5 毫米
 E_CODE = ("src", "scripts", "tests", "environment.yml")             # 运行版本：这些路径相对 plan 的提交不变（文档可以改）
 E_POLL, E_RES_EVERY = 2.0, 10.0
 E_CTRL = (("queue.jsonl", "jsonl"), ("resources.jsonl", "jsonl"), ("recovery.jsonl", "jsonl"), ("queue_state.json", "json"))
-E_REF_WHY = ("main_skipped", "main_zero_offset", "main_missing")    # obs_ref 记为缺失的原因（eval_libero.py）
+E_REF_WHY = ("main_skipped", "main_zero_offset")                    # obs_ref 合法的缺失原因（main_missing 说明主测不全，不算合法）
+E_EP_KEYS = ("success", "steps", "achieved", "unavailable", "goal_true_at_start", "seed", "start", "fixtures")   # eval_libero.py 的 EPISODE_KEYS
+E_NO_SKIP = ("insitu", "repeat", "obsdemo")                         # 这些条件不会跳过回合：回合数必须等于计划
 rel = g3b_rel                                                       # 仓库内的路径写成相对路径
 
 
@@ -11029,14 +11032,16 @@ def e1_models():
 
 
 def e1_plan(cli):
-    """E1 的作业清单（E0 步 1）：只从 accept.json 读路径与哈希，不载入任何 T 权重。→ runs/demogen/e1/plan.json"""
+    """E1 的作业清单（E0 步 1）：只从 accept.json 读路径与哈希，不载入任何 T 权重。→ runs/demogen/e1/plan.json
+    --outdir：写到这个目录（如新版清单 runs/demogen/e1_v2/；作业的输出也在它下面）；不给时与以前相同。已有 plan.json 就拒绝。"""
+    d = Path(cli.outdir) if getattr(cli, "outdir", None) else E1_DIR
     models = e1_models()
-    jobs = [j for m in models for j in e1_model_jobs(m, E1_DIR)]
-    plan = e_plan_new(E1_DIR, jobs, models, jobs_max=None,
+    jobs = [j for m in models for j in e1_model_jobs(m, d)]
+    plan = e_plan_new(d, jobs, models, jobs_max=None,
                       note="E1 的作业清单（E0 写）：只有元数据；jobs_max 由 E0 的并发核对定下后在 E1 开跑时给 --jobs")
     if plan["episodes_total"] != E_PLANNED or plan["n_jobs"] != 18 * 43:
         raise SystemExit(f"清单回合数 {plan['episodes_total']}（应为 {E_PLANNED}）、作业数 {plan['n_jobs']}（应为 774）")
-    p = e_plan_write(E1_DIR, plan)
+    p = e_plan_write(d, plan)
     print(f"E1 清单：{plan['n_jobs']} 个作业、{plan['episodes_total']} 回合 → {p}")
     for c, v in plan["counts"].items():
         print(f"  {c:12s} {v['jobs']:4d} 个作业 {v['episodes']:6d} 回合")
@@ -11133,29 +11138,6 @@ E_TRACE_RESET = r"^reset seed=(-?\d+) fixtures=[01] [0-9a-f]{16}$"
 E_TRACE_STEP = r"^step [0-9a-f]{16} [0-9a-f]{16}$"
 
 
-def e_trace_check(path, eps, in_situ):
-    """逐步摘要的完整性：没有 NUL、每行格式正确；原位作业另核：每个回合恰好一行 reset（种子与回合相同、顺序相同），
-    之后的 step 行数等于该回合的步数（缺行就不符）。"""
-    import re
-    raw = path.read_bytes() if path.exists() else None
-    if raw is None:
-        return {"trace_exists": False}
-    it = {"trace_exists": True, "trace_no_nul": b"\0" not in raw, "trace_newline": raw.endswith(b"\n")}
-    lines = raw.decode(errors="replace").split("\n")[:-1]
-    rr, rs = re.compile(E_TRACE_RESET), re.compile(E_TRACE_STEP)
-    it["trace_format"] = all(rr.match(x) or rs.match(x) for x in lines)
-    if in_situ:
-        blocks = []
-        for x in lines:
-            m = rr.match(x)
-            if m:
-                blocks.append([int(m.group(1)), 0])
-            elif blocks:
-                blocks[-1][1] += 1
-        it["trace_episodes"] = [b[0] for b in blocks] == [e["seed"] for e in eps] and [b[1] for b in blocks] == [e["steps"] for e in eps]
-    return it
-
-
 def e_job_check(job, rec, jobs, st):
     """一个作业的产物：日志与 results.json 没有 NUL、能解析、回合种子恰为计划的范围（不重、不缺）、命令参数与身份核对相符、
     事件 / 全精度记录 / 参照方向 / target_check / 逐步摘要齐全。→ {"items", "ok", "complete", "summary"}；
@@ -11188,6 +11170,11 @@ def e_job_check(job, rec, jobs, st):
         it["seeds_exact"] = sorted(seeds) == list(range(job["seeds"][0], job["seeds"][1] + 1))
         it["episode_order"] = [e["seed"] for e in eps] == sorted(e["seed"] for e in eps)
         it["counts"] = res["n"] == len(eps) and res["successes"] == sum(bool(e["success"]) for e in eps)
+        it["rates"] = (res["success_rate"] is None and res["stderr"] is None) if not eps else isinstance(res["success_rate"], float)
+        if job["cond"] in E_NO_SKIP:                               # 原位、零扰动复跑、obs_demo：回合数等于计划，不许跳过
+            it["no_skip"] = len(eps) == job["episodes"] and not sk
+        if not eps:                                                 # n = 0 只在每个计划种子都有合法跳过原因时才算完成
+            it["n0_legal"] = job["displace"] in ("real", "obs", "obs_ref") and len(sk) == job["episodes"]
         ea = rep["eval_args"]
         want_from = None
         if job["depends"]:
@@ -11207,8 +11194,10 @@ def e_job_check(job, rec, jobs, st):
             it["offset_full"] = all("offset_full" in e["displace"] for e in eps)
         if job["displace"] == "real":
             it["settled_full"] = all("settled_pos_full" in e["displace"] and "start_pos_full" in e["displace"] for e in eps)
-        if job["displace"] in ("real", "obs"):
-            it["skipped_invalid"] = all(s["displace"]["ok"] is False and s["displace"]["tries"] >= 1 for s in sk)
+        if job["displace"] in ("real", "obs"):                      # 每个跳过都有原因：几次尝试都无效，逐次记了原因
+            it["skipped_invalid"] = all(s["displace"]["ok"] is False and s["displace"]["tries"] >= 1
+                                        and len(s["displace"]["attempts"]) == s["displace"]["tries"]
+                                        and all(a.get("invalid") for a in s["displace"]["attempts"]) for s in sk)
         if job["displace"] == "obs_ref":
             it["ref_fields"] = all(e["displace"].get("mode") == "obs_ref" and "unit" in e["displace"] for e in eps)
             it["ref_missing_reason"] = all(s["displace"].get("why") in E_REF_WHY for s in sk)
@@ -11445,12 +11434,685 @@ def e_repair(cli):
     print(f"repair：{cli.file} 保留 {keep} 行（{pos} 字节），去掉末尾 {len(rest)} 字节（NUL {rec['removed_nul']}）；原件 {rel(bak)}")
 
 
+# ---------------- 逐步摘要：按块读、前缀比较（E1 的零扰动复跑） ----------------
+def e_trace_read(path):
+    """读逐步摘要 → {"exists", "no_nul", "newline", "format", "blocks": [(种子, [行…]), …]}。每块从一行 reset 开始；
+    最后不以换行结尾的半行不算进块（newline = False）；reset 之前的 step 行与认不出的行都记为格式不符。"""
+    import re
+    if not path.exists():
+        return {"exists": False, "no_nul": False, "newline": False, "format": False, "blocks": []}
+    raw = path.read_bytes()
+    out = {"exists": True, "no_nul": b"\0" not in raw, "newline": raw.endswith(b"\n"), "format": True, "blocks": []}
+    rr, rs = re.compile(E_TRACE_RESET), re.compile(E_TRACE_STEP)
+    for x in raw.decode(errors="replace").split("\n")[:-1]:
+        m = rr.match(x)
+        if m:
+            out["blocks"].append((int(m.group(1)), [x]))
+        elif rs.match(x) and out["blocks"]:
+            out["blocks"][-1][1].append(x)
+        else:
+            out["format"] = False
+    return out
+
+
+def e_trace_check(path, eps, in_situ):
+    """逐步摘要的完整性：没有 NUL、以换行结尾、每行格式正确；原位作业另核：每个回合恰好一块（reset 的种子与回合相同、顺序相同），
+    块里的 step 行数等于该回合的步数（缺行就不符）。"""
+    t = e_trace_read(path)
+    if not t["exists"]:
+        return {"trace_exists": False}
+    it = {"trace_exists": True, "trace_no_nul": t["no_nul"], "trace_newline": t["newline"], "trace_format": t["format"]}
+    if in_situ:
+        b = t["blocks"]
+        it["trace_episodes"] = [s for s, _ in b] == [e["seed"] for e in eps] and [len(x) - 1 for _, x in b] == [e["steps"] for e in eps]
+    return it
+
+
+def e_eps_differ(a, b, seeds):
+    """逐回合对照（同回合种子）：EPISODE_KEYS 或事件不同的种子。a、b = {种子: 回合}；a 里没有的种子也算不同。"""
+    return [s for s in seeds if s not in a or s not in b or any(a[s].get(k) != b[s].get(k) for k in E_EP_KEYS)
+            or a[s].get("events") != b[s].get("events")]
+
+
+def e_trace_prefix(a_path, a_eps, b_path, b_eps, n):
+    """零扰动复跑的前缀比较（eval.md 2.2）：a = 原位（如 200 回合），b = 复跑（n 回合）。
+    先逐份核完整（e_trace_check 的原位规则：块的种子与计划顺序相符、step 行数等于步数、没有 NUL、以换行结尾、没有半行），
+    再核 b 的回合种子恰为 a 的前 n 个，最后按回合种子比较这 n 个：EPISODE_KEYS、事件，以及摘要的整块逐行。
+    不整份比，也不只比交集。a_eps、b_eps 是 results.json 里的回合列表（计划顺序）。"""
+    ca, cb = e_trace_check(a_path, a_eps, True), e_trace_check(b_path, b_eps, True)
+    seeds = [e["seed"] for e in b_eps]
+    prefix = [e["seed"] for e in a_eps][:n]
+    ga, gb = dict(e_trace_read(a_path)["blocks"]), dict(e_trace_read(b_path)["blocks"])
+    ea, eb = {e["seed"]: e for e in a_eps}, {e["seed"]: e for e in b_eps}
+    blocks = [s for s in seeds if s not in ga or ga[s] != gb.get(s)]
+    epis = e_eps_differ(ea, eb, seeds)
+    r = {"a_complete": all(ca.values()), "b_complete": all(cb.values()), "a_failed": [k for k, v in ca.items() if not v],
+         "b_failed": [k for k, v in cb.items() if not v], "seeds_prefix": seeds == prefix and len(seeds) == n, "n": len(seeds),
+         "blocks_differ": blocks[:20], "episodes_differ": epis[:20], "steps": sum(len(gb.get(s, [])) - 1 for s in seeds)}
+    r["ok"] = r["a_complete"] and r["b_complete"] and r["seeds_prefix"] and not blocks and not epis
+    return r
+
+
+# ---------------- E1 的分析器（e --step analyze；只读产物，不跑仿真） ----------------
+E1_REF_PLAN = E1_DIR / "plan.json"                                  # 原 E1 清单（只读）：新版清单规范化后要与它相同
+E1_MAIN_OF = {"ref_obsdemo": "obsdemo", "ref_obs5": "obs5", "ref_irr5": "irr5"}
+E1_EXT = {"C3": "C1", "C4": "C2", "C6": "C5"}
+E1_CONFIGS = ("C1", "C2", "C3", "C4", "C5", "C6")
+E1_SEEDS = (0, 1, 2)
+E1_DSUP_BINS = ("0~1", "1~2", "2~3", "≥3")                         # d_sup 分层（厘米）
+E1_DEMO_KEYS = ("demo_point", "offset", "offset_full", "dist", "in_range", "n_in_range")   # obs_demo 跨模型只比所选示教点、偏移、回退字段
+E1_REAL_KEYS = ("ok", "offset", "tries", "attempts", "actual", "start_pos_full", "settled_pos_full")
+
+
+def e_plan_root(plan):
+    roots = {j["out"].split("/jobs/")[0] for j in plan["jobs"]}
+    assert len(roots) == 1, roots
+    return roots.pop()
+
+
+def e_plan_norm(plan):
+    """清单规范化（2.4）：去掉运行提交、生成时间，输出根目录换成占位符；其余逐字段保留。"""
+    p = json.loads(json.dumps(plan))
+    root = e_plan_root(p) + "/jobs/"
+    p.pop("run_version", None)
+    p.pop("created", None)
+    for j in p["jobs"]:
+        j["out"] = "<root>/jobs/" + j["out"][len(root):]
+    return p
+
+
+def e_plan_diff(a, b, path=""):
+    """两份规范化清单的不同之处（路径列表，最多 20 个）。"""
+    if isinstance(a, dict) and isinstance(b, dict):
+        out = [f"{path}/{k}" for k in sorted(set(a) ^ set(b))]
+        for k in sorted(set(a) & set(b)):
+            out += e_plan_diff(a[k], b[k], f"{path}/{k}")
+        return out[:20]
+    if isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b):
+            return [f"{path}: 长度 {len(a)} / {len(b)}"]
+        out = []
+        for i, (x, y) in enumerate(zip(a, b)):
+            out += e_plan_diff(x, y, f"{path}[{i}]")
+        return out[:20]
+    return [] if a == b else [path]
+
+
+def e1_load(plan, st):
+    """全部作业的产物：{作业名: {"job", "out", "rep", "res", "list"（回合列表）, "eps"（{种子: 回合}）, "skipped"（{种子: 记录}）}}。"""
+    L = {}
+    for j in plan["jobs"]:
+        out = e_out(j, st["jobs"][j["name"]])
+        rep = json.load(open(ROOT / out / "results.json"))
+        res = rep["per_instruction"][0]
+        L[j["name"]] = {"job": j, "out": out, "rep": rep, "res": res, "list": res["episodes"],
+                        "eps": {e["seed"]: e for e in res["episodes"]}, "skipped": {e["seed"]: e for e in res.get("skipped_episodes", [])}}
+    return L
+
+
+def e1_ref_check(m, x):
+    """参照作业 x ↔ 主测 m（两者都是 e1_load 的一项）：同模型、指令、物体、种子段；单位方向逐位相同（follow.ref_direction）；
+    参照缺失的回合恰为主测跳过的回合（main_skipped）或主测偏移为零的回合（main_zero_offset）。→ 不符的说明（空 = 相符）。"""
+    from cerebel.evaluation.follow import ref_direction
+    j, mj = x["job"], m["job"]
+    why = []
+    if (mj["model"], mj["k"], mj["object"], mj["seeds"], mj["cond"]) != (j["model"], j["k"], j["object"], j["seeds"], E1_MAIN_OF[j["cond"]]):
+        why.append("依赖的主测不是同模型、指令、物体、种子段")
+    rd = ref_direction(m["eps"], x["eps"])
+    zero = sorted(s for s, r in x["skipped"].items() if r["displace"].get("why") == "main_zero_offset")   # 主测有、参照没跑的只能是零偏移
+    if rd["same"] != rd["n"] or rd["missing_main"] or rd["extra"] != zero:
+        why.append(f"方向不一致或缺配：{ {k: v for k, v in rd.items() if k != 'n'} }")
+    for s, r in x["skipped"].items():
+        w = r["displace"].get("why")
+        zero = s in m["eps"] and not any(m["eps"][s]["displace"]["offset_full"][:2])
+        if not ((w == "main_skipped" and s in m["skipped"]) or (w == "main_zero_offset" and zero)):
+            why.append(f"回合 {s} 的缺失原因 {w} 与主测不符")
+    return why[:5]
+
+
+def e1_cross_check(ref, x, keys):
+    """跨模型的一致性：同一作业（指令、条件）在两个模型上，有效 / 跳过的回合相同，跳过记录相同，有效回合的 keys 逐位相同。→ 不符的说明。"""
+    if sorted(x["eps"]) != sorted(ref["eps"]) or sorted(x["skipped"]) != sorted(ref["skipped"]):
+        return ["有效 / 跳过的回合不同"]
+    out = []
+    if any(x["skipped"][s]["displace"] != ref["skipped"][s]["displace"] for s in ref["skipped"]):
+        out.append("跳过记录不同")
+    d1 = [s for s in ref["eps"] if any(x["eps"][s]["displace"].get(k) != ref["eps"][s]["displace"].get(k) for k in keys)]
+    if d1:
+        out.append(f"回合 {d1[:5]} 的挪动记录不同")
+    return out
+
+
+def e1_geo(real_eps, U, O):
+    """真实挪动的几何（与模型无关）：每个有效回合的扇区（落稳后相对挪动前的实际位移方向，G1 的定义）、d_sup（落稳 xy 到最近支撑点）。"""
+    from cerebel.evaluation import d5 as D
+    geo = {}
+    for s, e in real_eps.items():
+        dp = e["displace"]
+        a = np.array(dp["settled_pos_full"]) - np.array(dp["start_pos_full"])
+        geo[s] = {"sector": D.sector(a[:2]), "d_sup_union": D.d_sup(dp["settled_pos_full"][:2], U),
+                  "d_sup_original": D.d_sup(dp["settled_pos_full"][:2], O)}
+    return geo
+
+
+def e1_strata(base_eps, real_eps, geo):
+    """R_paired 的分层（只描述）：基线成功的回合里，按扇区、按 d_sup 档（厘米）计 [扰动也成功, 基线成功]。"""
+    bins = lambda v: E1_DSUP_BINS[min(int(v * 100), 3)]
+    t = {"sector": {}, "d_sup_union": {}, "d_sup_original": {}}
+    for s in real_eps:
+        if not base_eps[s]["success"]:
+            continue
+        for key, lab in (("sector", geo[s]["sector"]), ("d_sup_union", bins(geo[s]["d_sup_union"])), ("d_sup_original", bins(geo[s]["d_sup_original"]))):
+            c = t[key].setdefault(str(lab), [0, 0])
+            c[1] += 1
+            c[0] += bool(real_eps[s]["success"])
+    return t
+
+
+def e1_checks(d, plan, ref_plan, st):
+    """齐全与对齐（2.3）：任何一条不过就不出判定。→ (C, L)；C["ok"] 为总判；L 是 e1_load 的产物（齐全不过时为 None）。"""
+    jobs = {j["name"]: j for j in plan["jobs"]}
+    C = {}
+    na, nb = e_plan_norm(plan), e_plan_norm(ref_plan)
+    C["manifest"] = {"same_as_ref": na == nb, "diff": e_plan_diff(na, nb)}
+    outs = [e_out(j, st["jobs"][j["name"]]) for j in plan["jobs"]]
+    C["jobs"] = {"n": len(jobs), "episodes_total": plan["episodes_total"], "unique_out": len(set(outs)) == len(outs),
+                 "retry1": sorted(n for n in jobs if st["jobs"][n].get("attempt"))}
+    C["not_done"] = sorted(n for n in jobs if st["jobs"][n]["status"] != "done")
+    bad = {}
+    for n, j in jobs.items():
+        if st["jobs"][n]["status"] == "done":
+            c = e_job_check(j, st["jobs"][n], jobs, st)
+            if not c["ok"]:
+                bad[n] = c["failed"]
+    C["job_checks_failed"] = bad
+    C["ok_complete"] = (C["manifest"]["same_as_ref"] and len(jobs) == 774 and plan["episodes_total"] == E_PLANNED and C["jobs"]["unique_out"]
+                        and not C["not_done"] and not bad)
+    if not C["ok_complete"]:
+        C["ok"] = False
+        return C, None
+    L = e1_load(plan, st)
+    # 每个计划种子恰好一条记录
+    seedbad = []
+    for n, x in L.items():
+        j = x["job"]
+        want = list(range(j["seeds"][0], j["seeds"][1] + 1))
+        if (len(x["list"]) != len(x["eps"]) or set(x["eps"]) & set(x["skipped"]) or sorted(list(x["eps"]) + list(x["skipped"])) != want):
+            seedbad.append(n)
+    C["seeds_exact_failed"] = seedbad
+    # 参照 ↔ 主测
+    refbad = {}
+    for n, x in L.items():
+        if x["job"]["cond"].startswith("ref_"):
+            why = e1_ref_check(L[x["job"]["depends"]], x)
+            if why:
+                refbad[n] = why
+    C["ref_alignment_failed"] = refbad
+    # 挪动类与参照 ↔ 同模型同种子的原位回合（起点与设施相同）
+    basebad = {}
+    for n, x in L.items():
+        j = x["job"]
+        if j["cond"] in ("insitu", "repeat"):
+            continue
+        b = L[f"{j['model']}/insitu_i{j['k']}"]["eps"]
+        miss = [s for s, e in list(x["eps"].items()) + list(x["skipped"].items())
+                if s not in b or b[s]["start"] != e["start"] or (s in x["eps"] and b[s]["fixtures"] != e["fixtures"])]
+        if miss:
+            basebad[n] = miss[:10]
+    C["base_alignment_failed"] = basebad
+    # 零扰动复跑 ↔ 原位前 100 回合
+    zero = {}
+    for n, x in L.items():
+        j = x["job"]
+        if j["cond"] != "repeat":
+            continue
+        a = L[f"{j['model']}/insitu_i{j['k']}"]
+        zero[n] = e_trace_prefix(ROOT / (a["out"] + ".trace"), a["list"], ROOT / (x["out"] + ".trace"), x["list"], j["episodes"])
+    C["zero_perturbation"] = {n: {k: v for k, v in r.items()} for n, r in zero.items()}
+    C["zero_failed"] = sorted(n for n, r in zero.items() if not r["ok"])
+    # 跨模型的一致性
+    models = [m["id"] for m in plan["models"]]
+    cross = {}
+    for j in plan["jobs"]:
+        if j["model"] != models[0] or j["cond"] not in ("real5", "obs5", "irr5", "obsdemo"):
+            continue
+        tag = j["name"].split("/", 1)[1]
+        ref = L[j["name"]]
+        keys = E1_REAL_KEYS if j["cond"] == "real5" else E1_DEMO_KEYS if j["cond"] == "obsdemo" else ("offset", "offset_full")
+        diff = [f"{mid}：{w}" for mid in models[1:] for w in e1_cross_check(ref, L[f"{mid}/{tag}"], keys)]
+        if diff:
+            cross[tag] = diff[:5]
+    C["cross_model_failed"] = cross
+    C["ok"] = not (seedbad or refbad or basebad or C["zero_failed"] or cross)
+    return C, L
+
+
+def e1_mean(rows, key):
+    v = [r[key] for r in rows]
+    return float(np.mean(v)) if v else None
+
+
+def e1_missing_count(diag, skipped):
+    """缺配原因按回合去重计数：同一回合有几种原因时合成一个标签（如 unclosed_base+unclosed_pert）；挪动无效的跳过另记。"""
+    by = {}
+    for why, seeds in diag["missing"].items():
+        for s in seeds:
+            by.setdefault(s, set()).add(why)
+    out = {}
+    for s, w in by.items():
+        lab = "+".join(sorted(w))
+        out[lab] = out.get(lab, 0) + 1
+    if skipped:
+        out["skipped"] = len(skipped)
+    return out
+
+
+def e1_pair(L, model, rep, k, name):
+    """一个模型、一条指令、一个条件：与同种子原位回合配对 → (rows, diag)。"""
+    from cerebel.evaluation.follow import pair_rows
+    x = L[f"{model}/{name}"]
+    return pair_rows(L[f"{model}/insitu_i{k}"]["eps"], x["eps"], k, x["res"]["goal"], rep=rep)
+
+
+def e1_tc(eps):
+    """target_check 的每回合最大目标误差：位置（毫米）与朝向（度）的中位、95 分位、最大。"""
+    p = np.array([e["target_check"]["max_pos"] for e in eps]) * 1000
+    o = np.degrees(np.array([e["target_check"]["max_ori"] for e in eps]))
+    f = lambda a: {"median": float(np.median(a)), "p95": float(np.percentile(a, 95)), "max": float(a.max())} if len(a) else None
+    return {"episodes": len(eps), "pos_mm": f(p), "ori_deg": f(o)}
+
+
+def e1_frac(x):
+    from fractions import Fraction
+    return None if x is None else {"num": x.numerator, "den": x.denominator, "value": float(x)} if isinstance(x, Fraction) else x
+
+
+def e1_compute(plan, L):
+    """按"E1 正式评估的设计"原样计算（d5 与 follow）。"""
+    from cerebel.evaluation import d5 as D
+    from cerebel.evaluation.follow import response_summary
+    mods = {m["id"]: m for m in plan["models"]}
+    mid = lambda c, s: f"{c}_s{s}"
+    R = {}
+    # 原位成功率（只描述）
+    R["insitu"] = {m: {k: {"successes": L[f"{m}/insitu_i{k}"]["res"]["successes"], "n": L[f"{m}/insitu_i{k}"]["res"]["n"]} for k in range(11)} for m in mods}
+    # D5
+    tables = {m: {k: D.cluster_table(L[f"{m}/insitu_i{k}"]["eps"]) for k in range(11)} for m in mods}
+    univ = D.universe([tables[m] for m in mods])
+    draws = D.boot_draws(univ)
+    cells = {}
+    for m in mods:
+        for k in E_D5:
+            x = L[f"{m}/real5_i{k}"]
+            c = D.r_paired_cell(L[f"{m}/insitu_i{k}"]["eps"], x["eps"])
+            c.update(skipped=len(x["skipped"]), retried=sum(e["displace"]["tries"] > 1 for e in x["eps"].values()))
+            cells[(m, k)] = c
+    R["r_paired"] = {f"{m}|{k}": {kk: e1_frac(v) for kk, v in c.items()} for (m, k), c in cells.items()}
+    R["d5"] = {}
+    for ext, orig in E1_EXT.items():
+        ni = D.noninferiority({s: tables[mid(ext, s)] for s in E1_SEEDS}, {s: tables[mid(orig, s)] for s in E1_SEEDS}, univ, draws)
+        rc = {(k, s): cells[(mid(ext, s), k)] for k in E_D5 for s in E1_SEEDS}
+        v = D.d5_verdict(rc, ni)
+        R["d5"][ext] = {"orig": orig, "verdict": v,
+                        "r_cells": {f"{k}|{s}": {kk: e1_frac(vv) for kk, vv in c.items()} for (k, s), c in rc.items()},
+                        "noninferiority": {str(it): {"per_seed": {s: e1_frac(x) for s, x in v2["per_seed"].items()}, "pooled": e1_frac(v2["pooled"]),
+                                                     "lb": e1_frac(v2["lb"]), "lb_float": v2["lb_float"], "bound": e1_frac(v2["bound"]),
+                                                     "seed_ok": v2["seed_ok"], "lb_ok": v2["lb_ok"]} for it, v2 in ni.items()}}
+    R["bootstrap"] = {"key": list(D.BOOT_KEY), "B": D.BOOT_B, "clusters": {k: len(v) for k, v in univ.items()}}
+    # G_rel 诊断
+    G = {}
+    for m, md in mods.items():
+        rep = md["rep"]
+        for k in E_D5:
+            g = {}
+            rows, dg = e1_pair(L, m, rep, k, f"obsdemo_i{k}")
+            rr = [r for r in rows if r["kind"] == "rel"]
+            pe = L[f"{m}/obsdemo_i{k}"]["eps"]
+            unc = sum(1 for s in pe if L[f"{m}/insitu_i{k}"]["eps"][s]["events"]["t_c"] is None or pe[s]["events"]["t_c"] is None)
+            g["obsdemo"] = {"G_rel": e1_mean(rr, "G_cmd"), "n": len(rr), "decidable": len(rr) >= D.G_MIN_PAIRS, "unclosed": unc,
+                            "unclosed_rate": unc / len(pe), "fallback": sum(not e["displace"]["in_range"] for e in pe.values()),
+                            "missing": e1_missing_count(dg, {}), "E_follow_median": float(np.median([r["E_cmd"] for r in rr])) if rr else None}
+            if rep == "delta_abs":
+                g["obsdemo"]["G_inc"] = e1_mean(rr, "G_inc")
+            rows, dg = e1_pair(L, m, rep, k, f"obs5_i{k}")
+            rr = [r for r in rows if r["kind"] == "rel"]
+            g["obs5"] = {"G_rel": e1_mean(rr, "G_cmd"), "n": len(rr), "E_follow_mean": e1_mean(rr, "E_cmd"),
+                         "E_follow_median": float(np.median([r["E_cmd"] for r in rr])) if rr else None,
+                         "missing": e1_missing_count(dg, L[f"{m}/obs5_i{k}"]["skipped"])}
+            g["irr"] = {}
+            for o in E_IRR[k]:
+                rows, dg = e1_pair(L, m, rep, k, f"irr5_i{k}_{o}")
+                rr = [r for r in rows if r["kind"] == "irr"]
+                g["irr"][o] = {"G_irr": e1_mean(rr, "G_cmd"), "S_irr": e1_mean(rr, "S_cmd"), "n": len(rr),
+                               "missing": e1_missing_count(dg, L[f"{m}/irr5_i{k}_{o}"]["skipped"])}
+            g["ref"] = {}
+            for cond, tag in [("ref_obsdemo", f"ref_obsdemo_i{k}"), ("ref_obs5", f"ref_obs5_i{k}")] + [("ref_irr5", f"ref_irr5_i{k}_{o}") for o in E_IRR[k]]:
+                rows, dg = e1_pair(L, m, rep, k, tag)
+                q = response_summary(rows)
+                q["G_mean"] = e1_mean(rows, "G_cmd")
+                q["missing"] = e1_missing_count(dg, L[f"{m}/{tag}"]["skipped"])
+                g["ref"][tag] = q
+            G[f"{m}|{k}"] = g
+    R["g"] = G
+    # S_irr 汇总（模型 × 指令 × 物体的均值 → 物体间等权平均 → 三种子中位数）
+    R["s_irr"] = {}
+    for c in E1_CONFIGS:
+        for k in E_D5:
+            cellv = {(s, o): G[f"{mid(c, s)}|{k}"]["irr"][o]["S_irr"] for s in E1_SEEDS for o in E_IRR[k]}
+            R["s_irr"][f"{c}|{k}"] = D.s_irr_summary(cellv, list(E_IRR[k]))
+    # 两个 2×2（G_rel：有效配对 < 80 的格不进；S_irr：物体间平均）
+    R["two_by_two"] = {}
+    for k in E_D5:
+        gm = {(c, s): (lambda x: x["G_rel"] if x["decidable"] else None)(G[f"{mid(c, s)}|{k}"]["obsdemo"]) for c in E1_CONFIGS for s in E1_SEEDS}
+        sm = {(c, s): R["s_irr"][f"{c}|{k}"]["per_seed"][s] for c in E1_CONFIGS for s in E1_SEEDS}
+        R["two_by_two"][k] = {f"{metric}|{grid}": D.effects_2x2(mv, gd) for metric, mv in (("G_rel", gm), ("S_irr", sm))
+                              for grid, gd in (("obj", D.GRID_OBJ), ("rep", D.GRID_REP))}
+    # 暂停扩量规则的表
+    grel = {(c, k, s): {"G": G[f"{mid(c, s)}|{k}"]["obsdemo"]["G_rel"], "n": G[f"{mid(c, s)}|{k}"]["obsdemo"]["n"]}
+            for c in ("C3", "C4", "C6") for k in E_D5 for s in E1_SEEDS if G[f"{mid(c, s)}|{k}"]["obsdemo"]["G_rel"] is not None}
+    R["pause_rule"] = D.pause_rule(grel)
+    # 零扰动核对（齐全核对里已逐块比较）
+    # R_paired 的扇区与 d_sup 分层（只描述）
+    sup = json.load(open(OUT / "g1" / "support.json"))
+    R["strata"] = {}
+    for k in E_D5:
+        U, O = D.support_points(sup, k, "union"), D.support_points(sup, k, "original")
+        geo = e1_geo(L[f"{list(mods)[0]}/real5_i{k}"]["eps"], U, O)       # 挪动与模型无关（齐全核对里已逐位核过）
+        per = {m: e1_strata(L[f"{m}/insitu_i{k}"]["eps"], L[f"{m}/real5_i{k}"]["eps"], geo) for m in mods}
+        du, do = [v["d_sup_union"] for v in geo.values()], [v["d_sup_original"] for v in geo.values()]
+        if not geo:                                                 # 这条指令的真实挪动全部无效（合法的 n = 0）：分层为空
+            R["strata"][k] = {"per_model": per, "n_valid": 0, "sector_count": {}, "d_sup_union_mm": None, "d_sup_original_mm": None}
+            continue
+        R["strata"][k] = {"per_model": per, "n_valid": len(geo),
+                          "sector_count": {str(i): sum(v["sector"] == i for v in geo.values()) for i in range(8)},
+                          "d_sup_union_mm": {"median": 1000 * float(np.median(du)), "p95": 1000 * float(np.percentile(du, 95)), "max": 1000 * max(du)},
+                          "d_sup_original_mm": {"median": 1000 * float(np.median(do)), "p95": 1000 * float(np.percentile(do, 95)), "max": 1000 * max(do)}}
+    # C5、C6 的 target_check
+    R["target_check"] = {}
+    for m, md in mods.items():
+        if md["rep"] != "delta_abs":
+            continue
+        allep = [e for n, x in L.items() if x["job"]["model"] == m for e in x["list"]]
+        R["target_check"][m] = {"all": e1_tc(allep),
+                                "by_cond": {c: e1_tc([e for n, x in L.items() if x["job"]["model"] == m and x["job"]["cond"] == c for e in x["list"]])
+                                            for c in ("insitu", "real5", "obsdemo", "obs5", "irr5", "repeat", "ref_obsdemo", "ref_obs5", "ref_irr5")}}
+    R["predictions"] = e1_predictions(R)
+    return R
+
+
+def e1_judge(results):
+    """合取判定：results 是 [(说明, True / False / None)]；有已知不符 → 不符；否则有不可判定 → 不可判定；否则符合。"""
+    v = [r for _, r in results]
+    return "不符" if False in v else ("不可判定" if None in v else "符合")
+
+
+def e1_predictions(R):
+    """预测对照（eval.md 写定的原文；判法见"E1 的分析口径"）。"""
+    from fractions import Fraction
+    G = R["g"]
+
+    def gdiff(a, b, k):                                             # 三种子差值的中位数；有种子的 G_rel 不可判定（有效配对 < 80）就记 None
+        d = []
+        for s in E1_SEEDS:
+            ga, gb = G[f"{a}_s{s}|{k}"]["obsdemo"], G[f"{b}_s{s}|{k}"]["obsdemo"]
+            if not (ga["decidable"] and gb["decidable"]):
+                return None
+            d.append(ga["G_rel"] - gb["G_rel"])
+        return float(np.median(d))
+
+    def cmp(v, f):
+        return None if v is None else bool(f(v))
+
+    pos = [(f"#{k} {a}−{b}", cmp(gdiff(a, b, k), lambda v: v > 0), gdiff(a, b, k)) for k in (7, 2) for a, b in (("C3", "C1"), ("C4", "C2"))]
+    r7 = [R["r_paired"][f"C4_s{s}|7"] for s in E1_SEEDS]
+    below = [None if c["R_paired"] is None else Fraction(c["R_paired"]["num"], c["R_paired"]["den"]) < Fraction(4, 5) for c in r7]
+    any_below = True if True in below else (None if None in below else False)
+    c43 = [(f"#{k} C4−C3", cmp(gdiff("C4", "C3", k), lambda v: v > -0.1), gdiff("C4", "C3", k)) for k in (7, 2)]
+    sirr = []
+    for k in E_D5:
+        a, b = R["s_irr"][f"C4|{k}"]["median"], R["s_irr"][f"C3|{k}"]["median"]
+        lab = f"#{k} C4 {'—' if a is None else f'{a:.3f}'} 对 C3 {'—' if b is None else f'{b:.3f}'}"
+        sirr.append((lab, None if a is None or b is None else a < b, None if a is None or b is None else a - b))
+    P = {
+        "Astra": [
+            {"text": "#7、#2 上，C3−C1、C4−C2 的 G_rel 三种子差值中位数为正", "cells": pos, "verdict": e1_judge([(x[0], x[1]) for x in pos])},
+            {"text": "C4 的 #7 至少一个种子 R_paired < 0.8", "cells": [(f"种子 {s}", b) for s, b in zip(E1_SEEDS, below)],
+             "verdict": {True: "符合", False: "不符", None: "不可判定"}[any_below]},
+            {"text": "#1 全报", "verdict": "不判（报告口径，不是预测；#1 已全部报告）"},
+            {"text": "C6 与 C4 谁更好不押方向", "verdict": "不判（没有押方向）"}],
+        "Claude": [
+            {"text": "#7、#2 上，C3−C1、C4−C2 的 G_rel 三种子差值中位数 > 0", "cells": pos, "verdict": e1_judge([(x[0], x[1]) for x in pos])},
+            {"text": "C4−C3 的 G_rel 三种子差值中位数 > −0.1（#7、#2）", "cells": c43, "verdict": e1_judge([(x[0], x[1]) for x in c43])},
+            {"text": "C4 的 S_irr（按上面的口径）低于 C3（#1、#7、#2 各自比，合取）", "cells": sirr, "verdict": e1_judge([(x[0], x[1]) for x in sirr])},
+            {"text": "C4 的 #7 至少一个种子 R_paired < 0.8", "cells": [(f"种子 {s}", b) for s, b in zip(E1_SEEDS, below)],
+             "verdict": {True: "符合", False: "不符", None: "不可判定"}[any_below]}]}
+    return P
+
+
+def e1_overview(d, plan, st, L):
+    """运行概况与成本：运行版本、并发、墙钟、有效回合数、各类跳过及原因、失败与重跑、资源峰值。"""
+    import subprocess
+    ev = [json.loads(x) for x in open(d / "queue.jsonl")] if (d / "queue.jsonl").exists() else []
+    res = [json.loads(x) for x in open(d / "resources.jsonl")] if (d / "resources.jsonl").exists() else []
+    launch = [e["t"] for e in ev if e["event"] == "launch"]
+    exits = [e for e in ev if e["event"] == "exit"]
+    valid = sum(len(x["eps"]) for x in L.values())
+    skip = {}
+    for x in L.values():
+        for s in x["skipped"].values():
+            dsp = s["displace"]
+            if dsp.get("mode") == "obs_ref":
+                lab = f"参照：{dsp['why']}"
+            else:
+                kinds = sorted({a["invalid"].split(":")[0].split("=")[0] for a in dsp["attempts"]})
+                lab = f"{x['job']['cond']}：{dsp['tries']} 次都无效（{'、'.join(kinds)}）"
+            skip[lab] = skip.get(lab, 0) + 1
+    steps = sum(e["steps"] for x in L.values() for e in x["list"])
+    du = subprocess.run(["du", "-sb", str(d)], capture_output=True, text=True).stdout.split()
+    return {"run_version": plan["run_version"], "jobs_used": sorted({e["jobs"] for e in ev if e["event"] == "queue_start"}),
+            "queue_sessions": sum(e["event"] == "queue_start" for e in ev),
+            "wall_h": (max(e["t"] for e in exits) - min(launch)) / 3600 if exits else None,
+            "process_h": sum(e["minutes"] for e in exits) / 60, "episodes_planned": plan["episodes_total"], "episodes_valid": valid,
+            "episodes_skipped": sum(len(x["skipped"]) for x in L.values()), "skipped_by_reason": skip, "steps_total": steps,
+            "failed_events": [{k: e.get(k) for k in ("name", "status", "returncode", "failed")} for e in exits if e["status"] != "done"],
+            "retries": st.get("retries", {}), "infra": st.get("infra", {}),
+            "gpu_peak_mib": max((x.get("gpu_used_mib", 0) for x in res), default=None),
+            "gpu_temp_max": max((x.get("gpu_temp", 0) for x in res), default=None),
+            "mem_avail_min_mib": min((x["mem_avail_mib"] for x in res), default=None),
+            "load1_max": max((x["load1"] for x in res), default=None), "cpu_percent_max": max((x.get("cpu_percent", 0) for x in res), default=None),
+            "disk_bytes": int(du[0]) if du else None}
+
+
+def e_analyze(cli):
+    """analyze（丙段）：先核齐全与对齐（不过就停，不出判定，核对结果写 <目录>/analysis_checks_<时刻>.json），
+    再按设计计算，写 <目录>/analysis/results.json 与 report.md（已有就拒绝）。--ref_plan：原 E1 清单（默认 runs/demogen/e1/plan.json）。"""
+    import time
+    d = Path(cli.dir)
+    plan = json.load(open(d / "plan.json"))
+    ref_path = Path(cli.ref_plan) if cli.ref_plan else E1_REF_PLAN
+    ref_plan = json.load(open(ref_path))
+    st = e_state_load(d, plan)
+    t0 = time_now()
+    C, L = e1_checks(d, plan, ref_plan, st)
+    C["ref_plan"] = str(ref_path)
+    C["workspace"] = e_workspace(plan)
+    if not C["ok"]:
+        p = d / f"analysis_checks_{time.strftime('%Y%m%d_%H%M%S')}.json"
+        with open(p, "x") as fp:
+            json.dump(C, fp, ensure_ascii=False, indent=1, default=str)
+        keys = ("manifest", "not_done", "job_checks_failed", "seeds_exact_failed", "ref_alignment_failed", "base_alignment_failed",
+                "zero_failed", "cross_model_failed")
+        print(json.dumps({k: C.get(k) for k in keys}, ensure_ascii=False, default=str)[:3000])
+        raise SystemExit(f"齐全与对齐核对不过，不出判定；见 {rel(p)}")
+    R = {"checks": C, **e1_compute(plan, L), "overview": e1_overview(d, plan, st, L), "seconds": None}
+    R["seconds"] = time_now() - t0
+    out = d / "analysis"
+    out.mkdir(exist_ok=False)
+    with open(out / "results.json", "x") as fp:
+        json.dump(R, fp, ensure_ascii=False, indent=1, default=str)
+    (out / "report.md").write_text("\n".join(e1_report(R)) + "\n")
+    print("analyze：齐全与对齐核对通过；D5 " + "，".join(f"{c} {v['verdict']['name']}" for c, v in R["d5"].items()) + f" → {rel(out)}")
+
+
+def e1_f(x, nd=3):
+    if x is None:
+        return "—"
+    if isinstance(x, dict) and "value" in x:
+        x = x["value"]
+    return f"{x:.{nd}f}"
+
+
+def e1_report(R):
+    """E1 的报告（markdown 行）：九节，只描述；D5 按开跑前写定的规则判。"""
+    L, o = [], R["overview"]
+    p = L.append
+    mods = list(R["insitu"])
+    p("# E1 正式评估的报告（只描述；D5 按开跑前写定的规则判，合取直接判，不做多重比较校正）\n")
+    p("## 1. 运行概况\n")
+    p(f"- 运行版本 {o['run_version'][:7]}；并发 {o['jobs_used']}；队列启动 {o['queue_sessions']} 次；墙钟 {e1_f(o['wall_h'], 2)} 小时，作业合计 {e1_f(o['process_h'], 1)} 进程·小时。")
+    p(f"- 有效回合 {o['episodes_valid']:,}，跳过 {o['episodes_skipped']:,}，合计 {o['episodes_valid'] + o['episodes_skipped']:,}（上限 {o['episodes_planned']:,}）；总步数 {o['steps_total']:,}。")
+    p("- 跳过及原因：" + ("；".join(f"{k} {v}" for k, v in sorted(o["skipped_by_reason"].items())) or "无"))
+    p(f"- 失败 {len(o['failed_events'])} 次，重跑 {len(o['retries'])} 个作业：{list(o['retries']) or '无'}；经确认的 infra：{list(o['infra']) or '无'}。")
+    p(f"- 资源峰值：整卡显存 {e1_f(o['gpu_peak_mib'] / 1024 if o['gpu_peak_mib'] else None, 1)} GiB，GPU 最高 {o['gpu_temp_max']}°C，"
+      f"MemAvailable 最低 {e1_f(o['mem_avail_min_mib'] / 1024 if o['mem_avail_min_mib'] else None, 1)} GiB，load1 最高 {e1_f(o['load1_max'], 1)}，CPU 最高 {e1_f(o['cpu_percent_max'], 0)}%。")
+    C = R["checks"]
+    p("\n## 2. 齐全与对齐核对\n")
+    p(f"- 清单与原 E1 清单规范化后相同：{C['manifest']['same_as_ref']}；774 个作业、输出路径唯一：{C['jobs']['unique_out']}；全部完成：{not C['not_done']}；"
+      f"重跑产物核对失败 {len(C['job_checks_failed'])}；用 retry1 的作业 {C['jobs']['retry1'] or '无'}。")
+    p(f"- 每个计划种子恰好一条记录：不符 {len(C['seeds_exact_failed'])}；参照 ↔ 主测（同模型、指令、物体、种子段，方向逐位相同）：不符 {len(C['ref_alignment_failed'])}；"
+      f"挪动类与参照 ↔ 同种子原位回合（起点、设施）：不符 {len(C['base_alignment_failed'])}。")
+    zs = list(C["zero_perturbation"].values())
+    p(f"- 零扰动复跑 ↔ 原位前 100 回合：{sum(z['ok'] for z in zs)}/{len(zs)} 份相同（逐块 {sum(z['steps'] for z in zs):,} 步，结局、步数、事件与摘要）。")
+    p(f"- 跨模型的一致性（真实挪动的全部挪动记录、obs 与无关物体的观测偏移、obs_demo 的示教点与回退）：不符 {len(C['cross_model_failed'])}。")
+    p("\n## 3. D5 工程验收（每个扩展配置单独判；同一训练种子配对）\n")
+    for ext, v in R["d5"].items():
+        vd = v["verdict"]
+        p(f"### {ext} 对 {v['orig']}：**{vd['level']} {vd['name']}**\n")
+        p("| 指令 | 种子 | N | 跳过 | 重抽方向 | 四格表 [[11, 10], [01, 00]] | N_b | R_paired | R_rel | S_pert | ≥ 0.8 |")
+        p("|---|---|---|---|---|---|---|---|---|---|---|")
+        for key, c in v["r_cells"].items():
+            k, s = key.split("|")
+            rp = c["R_paired"]
+            rs = f"{rp['num']}/{rp['den']} = {rp['value']:.3f}" if rp else "不可估"
+            p(f"| #{k} | {s} | {c['N']} | {c['skipped']} | {c['retried']} | {c['table']} | {c['N_b']} | {rs} | {e1_f(c['R_rel'])} | {e1_f(c['S_pert'])} | {c['ok']} |")
+        p("\n| 非劣项 | 界限 | 种子 0 Δ | 种子 1 Δ | 种子 2 Δ | 每种子达标 | 合并 Δ | 自助法下界（分数精确） | lb_float | 下界严格 > −界限 |")
+        p("|---|---|---|---|---|---|---|---|---|---|")
+        for it, x in v["noninferiority"].items():
+            ps = x["per_seed"]
+            p(f"| {'11 条平均' if it == 'mean11' else '#' + it} | −{e1_f(x['bound'], 2)} | " + " | ".join(f"{e1_f(ps[s] if s in ps else ps[str(s)], 4)}" for s in E1_SEEDS)
+              + f" | {all(x['seed_ok'].values())} | {e1_f(x['pooled'], 4)} | {e1_f(x['lb'], 4)} | {x['lb_float']:.4f} | {x['lb_ok']} |")
+        p("")
+        for lab, items in (("明确未达", vd["fails"]), ("不可估", vd["undecidable"]), ("合并下界没过", vd["lb_fail"])):
+            p(f"- {lab}：" + ("；".join(items) if items else "无"))
+        p("")
+    p(f"自助法：键 {R['bootstrap']['key']}，{R['bootstrap']['B']:,} 次，按指令分层的起点簇数 {R['bootstrap']['clusters']}。"
+      "不声称“总体 R_paired > 0.8”，不在扩展配置中挑赢家。\n")
+    p("## 4. 原位成功率（只描述；每格成功 / 200）\n")
+    p("| 模型 | " + " | ".join(f"#{k}" for k in range(11)) + " | 11 条平均 |")
+    p("|---|" + "---|" * 12)
+    for m in mods:
+        row = R["insitu"][m]
+        avg = np.mean([row[k]["successes"] / row[k]["n"] for k in range(11)])
+        p(f"| {m} | " + " | ".join(str(row[k]["successes"]) for k in range(11)) + f" | {avg:.3f} |")
+    p("\n按配置（三个种子的成功率，逗号分隔；只描述）：\n")
+    for c in E1_CONFIGS:
+        p(f"- {c}：" + "；".join(f"#{k} " + ", ".join(f"{R['insitu'][f'{c}_s{s}'][k]['successes'] / 200:.3f}" for s in E1_SEEDS) for k in range(11)))
+    p("\n## 5. G_rel 诊断（只作诊断，不替代工程验收）\n")
+    p("**obs_demo 主测**（G_rel = 有效配对的均值；有效配对 < 80 → 该格不可判定）\n")
+    p("| 模型 | 指令 | G_rel | 有效配对 | 可判定 | 未闭合率 | 回退 | 缺配（按回合去重） | G_inc（只增量） |")
+    p("|---|---|---|---|---|---|---|---|---|")
+    for m in mods:
+        for k in E_D5:
+            g = R["g"][f"{m}|{k}"]["obsdemo"]
+            p(f"| {m} | #{k} | {e1_f(g['G_rel'])} | {g['n']} | {g['decidable']} | {g['unclosed_rate']:.2f} | {g['fallback']} | {g['missing'] or '无'} | "
+              f"{e1_f(g['G_inc']) if 'G_inc' in g else '（不适用）'} |")
+    p("\n**目标物体 obs 5 厘米与 7 对无关物体**（G_irr、S_irr 为有效配对均值）\n")
+    p("| 模型 | 指令 | G_rel | E_follow 中位 | 有效配对 | 缺配 | 无关物体：G_irr / S_irr / 有效配对 |")
+    p("|---|---|---|---|---|---|---|")
+    for m in mods:
+        for k in E_D5:
+            g = R["g"][f"{m}|{k}"]
+            irr = "；".join(f"{o} {e1_f(v['G_irr'])} / {e1_f(v['S_irr'])} / {v['n']}" for o, v in g["irr"].items())
+            p(f"| {m} | #{k} | {e1_f(g['obs5']['G_rel'])} | {e1_f(g['obs5']['E_follow_median'])} | {g['obs5']['n']} | {g['obs5']['missing'] or '无'} | {irr} |")
+    p("\n**S_irr 汇总**（模型 × 指令 × 物体的均值 → 物体间等权平均 → 三种子中位数；缺格标明）\n")
+    p("| 配置 | #1 | #7 | #2 |")
+    p("|---|---|---|---|")
+    for c in E1_CONFIGS:
+        p(f"| {c} | " + " | ".join(f"{e1_f(R['s_irr'][f'{c}|{k}']['median'])}" + (f"（缺 {R['s_irr'][f'{c}|{k}']['missing']}）" if R['s_irr'][f'{c}|{k}']['missing'] else "")
+                                  for k in E_D5) + " |")
+    p("\n**13 个条件的 0.5 毫米参照**（只并列报告，不相减；‖δp_cmd‖、e_⊥ 为中位 / 95 分位，毫米）\n")
+    p("| 模型 | 参照 | 配对 | ‖δp_cmd‖ | e_⊥ | G 均值 |")
+    p("|---|---|---|---|---|---|")
+    for m in mods:
+        for k in E_D5:
+            for tag, q in R["g"][f"{m}|{k}"]["ref"].items():
+                if q["n"]:
+                    p(f"| {m} | {tag} | {q['n']} | {q['dp_cmd_mm_median']:.4f} / {q['dp_cmd_mm_p95']:.4f} | {q['e_perp_mm_median']:.4f} / {q['e_perp_mm_p95']:.4f} | {e1_f(q['G_mean'])} |")
+                else:
+                    p(f"| {m} | {tag} | 0 | — | — | — |")
+    p(f"\n**零扰动核对**：{sum(z['ok'] for z in zs)}/{len(zs)} 份与原位前 100 回合相同（见第 2 节）。\n")
+    p("**两个 2×2**（之一：示教扩展 × 物体增强，EefTarget；之二：示教扩展 × 动作表示，物体增强开，“增量”一臂经适配器在绝对模式下跑）\n")
+    names = {"a_at_b0": "扩展（b = 0）", "a_at_b1": "扩展（b = 1）", "b_at_a0": "b 的效应（原始示教）", "b_at_a1": "b 的效应（扩展示教）", "interaction": "交互"}
+    for k in E_D5:
+        for key, e in R["two_by_two"][k].items():
+            metric, grid = key.split("|")
+            p(f"- #{k} {metric}，{'b = 物体增强' if grid == 'obj' else 'b = 表示（0 增量 / 1 EefTarget）'}：中位 "
+              + ("—" if e["median"] is None else "，".join(f"{names[n]} {v:+.3f}" for n, v in e["median"].items()))
+              + "；逐种子 " + "；".join(f"{s}: " + ("—" if v is None else ", ".join(f"{v[n]:+.3f}" for n in names)) for s, v in e["per_seed"].items()))
+    p("\n**暂停扩量规则**（主对照 C3、C4；#1 的 R² 没达门槛，不能触发；C6 同表显示，作为动作表示的对照）\n")
+    p("| 配置 | 指令 | 角色 | G_rel 种子 0 / 1 / 2 | 有效配对 | 三种子都 < 0.3 | 不可判定的种子 | R² 达门槛 | 触发 |")
+    p("|---|---|---|---|---|---|---|---|---|")
+    for r in R["pause_rule"]:
+        p(f"| {r['config']} | #{r['k']} | {r['role']} | " + " / ".join(e1_f(r["G"][s]) for s in E1_SEEDS) + " | " + " / ".join(str(r["n"][s]) for s in E1_SEEDS)
+          + f" | {r['all_below']} | {r['undecidable'] or '无'} | {r['r2_met']} | {r['triggered']} |")
+    p("\n前提：G1 通过物理重放与空间覆盖检查；R² 门槛见 design.md（#1 X 0.539 < 0.579）。\n")
+    p("## 6. R_paired 的扇区与 d_sup 分层（只描述；每格 基线成功里扰动也成功 / 基线成功，三种子合计）\n")
+    for k in E_D5:
+        st_ = R["strata"][k]
+        if not st_["n_valid"]:
+            p(f"**#{k}**：真实挪动没有有效回合，分层为空。\n")
+            continue
+        p(f"**#{k}**（有效 {st_['n_valid']}；扇区计数 {st_['sector_count']}；d_sup 原始 ∪ 共同合格 中位 {st_['d_sup_union_mm']['median']:.1f}、"
+          f"95 分位 {st_['d_sup_union_mm']['p95']:.1f}、最大 {st_['d_sup_union_mm']['max']:.1f} 毫米；只对原始 中位 {st_['d_sup_original_mm']['median']:.1f}、最大 {st_['d_sup_original_mm']['max']:.1f}）\n")
+        p("| 配置 | " + " | ".join(f"扇区 {i}" for i in range(8)) + " | " + " | ".join(f"d_sup∪ {b}" for b in E1_DSUP_BINS) + " | " + " | ".join(f"d_sup原 {b}" for b in E1_DSUP_BINS) + " |")
+        p("|---|" + "---|" * 16)
+        for c in E1_CONFIGS:
+            agg = {"sector": {}, "d_sup_union": {}, "d_sup_original": {}}
+            for s in E1_SEEDS:
+                for key, t in st_["per_model"][f"{c}_s{s}"].items():
+                    for lab, (a, b) in t.items():
+                        x = agg[key].setdefault(lab, [0, 0])
+                        x[0] += a
+                        x[1] += b
+            cell = lambda key, lab: "{}/{}".format(*agg[key][lab]) if lab in agg[key] else "—"
+            p(f"| {c} | " + " | ".join(cell("sector", str(i)) for i in range(8)) + " | " + " | ".join(cell("d_sup_union", b) for b in E1_DSUP_BINS)
+              + " | " + " | ".join(cell("d_sup_original", b) for b in E1_DSUP_BINS) + " |")
+        p("")
+    p("## 7. C5、C6 的 target_check（适配器的每回合最大目标误差；绝对目标的模型没有这一项）\n")
+    p("| 模型 | 回合 | 位置 中位 / 95 分位 / 最大（毫米） | 朝向 中位 / 95 分位 / 最大（度） |")
+    p("|---|---|---|---|")
+    for m, t in R["target_check"].items():
+        a = t["all"]
+        p(f"| {m} | {a['episodes']} | {a['pos_mm']['median']:.3f} / {a['pos_mm']['p95']:.3f} / {a['pos_mm']['max']:.3f} | "
+          f"{a['ori_deg']['median']:.4f} / {a['ori_deg']['p95']:.4f} / {a['ori_deg']['max']:.4f} |")
+    p("\n## 8. 预测对照（原文不改；判法见 eval.md“E1 的分析口径”）\n")
+    for who, items in R["predictions"].items():
+        for it in items:
+            cells = it.get("cells")
+            det = "" if not cells else "（" + "；".join(f"{c[0]}：{'—' if c[1] is None else c[1]}" + (f"，{c[2]:+.3f}" if len(c) > 2 and c[2] is not None else "") for c in cells) + "）"
+            p(f"- {who}：{it['text']} → **{it['verdict']}**{det}")
+    p("\n## 9. 成本\n")
+    p(f"- 墙钟 {e1_f(o['wall_h'], 2)} 小时；作业合计 {e1_f(o['process_h'], 1)} 进程·小时；{o['episodes_valid']:,} 个有效回合、{o['steps_total']:,} 步；"
+      f"磁盘 {o['disk_bytes'] / 2 ** 30:.2f} GiB；分析 {R['seconds']:.0f} 秒。")
+    return L
+
+
 def cmd_e(args):
-    if not args.dir and args.step in ("run", "check", "repair"):
-        raise SystemExit("e 的 run / check / repair 要给 --dir（作业目录，里面有 plan.json）")
-    fn = {"plan": e1_plan, "run": e_run, "check": e_check, "repair": e_repair}.get(args.step)
+    if not args.dir and args.step in ("run", "check", "repair", "analyze"):
+        raise SystemExit("e 的 run / check / repair / analyze 要给 --dir（作业目录，里面有 plan.json）")
+    fn = {"plan": e1_plan, "run": e_run, "check": e_check, "repair": e_repair, "analyze": e_analyze}.get(args.step)
     if fn is None:
-        raise SystemExit("e 要给 --step plan|run|check|repair")
+        raise SystemExit("e 要给 --step plan|run|check|repair|analyze")
     return fn(args)
 
 
@@ -11972,7 +12634,7 @@ def cmd_e0(args):
     if args.outdir:
         E0D, E0_DRY = Path(args.outdir).resolve(), True
         assert e_dry(E0D), "--outdir 只用于仓库外的暂存目录（试运行）"
-    fn = {"manifest": e1_plan, "lists": e0_lists, "plan": e0_plan, "neg": e0_neg, "conc": e0_conc, "fault": e0_fault,
+    fn = {"manifest": lambda a: e1_plan(argparse.Namespace(outdir=None)), "lists": e0_lists, "plan": e0_plan, "neg": e0_neg, "conc": e0_conc, "fault": e0_fault,
           "analyze": e0_analyze}.get(args.step)
     if fn is None:
         raise SystemExit("e0 要给 --step manifest|lists|plan|neg|conc|fault|analyze")
@@ -12062,6 +12724,7 @@ def main():
     ap.add_argument("--only", default=None)                         # e --step run：只派发这些作业（逗号分隔）
     ap.add_argument("--mark_infra", default=None)                   # e --step run：状态未知的作业按用户确认的原因（--why）记为 infra（逗号分隔）
     ap.add_argument("--file", default=None)                         # e --step repair：控制文件名
+    ap.add_argument("--ref_plan", default=None)                     # e --step analyze：原 E1 清单（默认 runs/demogen/e1/plan.json）
     args = ap.parse_args()
     {"p1": cmd_p1, "p3": cmd_p3, "p2": cmd_p2, "p25": cmd_p25, "p26": cmd_p26, "p26b": cmd_p26b, "p26c": cmd_p26c, "p4": cmd_p4,
      "p4b": cmd_p4b, "g1": cmd_g1, "g2a": cmd_g2a, "g2b": cmd_g2b, "g0c": cmd_g0c, "g2d": cmd_g2d, "g2f": cmd_g2f, "g2o": cmd_g2o, "g3a": cmd_g3a, "g3b": cmd_g3b, "t": cmd_t, "e": cmd_e, "e0": cmd_e0}.get(args.stage, lambda a: sys.exit(f"{a.stage} 还没实现"))(args)

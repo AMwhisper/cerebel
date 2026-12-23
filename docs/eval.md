@@ -93,6 +93,8 @@ python -u scripts/eval_libero.py --ckpt ... --instr 3,4                         
 - `--displace obs_ref --displace_from <主测 results.json> --displace_scale 0.0005`：0.5 毫米参照。逐回合取主测同一回合种子的 `offset_full`
   的水平单位方向，乘 0.5 毫米，只改观测，不重新抽方向。主测没有这个回合或偏移为零时记为缺失（skipped_episodes 的 why）。
   主测必须是同一 checkpoint、同一 --seed、同一控制模式、同一物体、带 --record_full，否则拒绝运行。
+- n = 0（E1 甲段加）：挪动类条件下一条指令的每个计划回合都跳过了（各有原因）时照常写出 results.json，成功率、标准误记 null，平均时不计；
+  没有原因的 n = 0 报错。n > 0 时输出不变。
 - `--expect_sha256`、`--expect_ema`：载入前核 checkpoint 文件的 SHA-256，载入后核 EMA 权重摘要（`policies.loading.weights_digest`，
   与 train_libero.py 同一算法），不符就拒绝。结果里记 `identity`。
 - follow 的 `pair_rows(..., rep=)` 按表示分流：`delta`（增量模式）算增量公式残差与 G_inc；`delta_abs`（增量策略经适配器在绝对模式下）
