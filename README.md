@@ -7,7 +7,8 @@ Named after the cerebellum, it turns language instructions into coordinated moti
 using numeric scene state and proprioception.
 
 [Installation](#installation) · [Training and evaluation](#training-and-evaluation) ·
-[Skill learning](#proposed-architecture-for-skill-learning) · [Project notes in Chinese](docs/README.md)
+[Second-generation roadmap](#second-generation-research-roadmap) ·
+[Current status](docs/current.md) · [Project notes in Chinese](docs/README.md)
 
 ## Current architecture
 
@@ -57,52 +58,86 @@ The runtime keeps the latest state returned by the scene. The [control adapter](
 converts motion commands to the selected control mode and rejects unsupported combinations.
 [Dependency tests](tests/test_layering.py) keep the core independent of LIBERO, training data and ROS.
 
-## Proposed architecture for skill learning
+## Second-generation research roadmap
 
-**The following capabilities are proposed and remain untested.**
-The current policy can put a bottle on a rack. Its interface has no
-separate command to pick up the bottle and wait for a destination. Can that skill be learned
-from complete demonstrations, then reused in a longer routine?
+The current policy can put a bowl on the stove, but it has no command for “pick up the bowl
+and wait for a destination.” Can Cerebel extract that skill from full demonstrations,
+practice a sequence taught by the planner and perform it independently after a restart?
+
+**This is a research proposal.** V2.0–V2.5 label the planned studies.
+The [first-generation E1 evaluation](docs/demogen/eval.md) measures task success and how
+the arm follows a displaced object. After reviewing E1, we plan to keep the default
+first-generation diffusion policy and its matching control mode as the baseline.
+
+### Proposed architecture for skill learning
+
+The planner specifies the goal and object, judges final success and can take over.
+Cerebel uses numeric scene state from fast perception and proprioception to assess each
+skill and decide whether to continue, switch, stop or request help. Dotted arrows show
+how demonstrations and practice inform learning.
 
 ```mermaid
 flowchart TB
-    D["Full demonstrations"] --> F["Discover and test candidate skills"]
+    D["Full demonstrations"] -.-> F
     P["Planner"] -->|Goal and object| C
     subgraph B["Proposed middle layer"]
-        L["Verified skill library"] --> C["Select or switch skills"]
+        F["Discover and test candidate skills"] -.-> L["Skill library"]
+        L --> C["Select or switch skills"]
         C --> E["Closed-loop skill execution"]
+        H["Assess effects and failure risk"] --> C
     end
-    F --> L
     O["Scene state and proprioception"] --> C
     O --> E
+    O --> H
+    H -->|Report progress or request help| P
     E --> A["Control adapter and robot"]
     A -. Practice outcomes .-> C
 ```
 
-**Discover a skill.** Look for recurring changes in the relationship between the gripper and
-objects across demonstrations. Merge neighboring segments at multiple time scales without
-providing phase labels or task IDs. For each candidate, learn when it can start, how to act on
-feedback and when to stop. Only register it after verifying its effect from new starting states.
-The selector can then match a desired effect, such as holding an object securely, to a skill
-that can start in the current state. A human-readable name can come later.
+### Research stages
 
-**Test reuse.** Ask the candidate to lift a bowl with the destination withheld. Once it stops,
-check that the bowl is held securely. From the same handoff state, test both placing it on a plate
-and placing it on the stove. Compare against fixed-length segments and simple gripper event rules.
-The bottle demonstrations suggest two different grasps. Try each with both the rack and the
-cabinet top before deciding whether a single grasp works for both.
+- **V2.0 · Assess skill outcomes.** Use existing task-chain logs to test whether observation
+  history alone reveals an open drawer, a secure grasp or a bowl resting inside the drawer.
+  Measure premature stops, missed completions and delay. The simulator would still supply
+  poses, with its completion signals reserved for labeling and scoring.
+- **V2.1 · Learn when to switch skills.** Freeze the motion policy for the first simulation
+  experiment. From the same point in a drawer pull, switch to bowl placement immediately
+  or pull a little farther. Give both branches the same step budget and score the final placement.
+  If the better choice depends on observable cues that simple rules miss, teach the selector
+  to imitate the planner. Then compare learning through practice against two baselines,
+  further imitation on an equal budget and a tuned rule. If a fixed opening threshold suffices
+  or the benefit is unclear, prioritize bowl pickup.
+- **V2.2 · Discover and reuse actions.** This study can proceed independently. Start with
+  demonstrations of placing a bowl on the stove, cabinet top or plate. First split each
+  demonstration at events such as the gripper closing and the bowl starting to move with the
+  hand. Test whether the resulting pickup skill works on its own. Then look for recurring
+  patterns of relative motion without task IDs or phase labels. Compare automatic segmentation
+  with fixed-length and event-based splits under the same conditions.
+- **V2.3 · Learn when to request help.** Predict risk while letting each attempt run to see
+  how often a warning would interrupt a successful recovery. Then compare independent success
+  across all attempts, unnecessary handoffs and steps saved under the same takeover budget.
+- **V2.4 · Learn from missed placements.** First check that the policy can accept an explicit
+  target and that controlled releases yield a range of predictable landing positions. Relabel
+  a training copy with the actual resting position, excluding slips and bounces. Keep the
+  original failure on record. At execution time, use only the requested target and observations
+  available so far. Test transfer to the middle drawer before any practice there, then measure
+  adaptation separately.
+- **V2.5 · Retain skills.** Verify each skill from new starting states before recording its
+  preconditions, expected effect and limits. After a restart, test new combinations and
+  recheck existing skills. Restore the earlier policy to see whether the gains disappear.
 
-**Learn through practice.** The planner first demonstrates a sequence. A proposed selection policy
-would then practice when to switch between existing skills, keeping their motion policies frozen.
-For example, compare switching to bowl placement now with pulling the drawer a little farther first.
-After a restart, test whether one goal suffices without further guidance. Compare against a conditional
-script and an equal amount of additional imitation. Count a planner takeover separately from
-independent success.
+### Two independent demonstrations
 
-**Reuse missed placements.** A controlled release that misses its target can supply another training
-example with the actual resting position as the goal. Keep the original failure on record and screen
-out slips and uncontrolled bounces. During execution the policy receives only the requested goal and
-observations available so far.
+1. **Reuse a skill.** Say “pick up the bowl” without specifying a destination. Once Cerebel
+   reports a secure grasp, wait a random interval. From the same state, ask for the plate
+   in one trial and the stove in another. Verify both placements without a second grasp.
+2. **Retain a routine.** After a restart, say “put the bowl in the top drawer” once.
+   Start with the drawer open in one trial and closed in another. Give no further guidance.
+   Count requests for help and planner takeovers separately from independent success.
+
+Once both tests pass, replace the original bowl-placement step with the newly extracted skills
+and retest the full sequence. A later test will pair each of two observed bottle grasps
+with both the rack and the cabinet top to check when different grasps are necessary.
 
 The proposed segmentation draws on [BUDS](https://arxiv.org/abs/2109.13841) and
 [CompILE](https://arxiv.org/abs/1812.01483). The proposed relabeling borrows from
@@ -238,7 +273,8 @@ python -m ruff check .                              # static check (pyflakes rul
 
 The Push-T parts — `cerebel/data/pusht.py`, `cerebel/policies/diffusion/unet.py`, `scripts/train_pusht.py`, `scripts/eval_ckpt.py` — are kept only to reproduce early results of the Transformer diffusion policy. They are not on the main line.
 
-## Next steps
+## Other research directions
 
-- ROS2 transport layer: the core does not depend on ROS; the bridge runs in a separate process.
-- Experiments: give the middle layer only the "object to manipulate" and "target location" chosen by the high level vs. all objects; robustness to perception noise; paraphrased instructions; skill–object combinations not seen in training.
+- Keep the core independent of ROS by running the ROS 2 bridge in a separate process.
+- Compare providing only the planner's chosen object and target with providing all objects.
+- Test perception noise, paraphrased instructions and skill–object combinations unseen in training.
