@@ -540,3 +540,10 @@ E1 的执行计划没有逐字写明的地方，在这里定下，开跑后不�
   - golden 10/10，训练冒烟两组逐位相同；
   - pytest 133 项、8 个自检、28 个脚本导入、ruff 都通过；
   - 默认路径回归：E0 的 6 组短运行重录，与 E0 的 pre、post 逐字节相同，逐步摘要相同，exp3c 报告逐字相同。
+
+**新版 E1 清单**（工具提交 91c786d 之后生成，开跑前）
+- `runs/demogen/e1_v2/plan.json`，SHA-256 0833f499c44642413454cdac8464c16977c2b0c96193824d1b68ff11e4dac379；运行版本 91c786d。
+- 与原清单 `runs/demogen/e1/plan.json`（17af5dd8…，运行版本 8e78041，只读）逐字段比较，只有三处不同：
+  运行提交、生成时间、774 个作业输出路径的根目录（e1/ → e1_v2/）。规范化后相同；774 个作业、102,600 回合。
+  核对记录在 `runs/demogen/e1_tools_check/manifest_check.json`。
+- 乙段的命令：`python -u scripts/demogen.py e --step run --dir runs/demogen/e1_v2 --jobs 8`。
