@@ -46,6 +46,9 @@ cerebel/
 │   │   ├── follow.py        # 位置扰动下的指标（只用 numpy）：保持率、位置响应 G / S / E_follow / e_⊥、McNemar 与聚类符号翻转、配对聚类自助法；实验 3c 的报告；
 │   │   │                    #   按表示分流（delta / delta_abs / target）、缺配原因、0.5 毫米参照的方向核对
 │   │   ├── place_labels.py  # 逐步记录的标签（只用 numpy）：拿着、持物段、脱手、掉落、放稳（二代 V2.1）
+│   │   ├── confirm_rules.py # 放稳确认的三条规则：只收可观测量，不导入标签模块（二代 V2.1）
+│   │   ├── confirm_score.py # 放稳确认：两个查谓词的对照（特权量）、稳定区间评分、配对差与区间
+│   │   ├── seal.py          # 测试半边的封存：load_record、open_test_half
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
@@ -68,7 +71,8 @@ cerebel/
 │   ├── analyze_states.py    # 数据统计（回合长度、物体位移、倾斜角、设施关节）
 │   ├── train_libero.py      # LIBERO-Goal 训练（token 接口；按指令统计验证 loss；不做环境评估）；--mix C1…C6 开启 G3b 的新采样路径（不给时旧路径逐位不变）
 │   ├── eval_libero.py       # 在 LIBERO 环境中逐条指令评估 checkpoint：成功率、平均步数、11×11 混淆矩阵、视频、JSON；补录用的 --episode_list、--extend、--record_steps（默认关，二代 V2.1）
-│   ├── gen2_record.py       # 二代 V2.1 补录：作业清单、并发运行、完整性与试跑核对、开发半边的标签（测试半边默认封存）
+│   ├── gen2_record.py       # 二代 V2.1 补录：作业清单、并发运行、完整性与试跑核对、开发半边的标签
+│   ├── gen2_confirm.py      # 二代 V2.1 放稳确认：开发半边复现与演练（rehearse）；打开测试半边的唯一入口（open，核对判据文件后只能跑一次）
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示

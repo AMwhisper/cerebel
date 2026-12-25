@@ -6,10 +6,10 @@
     python scripts/gen2_record.py check <plan.json>     # 齐全、数组长度、缺失、NaN、与参照（E1 / 旧评估）是否一致
     python scripts/gen2_record.py smoke_check           # 试跑的 a ~ d 四项核对（只有开发半边）
     python scripts/gen2_record.py timing                # 同一组 10 个回合，单进程依次跑：记录关、记录开、记录开 + 延续
-    python scripts/gen2_record.py labels <plan.json> [--criteria <判据文件>] [--out <json>]   # 逐回合的标签 → labels_dev.json（或 labels_all.json），不覆盖
+    python scripts/gen2_record.py labels <plan.json> [--out <json>]     # 开发半边逐回合的标签 → labels_dev.json，不覆盖
 
 起点编号 = 回合编号 % 50：0~24 是开发半边，25~49 是测试半边。
-测试半边封存：labels 默认不打开它（只报有多少个没处理）；要显式给 --criteria（冻结的判据文件，哈希写进输出）才打开。
+测试半边封存：labels 不打开它（只报有多少个没处理）。打开的入口只有 scripts/gen2_confirm.py open 一个。
 check 可以读测试半边，但只输出回合数、长度、缺失、NaN、与参照是否一致的个数，不输出接触、事件、成功数。
 逐步记录由 eval_libero.py --record_steps 写，这里只读结果文件，不载入 LIBERO。
 """
@@ -27,11 +27,11 @@ import numpy as np
 
 from cerebel.config import ROOT
 from cerebel.evaluation import place_labels as pl
-from cerebel.provenance import sha256_file
+from cerebel.evaluation.seal import STARTS, is_dev, load_record
 
 BASE = Path("runs/gen2_v2_1")
 E1 = Path("runs/demogen/e1_v2")
-BOWL, EXTEND, STARTS, DEV = "akita_black_bowl_1", 60, 50, 25
+BOWL, EXTEND = "akita_black_bowl_1", 60
 P1 = {"id": "P1", "ckpt": "runs/libero/names_aug_objaug/ep0100.pt", "ema": None, "control": "delta",
       "sha256": "d2e15a41b00d8f4d942ddcf367572d1fde95cae9356ce9e75dae5ee396447a27"}
 P1_REF = {4: "runs/libero/names_aug_objaug/eval_ep0100_n50_s0/results.json", 1: "runs/libero/names_aug_objaug/exp3_i1_base/results.json"}
@@ -51,10 +51,6 @@ A2_EXPECT = {"C1_s1": (34, 3), "C1_s2": (21, 2), "C2_s0": (24, 4), "C2_s1": (26,
 def load(path):
     with open(path) as f:
         return json.load(f)
-
-
-def is_dev(ep):
-    return ep % STARTS < DEV
 
 
 def models():
@@ -356,37 +352,23 @@ def smoke_check():
 # ======================================================================
 # 标签
 # ======================================================================
-def label_episode(path):
-    with np.load(path) as z:
-        rec = {k: z[k] for k in z.files}
-    tau = pl.meta_of(rec)["tau"]
-    return {"tau": tau, "T": len(rec["pred"]), "segments": pl.hold_segments(rec), "one_sided": pl.one_sided_segments(rec), "settle": pl.settle_summary(rec),
-            "hand_at_tau": None if tau is None else pl.hand_at(rec, tau)}
-
-
-def labels(plan_path, criteria, out=None):
-    """逐回合标签。测试半边默认不打开；给了冻结的判据文件才处理，并记下它的哈希。"""
-    if criteria is not None and not Path(criteria).is_file():
-        raise SystemExit(f"判据文件不存在：{criteria}")
-    out = Path(out) if out else Path(plan_path).parent / ("labels_dev.json" if criteria is None else "labels_all.json")
+def labels(plan_path, out=None):
+    """开发半边逐回合的标签。测试半边不打开，只报个数。"""
+    out = Path(out) if out else Path(plan_path).parent / "labels_dev.json"
     if out.exists():
         raise SystemExit(f"{out} 已存在，不覆盖；换一个 --out")
     rows, sealed = [], 0
-    for j, r in done(load(plan_path)):
-        if r is None or not j["record"]:
-            continue
-        for e in r["per_instruction"][0]["episodes"]:
-            if not is_dev(e["episode"]) and criteria is None:
+    for j in load(plan_path)["jobs"]:                               # 按清单里的回合号找文件，不打开 results.json（测试半边的成功数在里面）
+        for i in j["episodes"] if j["record"] else ():
+            if not is_dev(i):
                 sealed += 1
                 continue
-            rows.append({"model": j["model"], "k": j["k"], "episode": e["episode"], "start": e["episode"] % STARTS, "dev": is_dev(e["episode"]),
-                         **label_episode(Path(j["out"]) / e["steps_file"])})
-    out.write_text(json.dumps({"criteria": criteria and {"path": criteria, "sha256": sha256_file(criteria)}, "sealed_not_opened": sealed, "episodes": rows},
+            rows.append({"model": j["model"], "k": j["k"], "episode": i, "start": i % STARTS, "dev": True,
+                         **pl.label_episode(load_record(Path(j["out"]) / "steps" / f"{j['k']:02d}_ep{i:03d}.npz"))})
+    out.write_text(json.dumps({"criteria": None, "sealed_not_opened": sealed, "episodes": rows},
                               ensure_ascii=False, indent=1))
     yn = {True: "是", False: "否", None: "未知"}
     for r in rows:
-        if not r["dev"]:                                            # 逐回合只打印开发半边
-            continue
         s = r["settle"]
         first = "无" if s is None or s["first"] is None else f"τ+{s['first'] - s['tau']}"
         if s is None:
@@ -425,7 +407,6 @@ def main():
     sub.add_parser("timing")
     p = sub.add_parser("labels")
     p.add_argument("plan")
-    p.add_argument("--criteria", default=None)
     p.add_argument("--out", default=None)
     a = ap.parse_args()
     os.chdir(ROOT)
@@ -436,7 +417,7 @@ def main():
     elif a.cmd == "timing":
         timing()
     elif a.cmd == "labels":
-        labels(a.plan, a.criteria, a.out)
+        labels(a.plan, a.out)
     else:
         sys.exit(0 if (check(a.plan) if a.cmd == "check" else smoke_check()) else 1)
 

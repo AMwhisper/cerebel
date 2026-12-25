@@ -17,6 +17,8 @@
   cerebel.evaluation.follow  位置扰动下的指标，只读 results.json：只用 numpy（不载入 torch、scipy、h5py、训练数据、环境）
   cerebel.evaluation.d5      E1 的判定与汇总（D5 四级判定、配对聚类自助法、S_irr）：同上，只用 numpy 与标准库
   cerebel.evaluation.place_labels  逐步记录的标签（拿着、脱手、掉落、放稳，二代 V2.1）：同上，只用 numpy 与标准库
+  cerebel.evaluation.confirm_rules  放稳确认的三条规则，只收可观测量：同上，而且不载入标签模块和评分模块
+  cerebel.evaluation.confirm_score / seal  放稳确认的评分与统计；测试半边的封存：同上，只用 numpy 与标准库
   cerebel.envs.libero.substeps / steplog  子步接触记录器、逐步记录器：不载入 LIBERO、torch、训练数据
   cerebel.demogen.design / stats / labels / pause  示教生成的冻结设计、P1 统计、标签、P4b 的暂停式推进：只用 numpy；demogen.replay 导入时不载入 LIBERO
   cerebel.demogen.exposure / sampler  理论期望暴露、G3b 的抽签规则：只用 numpy；cerebel.data.demogen_mix 同 data.libero_goal；policies.schedule 不依赖数据
@@ -52,6 +54,9 @@ RULES = {
     "cerebel.evaluation.follow": ENV_AND_DATA + ("torch", "scipy"),
     "cerebel.evaluation.d5": ENV_AND_DATA + ("torch", "scipy"),
     "cerebel.evaluation.place_labels": ENV_AND_DATA + ("torch", "scipy"),
+    "cerebel.evaluation.confirm_rules": ENV_AND_DATA + ("torch", "scipy", "cerebel.evaluation.place_labels", "cerebel.evaluation.confirm_score"),   # 规则看不到评估端
+    "cerebel.evaluation.confirm_score": ENV_AND_DATA + ("torch", "scipy"),
+    "cerebel.evaluation.seal": ENV_AND_DATA + ("torch", "scipy"),
     # 子步记录器只读 sim.data（由场景传入），自己不载入 LIBERO；示教生成的设计与统计只用 numpy
     "cerebel.envs.libero.substeps": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),
     "cerebel.envs.libero.steplog": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),

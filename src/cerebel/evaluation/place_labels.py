@@ -36,6 +36,7 @@ MAIN_WINDOW, LAST_LABEL = 40, 50                                    # 主指标�
 UNSEEN = "unseen"                                                   # 后续失稳"看不到"（不同于从没放稳过的 None）
 CAUSES = {"pred": "谓词", "hand": "手碰碗", "support": "离开支撑", "shift": "位移"}      # 后续失稳先不满足的是哪一条
 HANDS = ("finger_l", "finger_r", "palm")
+TOUCH = ("没碰外物", "只碰目标支撑", "只碰桌面", "只碰其他", "混合", "脱手步才碰到")            # 整段接触史的归类（touch_history）
 SUPPORT = {"wooden_cabinet_1_top_region": ("body", "wooden_cabinet_1_cabinet_top"),   # #4：上层抽屉这个刚体
            "flat_stove_1_cook_region": ("class", "flat_stove_1")}                     # #1：根刚体属于炉子的任一刚体（与 On 的接触判断一致）
 
@@ -237,6 +238,31 @@ def settle_summary(rec):
 def hand_at(rec, t):
     """第 t 步里手指或手掌至少一个子步碰着碗。"""
     return bool(contact_series(rec, meta_of(rec)["site"])["hand"][t - 1])
+
+
+def touch_history(rec, seg):
+    """一个脱手的持物段里，碗碰过手以外的什么（审阅定的两种口径，只写先后，不判断是不是碰落）：
+      before4   脱手前 4 步（u−4 … u−1，不含脱手步）碰过的刚体名
+      whole     整段（t0 … u−1）的归类，TOUCH 之一；段内没碰、脱手步 u 才碰到的归"脱手步才碰到"
+      new_at_u  段内碰过，脱手步又碰到段内没有的一类
+      first     整段到脱手步里第一次碰到外物，在脱手步之前几步（0 = 就在脱手步；没碰过为 None）"""
+    kind, name = SUPPORT[meta_of(rec)["site"]]
+    mask, cls, body = np.asarray(rec["contact_mask"]), np.asarray(rec["contact_class"]), np.asarray(rec["contact_bodies"])
+    sort = {b: TOUCH[1] if (body if kind == "body" else cls)[b] == name else TOUCH[2] if cls[b] == "table" else TOUCH[3]
+            for b in range(len(body)) if cls[b] not in HANDS}
+    hit = lambda k: {b for b in sort if mask[k - 1, b]}
+    t0, u = seg["t0"], seg["u"]
+    inside, at_u = {sort[b] for k in range(t0, u) for b in hit(k)}, {sort[b] for b in hit(u)}
+    whole = (TOUCH[4] if len(inside) > 1 else next(iter(inside))) if inside else TOUCH[5] if at_u else TOUCH[0]
+    return {"before4": sorted({str(body[b]) for k in range(max(1, u - RELEASE_BACK), u) for b in hit(k)}), "whole": whole,
+            "new_at_u": bool(inside and at_u - inside), "first": next((u - k for k in range(t0, u + 1) if hit(k)), None)}
+
+
+def label_episode(rec):
+    """一个回合的全部标签（写进 labels 的 json 的就是这些字段）。"""
+    tau = meta_of(rec)["tau"]
+    return {"tau": tau, "T": len(rec["pred"]), "segments": hold_segments(rec), "one_sided": one_sided_segments(rec), "settle": settle_summary(rec),
+            "hand_at_tau": None if tau is None else hand_at(rec, tau)}
 
 
 def alarm_counts(segs, width_thr, key="event"):
