@@ -27,6 +27,8 @@ AFTER = 10                                                          # 掉落、�
 STILL = 1e-3                                                        # 放稳：最大相对位移（米）
 DROP = 0.02                                                         # 掉落：下降超过（米）
 MAIN_WINDOW, LAST_LABEL = 40, 50                                    # 主指标看到 τ+40；标签最晚到 τ+50
+UNSEEN = "unseen"                                                   # 后续失稳"看不到"（不同于从没放稳过的 None）
+CAUSES = {"pred": "谓词", "hand": "手碰碗", "support": "离开支撑", "shift": "位移"}      # 后续失稳先不满足的是哪一条
 HANDS = ("finger_l", "finger_r", "palm")
 SUPPORT = {"wooden_cabinet_1_top_region": ("body", "wooden_cabinet_1_cabinet_top"),   # #4：上层抽屉这个刚体
            "flat_stove_1_cook_region": ("class", "flat_stove_1")}                     # #1：根刚体属于炉子的任一刚体（与 On 的接触判断一致）
@@ -133,11 +135,14 @@ def settle_summary(rec):
     """首次成立（τ）之后的放稳情况；没有 τ 的回合返回 None。各项 True / False / None（未知）：
       at_tau          τ 当步已放稳
       by_main         主指标：τ 到 τ+40 之间曾经放稳
-      at_main         τ+40 时仍稳（放稳(τ+40) 成立）
+      at_main         τ+40 时仍稳（放稳(τ+40) 成立，看 τ+40 到 τ+50）；中途失稳、后来又放稳的也算
       first           第一个放稳的步（到 τ+50 为止；没有为 None）
       curve           [51]：到 τ+x 为止是否曾经放稳（1 / 0 / −1 未知），x = 0 … 50
-      lost            后续失稳：first 之后、标签的最后一步（τ+50）之前，谓词、无手、支撑、相对 first 的位移 < 1 毫米有任何一条不再满足；
-                      没有放稳过为 None"""
+      lost            后续失稳：first 之后到 τ+49（不含 τ+50），谓词、无手、支撑、相对 first 的位移 < 1 毫米有任何一条不再满足 → True / False；
+                      "unseen" = 看不到：first 晚于 τ+38 时，到 τ+49 为止都已被"放稳"本身保证（或者记录不够长、已有的步里没有失稳），
+                      不进分母；没有放稳过为 None
+      lost_step、lost_why   后续失稳时第一次不满足的步，以及那一步不满足的是哪几条（CAUSES 的键）
+      resettled       τ+40 时仍稳，但在 first 与 τ+40 之间失稳过"""
     m = meta_of(rec)
     tau = m["tau"]
     if tau is None:
@@ -153,16 +158,23 @@ def settle_summary(rec):
         unknown |= v == -1
         curve.append(1 if seen else -1 if unknown else 0)
     tri = lambda v: None if v == -1 else bool(v)
-    lost = None
+    lost, lost_step, lost_why = None, None, None
     if first is not None:
         c = contact_series(rec, m["site"])
-        ok = np.asarray(rec["pred"], bool) & ~c["hand"] & c["support"]
         d = rel_pos(rec, m)
-        ks = np.arange(first, tau + LAST_LABEL)                     # 不含最后一步
-        if len(ok) >= tau + LAST_LABEL - 1:
-            lost = bool(np.any(~ok[ks - 1]) or np.any(np.linalg.norm(d[ks] - d[first], axis=1) >= STILL)) if len(ks) else False
-    return {"tau": tau, "at_tau": tri(at(tau)), "by_main": tri(curve[MAIN_WINDOW]), "at_main": tri(at(tau + MAIN_WINDOW)),
-            "first": first, "curve": curve, "lost": lost}
+        T, end = len(c["hand"]), tau + LAST_LABEL - 1               # 看到 τ+49
+        ks = np.arange(first, min(end, T) + 1)
+        broken = {"pred": ~np.asarray(rec["pred"], bool)[ks - 1], "hand": c["hand"][ks - 1], "support": ~c["support"][ks - 1],
+                  "shift": np.linalg.norm(d[ks] - d[first], axis=1) >= STILL}
+        hit = np.flatnonzero(np.any(list(broken.values()), axis=0))
+        if len(hit):
+            lost, lost_step, lost_why = True, int(ks[hit[0]]), [x for x, v in broken.items() if v[hit[0]]]
+        else:
+            lost = UNSEEN if first + AFTER >= end or T < end else False
+    at_main = tri(at(tau + MAIN_WINDOW))
+    return {"tau": tau, "at_tau": tri(at(tau)), "by_main": tri(curve[MAIN_WINDOW]), "at_main": at_main,
+            "first": first, "curve": curve, "lost": lost, "lost_step": lost_step, "lost_why": lost_why,
+            "resettled": at_main is True and lost is True and lost_step < tau + MAIN_WINDOW}
 
 
 def hand_at(rec, t):

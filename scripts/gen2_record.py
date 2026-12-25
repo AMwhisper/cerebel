@@ -387,10 +387,21 @@ def labels(plan_path, criteria):
             continue
         s = r["settle"]
         first = "无" if s is None or s["first"] is None else f"τ+{s['first'] - s['tau']}"
+        if s is None:
+            lost = ""
+        elif s["lost"] is True:
+            lost = f"是（τ+{s['lost_step'] - s['tau']}：{'、'.join(pl.CAUSES[x] for x in s['lost_why'])}）{'，后来又稳' if s['resettled'] else ''}"
+        else:
+            lost = {False: "否", None: "没放稳过", pl.UNSEEN: "看不到"}[s["lost"]]
         seg = "；".join(f"{q['t0']}–{'末' if q['u'] is None else q['u'] - 1}（{q['n']} 步，开度 {'—' if q['width'] is None else format(q['width'] * 100, '.2f')}）"
-                       + ("" if q["u"] is None else f"脱手 {q['u']} {q['release']}{'+零' if q['open_and_zero'] else ''}，掉落 {yn[q['drop']]}") for q in r["segments"])
+                       + ("" if q["u"] is None else f"脱手 {q['u']} {q['release']}{'+零' if q['open_and_zero'] else ''}，掉落 {yn[q['drop']]}"
+                             f"{'（已看到掉了）' if q['drop_seen_early'] else ''}，碰过 {'、'.join(sorted({x[1] for x in q['touched']})) or '无'}") for q in r["segments"])
         print(f"{r['model']} #{r['k']} 回合 {r['episode']}：τ {r['tau']}；持物 {seg or '无'}；"
-              + ("无 τ" if s is None else f"τ 步手碰碗 {yn[r['hand_at_tau']]}，首次放稳 {first}，τ+40 稳 {yn[s['at_main']]}，后续失稳 {yn[s['lost']]}"))
+              + ("无 τ" if s is None else f"τ 步手碰碗 {yn[r['hand_at_tau']]}，首次放稳 {first}，τ+40 稳 {yn[s['at_main']]}，后续失稳 {lost}"))
+    dev = [r["settle"] for r in rows if r["dev"] and r["settle"]]
+    print(f"开发半边有 τ 的 {len(dev)} 回合：曾放稳（到 τ+40）{sum(s['by_main'] is True for s in dev)}，τ+40 仍稳 {sum(s['at_main'] is True for s in dev)}"
+          f"（其中中途失稳过 {sum(s['resettled'] for s in dev)}）；后续失稳 {sum(s['lost'] is True for s in dev)}，看不到 {sum(s['lost'] == pl.UNSEEN for s in dev)}，"
+          f"没放稳过 {sum(s['first'] is None for s in dev)}；掉落未知但已看到掉了的持物段 {sum(q['drop_seen_early'] for r in rows if r['dev'] for q in r['segments'])}")
     print(f"{out}：{len(rows)} 回合；测试半边没有打开的 {sealed} 回合")
 
 

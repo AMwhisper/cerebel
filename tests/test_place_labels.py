@@ -194,16 +194,55 @@ def test_settle_summary_and_lost():
     e = settle_episode()                                            # 放稳后又失稳：第 30 步被碰了一下；τ+40 时又稳了
     e["contact_mask"][29, R] = 1
     r = pl.settle_summary(e)
-    assert (r["first"], r["at_main"], r["lost"]) == (8, True, True)
+    assert (r["first"], r["at_main"], r["lost"], r["lost_step"], r["lost_why"], r["resettled"]) == (8, True, True, 30, ["hand"], True)
     e = settle_episode()                                            # 慢慢漂：每个窗口都不到 1 毫米，累计超过
     e["state_obj_pos"][:, 0, 0] += np.arange(71) * 0.00005
     r = pl.settle_summary(e)
-    assert r["first"] == 8 and r["at_main"] and r["lost"]
+    assert r["first"] == 8 and r["at_main"] and r["lost"] and r["lost_step"] in (28, 29) and r["lost_why"] == ["shift"]
     e = settle_episode(T=20)                                        # 记录太短：没看到的是未知，不是"没有"
     e["contact_mask"][:, R] = 1
     r = pl.settle_summary(e)
     assert (r["at_tau"], r["by_main"], r["at_main"], r["lost"]) == (False, None, None, None)
     assert pl.settle_summary(episode(20)) is None                   # 没有 τ
+
+
+def test_lost_unseen_boundary():                                    # τ = 5：看到 τ+49 = 54。首次放稳在 τ+38 = 43 还能看 1 步，τ+39 = 44 看不到
+    r = pl.settle_summary(settle_episode(start=43))
+    assert (r["first"], r["lost"], r["lost_step"]) == (43, False, None)
+    e = settle_episode(start=43)
+    e["pred"][54 - 1] = False                                       # 第 54 步失稳：看得到
+    r = pl.settle_summary(e)
+    assert (r["first"], r["lost"], r["lost_step"], r["resettled"]) == (43, True, 54, False)
+    for start in (43, 44):                                          # 第 55 步（τ+50）才失稳：不算；首次放稳在 44 的记看不到
+        e = settle_episode(start=start)
+        e["pred"][55 - 1] = False
+        r = pl.settle_summary(e)
+        assert (r["first"], r["lost"]) == (start, False if start == 43 else pl.UNSEEN)
+    r = pl.settle_summary(settle_episode(start=44))
+    assert (r["first"], r["by_main"], r["lost"], r["lost_step"], r["lost_why"]) == (44, True, pl.UNSEEN, None, None)
+    e = settle_episode()                                            # 从没放稳过：None，与"看不到"区分开
+    e["contact_mask"][:, PALM] = 1
+    r = pl.settle_summary(e)
+    assert (r["first"], r["by_main"], r["lost"], r["resettled"]) == (None, False, None, False)
+
+
+def test_lost_causes():                                             # 四种原因各一个；同一步有几条就都记
+    def cause(f):
+        e = settle_episode()
+        f(e)
+        r = pl.settle_summary(e)
+        assert r["first"] == 8 and r["lost"] is True
+        return r["lost_step"], r["lost_why"]
+    assert cause(lambda e: e["pred"].__setitem__(25 - 1, False)) == (25, ["pred"])
+    assert cause(lambda e: e["contact_mask"].__setitem__((26 - 1, PALM), 1 << 24)) == (26, ["hand"])
+    assert cause(lambda e: e["contact_mask"].__setitem__((27 - 1, TOP), 0)) == (27, ["support"])
+    assert cause(lambda e: e["state_obj_pos"].__setitem__((slice(28, None), 0, 0), 0.002)) == (28, ["shift"])
+
+    def both(e):
+        e["pred"][30 - 1:] = False
+        e["contact_mask"][30 - 1:, TOP] = 0
+        e["state_obj_pos"][31:, 0, 2] -= 0.1
+    assert cause(both) == (30, ["pred", "support"])
 
 
 def test_short_segment_is_a_miss():                                 # 持物段 4 步就全合脱手并掉落：打不了分，但算进漏报
