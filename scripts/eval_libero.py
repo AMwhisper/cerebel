@@ -36,6 +36,12 @@
 输出：每条指令的成功率 ± 标准误 √(p(1-p)/n)、成功回合的平均步数、混淆矩阵；
      挪动类条件下一条指令的每个计划回合都跳过了（各有原因）时 n = 0：照常写出跳过记录，成功率、标准误记 null（平均时不计）；
      没有原因的 n = 0 报错。
+补录（二代 V2.1，默认关；与 --displace、--obs_noise 不能同时用）：
+           --episode_list 3,6,12   只跑这些回合编号（代替 --episodes）；编号、种子、起点的定义不变，results.json 里写原编号。
+           --extend N   谓词首次成立（steps，记 τ）后让策略照常再执行 N 步：不清空观测历史、不丢当前动作块余下的动作、不重置随机数。
+                        success、steps、achieved、unavailable、control、target_check、events 都是 τ 那一刻的快照；延续段的统计在 extension。
+                        超时失败的回合不延续（extension 为 null）。
+           --record_steps   每回合存一个逐步记录 steps/<指令>_ep<编号>.npz（内容与行的约定见 envs/libero/steplog.py），results.json 只写相对路径。
 结果存成 JSON（默认在 checkpoint 旁边的 eval_<名字>_n<回合数>_s<种子>/results.json），视频在同一目录的 videos/ 下。
 """
 import argparse, json, os, re, time                                 # 标准库
@@ -46,8 +52,9 @@ from cerebel.config import ROOT                                     # 路径
 from cerebel.data.libero_goal import load_segments, split_by_demo
 from cerebel.envs.libero.specs import COMPOSITE_TASK, SPLIT_INSTRUCTIONS
 from cerebel.policies.loading import load_policy, policy_action_spec, weights_digest   # 重建策略、载入 EMA 权重；动作空间；权重摘要
-from cerebel.provenance import sha256_file                          # --expect_sha256
+from cerebel.provenance import collect, sha256_file                 # --record_steps 的运行版本；--expect_sha256
 from cerebel.envs.libero import OBJECTS, LiberoGoalScene, instruction_specs  # 场景、物体顺序、指令表
+from cerebel.envs.libero.steplog import StepLog                     # 逐步记录（默认关）
 from cerebel.evaluation.diagnostics import (DEMO_DIST, DISPLACE_TRIES, NOISE_KINDS, NOISE_SALT,  # 诊断（默认关）
                                             DemoPointOffset, ObsPerturbation, choose_displacement,
                                             demo_start_positions, ref_offset)
@@ -98,7 +105,8 @@ def compare_runs(results, ref_path):
     return out
 
 
-NEW_DEFAULTS = {"record_full": False, "displace_from": None, "expect_sha256": None, "expect_ema": None}   # 评估用的新选项与默认值
+NEW_DEFAULTS = {"record_full": False, "displace_from": None, "expect_sha256": None, "expect_ema": None,   # 评估用的新选项与默认值
+                "episode_list": None, "extend": 0, "record_steps": False}
 
 
 def eval_args_record(args):
@@ -151,17 +159,30 @@ def skip_reason(s):
     return None
 
 
+def parse_episodes(args):
+    """要跑的回合编号：--episode_list 给定时按它（原编号，不许重复），否则 0 ~ episodes − 1。"""
+    if args.episode_list is None:
+        return list(range(args.episodes))
+    eps = [int(x) for x in args.episode_list.split(",")]
+    if len(set(eps)) != len(eps) or min(eps) < 0:
+        raise SystemExit(f"--episode_list 里有重复或负的编号：{args.episode_list}")
+    return eps
+
+
 def fmt_goal(goal):                                                 # [['in', 'a', 'b']] → "in(a, b)"
     return " & ".join(f"{p[0]}({', '.join(p[1:])})" for p in goal)
 
 
 @torch.no_grad()
 def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, cfg, max_steps, seed, dev,
-                rec=None, title="", perturb=None, start_state=None, policy_spec=LIBERO_OSC_ACTIONS, event_object=None):
+                rec=None, title="", perturb=None, start_state=None, policy_spec=LIBERO_OSC_ACTIONS, event_object=None,
+                extend=0, log=None):
     """一个回合。seed 同时决定设施的随机位置（fixtures 为 None 时）和扩散采样噪声。
     perturb（诊断用，默认 None）：state → 策略看到的 state，每帧进入观测历史时调用一次；完成判断与谓词仍用真实状态。
     start_state（诊断用，默认 None）：场景已经准备好（如 --displace real 挪过物体），不再 reset，从这个状态开始。
     event_object（诊断用，默认 None）：给定时逐回合记录第一次闭合夹爪那一步的末端、动作、控制器目标与夹爪第一次接触它的步数（EventRecorder）。
+    extend（补录用，默认 0）：谓词首次成立后再执行的步数；返回值里原有的字段都是首次成立那一刻的快照，延续段另放 extension。
+    log（补录用，默认 None）：StepLog，逐步记录（延续段也记）。
     返回 {success, steps, achieved, unavailable, goal_true_at_start}。"""
     see = perturb if perturb is not None else (lambda s: s)
     goal = specs[k]["goal"]
@@ -174,7 +195,8 @@ def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, c
     gen = torch.Generator(device=dev).manual_seed(seed)             # 扩散采样的随机数
     before = [scene.try_check(s["goal"]) for s in specs]            # 11 条指令的谓词：True / False / None（不可用）
     hist = ObsHistory(see(state), cfg.n_obs_steps)                  # 第一帧填满历史
-    steps, success = 0, False
+    steps, success = 0, False                                       # success：完成谓词此刻是否成立（没有延续时就是是否成功）
+    end, out = max_steps, None                                      # end：跑到第几步为止；out：回合结果（首次成立或超时时取）
     first_close = None                                              # 诊断：第一次下"闭合夹爪"命令时的末端与物体位置
 
     def capture(extra=None, highlight=False):                       # 画面叠加：指令、步数、谓词状态、结果
@@ -183,18 +205,36 @@ def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, c
         lines = [title, f"step {steps}/{max_steps}", f"{fmt_goal(goal)} = {success}"]
         rec.capture(lines + ([extra] if extra else []), highlight=highlight)
 
+    def outcome():                                                  # 此刻的回合结果（首次成立或超时时取一次）
+        after = [scene.try_check(s["goal"]) for s in specs]
+        r = {"success": bool(success), "steps": steps,
+             "achieved": [j for j in range(len(specs)) if before[j] is False and after[j] is True],
+             "unavailable": [j for j in range(len(specs)) if before[j] is None or after[j] is None],
+             "goal_true_at_start": bool(before[k]), "control": adapter.pop_stats()}
+        if perturb is not None:
+            r["first_close"] = first_close
+        if check is not None:
+            r["target_check"] = check.pop()
+        if events is not None:
+            r["events"] = events.summary()
+        return r
+
+    if log is not None:
+        log.start(state)
     capture()
-    while steps < max_steps and not success:
+    while steps < end:
         obs = {m: v[None].to(dev) for m, v in hist.obs(instr_vec, name_emb, cfg).items()}  # 加 batch 维
         actions = policy.predict_action(obs, generator=gen)["action"][0].cpu().numpy()      # (Ta, 7)
         for act in actions:                                         # 执行前 Ta 步
             cmd = adapter(PolicyAction(act), state)
             if check is not None:
                 check(act, cmd)
-            if events is not None:
+            if events is not None and out is None:
                 events.before(steps + 1, act, state)
-            state = scene.step(cmd)
-            if events is not None:
+            if log is not None:
+                log.before(act, cmd)
+            state = scene.step(cmd)                                 # 从这里到判谓词之间不能多调 sim.forward（事件那一步除外，E1 就是这样）
+            if events is not None and out is None:
                 events.after(steps + 1, state)
             seen = see(state)
             hist.push(seen)
@@ -204,23 +244,25 @@ def run_episode(scene, policy, start, fixtures, k, specs, instr_vec, name_emb, c
                                "obj_pos_seen": np.round(seen["obj_pos"], 5).tolist()}
             steps += 1
             success = scene.check(goal)                             # 每一步后检查完成谓词
+            if log is not None:
+                log.after(state, success)
             capture()
-            if success or steps >= max_steps:
+            if out is None and (success or steps >= max_steps):
+                out = outcome()
+                end = steps + (extend if success else 0)            # 首次成立：不延续时到此结束；超时失败的回合不延续
+            if steps >= end:
                 break
-    after = [scene.try_check(s["goal"]) for s in specs]
-    result = f"SUCCESS at step {steps}" if success else f"FAIL (timeout {max_steps})"
+    if out is None:                                                 # max_steps = 0：一步都没有执行
+        out = outcome()
+    result = f"SUCCESS at step {out['steps']}" if out["success"] else f"FAIL (timeout {max_steps})"
     for _ in range(rec.fps if rec is not None else 0):              # 结尾停留 1 秒，加红框显示结果
         capture(result, highlight=True)
-    out = {"success": bool(success), "steps": steps,
-           "achieved": [j for j in range(len(specs)) if before[j] is False and after[j] is True],
-           "unavailable": [j for j in range(len(specs)) if before[j] is None or after[j] is None],
-           "goal_true_at_start": bool(before[k]), "control": adapter.pop_stats()}
-    if perturb is not None:
-        out["first_close"] = first_close
-    if check is not None:
-        out["target_check"] = check.summary()
-    if events is not None:
-        out["events"] = events.summary()
+    if extend:
+        out["extension"] = None
+        if out["success"]:
+            out["extension"] = {"steps": steps - out["steps"], "goal_true_at_end": bool(success), "control": adapter.pop_stats()}
+            if check is not None:
+                out["extension"]["target_check"] = check.pop()
     return out
 
 
@@ -282,6 +324,12 @@ class TargetCheck:
     def summary(self):
         return {"max_pos": round(self.pos, 8), "max_ori": round(self.ori, 8), "steps": self.n}
 
+    def pop(self):
+        """取走并清零统计（沿用的目标朝向 prev 不清，延续段接着用）。"""
+        s = self.summary()
+        self.pos, self.ori, self.n = 0.0, 0.0, 0
+        return s
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -309,7 +357,16 @@ def main():
     ap.add_argument("--record_full", action="store_true")           # 挪动的全精度记录（offset_full；real：start_pos_full、settled_pos_full）
     ap.add_argument("--expect_sha256", default=None)                # 载入前核 checkpoint 文件的 SHA-256
     ap.add_argument("--expect_ema", default=None)                   # 载入后核 EMA 权重的摘要（weights_digest，16 位）
+    # 补录（默认关，二代 V2.1）：见文件开头
+    ap.add_argument("--episode_list", default=None)                 # 只跑这些回合编号，逗号分隔（代替 --episodes）
+    ap.add_argument("--extend", type=int, default=0)                # 谓词首次成立后再执行的步数
+    ap.add_argument("--record_steps", action="store_true")          # 每回合一个逐步记录 npz
     args = ap.parse_args()
+    if (args.episode_list is not None or args.extend or args.record_steps) and (args.displace or args.obs_noise):
+        raise SystemExit("--episode_list、--extend、--record_steps 不能与 --displace 或 --obs_noise 同时用")
+    if args.extend < 0:
+        raise SystemExit("--extend 不能是负数")
+    todo_eps = parse_episodes(args)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     identity = None
@@ -335,12 +392,19 @@ def main():
         assert args.displace_object in OBJECTS, f"--displace_object 只能是 {OBJECTS}"
         noise_tag = f"_displace-{args.displace}{args.displace_scale:g}"
     noise_tag += "_abs" if args.control == "absolute" else ""
-    out = args.out or os.path.join(os.path.dirname(args.ckpt), f"eval_{name}_n{args.episodes}_s{args.seed}{noise_tag}")
+    noise_tag += ("_list" if args.episode_list is not None else "") + (f"_ext{args.extend}" if args.extend else "") + ("_rec" if args.record_steps else "")
+    out = args.out or os.path.join(os.path.dirname(args.ckpt), f"eval_{name}_n{len(todo_eps)}_s{args.seed}{noise_tag}")
     noise_objects = [o for o in args.noise_objects.split(",") if o]
     assert all(o in OBJECTS for o in noise_objects), f"--noise_objects 只能是 {OBJECTS}"
     if os.path.exists(os.path.join(out, "results.json")):           # 不覆盖已有结果
         raise SystemExit(f"{out} 里已有 results.json，请换一个 --out")
     os.makedirs(os.path.join(out, "videos"), exist_ok=True)
+    if args.record_steps:                                           # 逐步记录每个文件都带的运行信息
+        os.makedirs(os.path.join(out, "steps"), exist_ok=True)
+        prov = collect()
+        run_info = {"git_commit": prov["git_commit"], "git_dirty": prov["git_dirty"], "git_diff_sha256": prov["git_diff_sha256"],
+                    "ckpt": args.ckpt, "ckpt_sha256": sha256_file(args.ckpt), "ema": weights_digest(policy.state_dict()),
+                    "control": args.control, "eval_args": eval_args_record(args)}
 
     specs = instruction_specs()                                     # 11 条指令：来源任务、完成谓词
     texts = [s["text"] for s in specs]
@@ -351,7 +415,7 @@ def main():
     assert bool(getattr(a, "object_names", False)) == (name_emb is not None)
     todo = [int(x) for x in args.instr.split(",")] if args.instr else list(range(len(specs)))
     print(f"checkpoint {args.ckpt}（epoch {ck['epoch'] + 1}），object_names={name_emb is not None}，"
-          f"每条指令 {args.episodes} 回合，上限 {args.max_steps} 步，种子 {args.seed}", flush=True)
+          f"每条指令 {len(todo_eps)} 回合，上限 {args.max_steps} 步，种子 {args.seed}", flush=True)
 
     demo_points = {}                                                # obs_demo：每条指令训练示教里被操作物体的初始位置
     if args.displace == "obs_demo":
@@ -363,7 +427,7 @@ def main():
         if spec["task_id"] != scene_tid:                            # 同一个任务的指令（3、4）共用场景
             if scene is not None:
                 scene.close()
-            scene, scene_tid = LiberoGoalScene(spec["task_id"], control=args.control), spec["task_id"]
+            scene, scene_tid = LiberoGoalScene(spec["task_id"], control=args.control, substeps=args.record_steps), spec["task_id"]
         if spec["text"] == SPLIT_INSTRUCTIONS[1]:                   # "把碗放进上层抽屉"：示教的切分时刻
             starts = split_frame_starts(cfg, a, scene)
             source = (f"任务 3 示教在 split_frame 时刻的状态（{len(starts)} 条，循环使用），"
@@ -374,10 +438,11 @@ def main():
                       f"设施位置由 env.reset() 按回合种子随机放置")
         slug = re.sub(r"[^a-z0-9]+", "_", spec["text"].lower()).strip("_")
         episodes, skipped = [], []
-        for ep in range(args.episodes):
+        log = StepLog(scene, spec["goal"]) if args.record_steps else None
+        for i_ep, ep in enumerate(todo_eps):                        # 默认 i_ep = ep
             start, start_desc, fixtures = starts[ep % len(starts)]
             seed = args.seed + 1000 * k + ep                        # 本回合的种子
-            rec = VideoRecorder(scene, cameras=("agentview", "robot0_eye_in_hand")) if ep < args.videos else None
+            rec = VideoRecorder(scene, cameras=("agentview", "robot0_eye_in_hand")) if i_ep < args.videos else None
             perturb = (ObsPerturbation(args.obs_noise, args.noise_scale, noise_objects,
                                        np.random.default_rng([NOISE_SALT, seed]), prob=args.noise_prob)
                        if args.obs_noise else None)
@@ -409,8 +474,13 @@ def main():
                                               offset=[moved["offset"]])
             r = run_episode(scene, policy, start, fixtures, k, specs, instr_vecs[k], name_emb, cfg, args.max_steps,
                             seed, dev, rec=rec, title=f"#{k} {spec['text']}", perturb=perturb, start_state=start_state,
-                            policy_spec=policy_spec, event_object=args.record_events)
+                            policy_spec=policy_spec, event_object=args.record_events, extend=args.extend, log=log)
             r.update(episode=ep, start=start_desc, seed=seed, fixtures="demo" if fixtures else "random")
+            if log is not None:                                     # tau：谓词首次成立的步；超时失败为 None
+                r["steps_file"] = os.path.join("steps", f"{k:02d}_ep{ep:03d}.npz")
+                log.save(os.path.join(out, r["steps_file"]),
+                         dict(run_info, instr=k, text=spec["text"], episode=ep, seed=seed, start=start_desc, fixtures=r["fixtures"],
+                              tau=r["steps"] if r["success"] else None))
             if perturb is not None:
                 r["obs_noise"] = perturb.summary()
             if args.displace == "obs_demo":
@@ -426,7 +496,7 @@ def main():
                                                                      f"{'succ' if r['success'] else 'fail'}.mp4")))
             episodes.append(r)
         n = len(episodes)
-        if n == 0 and not (args.displace and len(skipped) == args.episodes > 0 and all(map(skip_reason, skipped))):
+        if n == 0 and not (args.displace and len(skipped) == len(todo_eps) > 0 and all(map(skip_reason, skipped))):
             raise SystemExit(f"#{k}：没有跑任何回合，而且不是每个计划回合都有带原因的跳过记录")
         succ = [e for e in episodes if e["success"]]
         p = len(succ) / n if n else None                            # n = 0：每个计划回合都跳过了（各有原因），成功率记 null

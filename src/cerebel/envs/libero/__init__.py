@@ -6,6 +6,7 @@
     physics.py   LIBERO / MuJoCo 专用离线工具的入口（scene.physics）
     probes.py    评估方的只读记录：接触、把手、目标抽屉、路线几何、抓取判断
     substeps.py  子步接触记录器（默认关）：每个策略步的 25 个子步上的接触对、穿透深度、TCP 与物体位姿
+    steplog.py   逐步记录器（默认关，eval_libero.py --record_steps）：State、三层命令、接触掩码、判谓词那一刻的几何，每回合一个 npz
 这是仓库里唯一 import LIBERO / robosuite / MuJoCo 的地方（离线工具 augment_objects 另外直接用 mujoco 的函数）；
 LIBERO 只在用到场景（scene.py）或指令表（specs 里的函数）时才载入。
 """

@@ -19,6 +19,9 @@
     ph.set_control_delta(flag)  OSC_POSE 用增量（True）还是绝对（False）命令；下一次 reset 重建机械臂与控制器时生效
     ph.controller_eef_pose()    控制器下一次 set_goal 会读到的 grip site 位姿（先 forward；robosuite 每个子步开始时也这样做）
     ph.gripper_touches(name)    夹爪（gripper 的刚体）此刻是否接触这个自由物体
+    ph.flat_state()             展平的仿真状态 [time, qpos, qvel]（只读，不 forward）
+    ph.gripper_action()         夹爪的累积状态 current_action（robosuite 每步在它上面累加开合命令；还没有时为 None）
+    ph.predicate_geometry(object_name, site_name)  LIBERO 区域谓词此刻读到的几何：物体 body_xpos、区域 site_xpos / site_xmat（只读，不 forward）
 每次访问都重新取仿真：scene.reset 的 hard_reset 会重建仿真，不能长期持有旧的 sim。
 """
 
@@ -143,3 +146,22 @@ class LiberoPhysics:
                 if int(m.body_rootid[a]) == own and (m.body_id2name(b) or "").startswith(prefix):
                     return True
         return False
+
+    def flat_state(self):
+        """展平的仿真状态 [time, qpos, qvel]，只读，不 forward。"""
+        import numpy as np
+        return np.array(self.sim.get_state().flatten())
+
+    def gripper_action(self):
+        """夹爪的累积状态 current_action（robosuite 的 format_action 每步累加并截断），读法同 demogen/replay.py 的 full_snapshot。"""
+        import numpy as np
+        a = getattr(self._env.robots[0].gripper, "current_action", None)
+        return None if a is None else np.array(a, dtype=np.float64)
+
+    def predicate_geometry(self, object_name, site_name):
+        """LIBERO 的 In / On（区域类目标）此刻读到的几何 → (物体 body_xpos [3], 区域 site_xpos [3], site_xmat [3, 3])。
+        直接读 sim.data，不 forward：robosuite 最后一个子步积分之后没有再 forward，这里读到的是那个子步开始时的几何，与谓词用的相同。"""
+        import numpy as np
+        d = self.data
+        return (np.array(d.body_xpos[self._env.obj_body_id[object_name]]), np.array(d.get_site_xpos(site_name)),
+                np.array(d.get_site_xmat(site_name)).reshape(3, 3))
