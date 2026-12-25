@@ -2,7 +2,12 @@
 
 ## 当前停点
 
-**二代 V2.1 小规模补录：第 4 步正式录制与第 5 步开发半边的报告做完，停下等审阅。**设计、预测、登记经过、试跑与正式结果见[补录专题](gen2/recording_v2_1.md)。
+**二代 V2.1"放稳确认"：判据已冻结，正在写代码、只在开发半边复现；做完停下，等 Jingqi 说"打开"才碰测试半边。**
+- 判据文件是[冻结稿](gen2/confirm_freeze.md)，提交后不再改动。只读已有记录：不跑仿真，不训练，不改运行时、上层和已有的标签定义。
+- 主比较：测试半边 P2、P3 的原成功回合（应有 369 个），规则乙减"谓词连续 10 步"，看首报落在稳定区间的比例。
+  通过 = 95% 下界 > 10 个百分点，并且规则乙的报出率 ≥ 95%。
+
+**二代 V2.1 小规模补录：做完，审阅通过（2026-12-25）。**设计、预测、登记经过、结果与审阅结论见[补录专题](gen2/recording_v2_1.md)。
 - 范围：只有 #4 碗放进上层抽屉、#1 碗放到炉子上。正式录制 1,732 回合（A1 不挑结局 1,200，A2 已知失败 532），13.3 分钟、0.27 GB。
 - 工具（默认都关，默认路径逐字节不变）：`scripts/eval_libero.py` 的 `--episode_list`、`--extend`、`--record_steps`，
   `scripts/gen2_record.py`（清单、运行、检查、标签），标签模块 `src/cerebel/evaluation/place_labels.py`。
@@ -30,7 +35,7 @@
   - 有逐步记录的失败很少：任务 3 阶段 1 失败 27 条，阶段 2 失败 36 个。
 - 已核事实：审阅时的四条复核都相符，补充见清单第 3 节。
 
-**下一步**：审阅第 5 步的结果，定专题末尾"要审阅时定的"四条；判据冻结之后才打开测试半边。
+**下一步**：开发半边复现冻结稿附录 A 的每个数，停下报告；Jingqi 说"打开"之后，用冻结稿作判据文件打开测试半边，只跑一次。
 
 **停止条件**：凡写"必须相同"的，有一个不同就停下查原因。不训练，不设计检测器，不做注入，不跑任务链，不改中层运行时和上层，默认中间层不换。先不 push。
 
@@ -51,7 +56,7 @@
 
 ## 继续工作
 
-- 二代 V2.1 补录先读 [gen2/recording_v2_1.md](gen2/recording_v2_1.md) 与 `runs/gen2_v2_1/`。
+- 二代 V2.1 先读 [gen2/confirm_freeze.md](gen2/confirm_freeze.md)、[gen2/recording_v2_1.md](gen2/recording_v2_1.md) 与 `runs/gen2_v2_1/`。
 - 二代 V2.0 的数据清单见 [gen2/data_inventory.md](gen2/data_inventory.md) 与 `runs/gen2_inventory/`。
 - 示教生成 v2 先读[本阶段记录](demogen/eval.md)与 `runs/demogen/e0/`、`runs/demogen/e1*/`；上一阶段见 [t.md](demogen/t.md) 与 `runs/demogen/t/`（report.md 第 7 节是断电与恢复）；
   G3 见 [g3.md](demogen/g3.md) 与 `runs/demogen/g3a/`、`g3b/`；G2 的记录在 [g2.md](demogen/g2.md)。
