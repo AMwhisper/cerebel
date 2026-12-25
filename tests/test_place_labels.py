@@ -24,7 +24,7 @@ def bits(a, b):
 
 def episode(T, site=SITES[0], tau=None):
     return {"state_obj_pos": np.tile([0.0, 0.0, 1.0], (T + 1, 1, 1)), "state_site_pos": np.zeros((T + 1, 2, 3)),
-            "state_gripper_qpos": np.tile([0.004, -0.004], (T + 1, 1)), "action_cmd": np.ones((T, 7)), "pred": np.zeros(T, bool),
+            "state_eef_pos": np.tile([0.0, 0.0, 1.1], (T + 1, 1)), "state_gripper_qpos": np.tile([0.004, -0.004], (T + 1, 1)), "action_cmd": np.ones((T, 7)), "pred": np.zeros(T, bool),
             "contact_bodies": np.array([b for b, _ in BODIES]), "contact_class": np.array([c for _, c in BODIES]),
             "contact_mask": np.zeros((T, len(BODIES)), np.uint32),
             "meta": {"object": "bowl", "site": site, "state_objects": ["bowl"], "state_sites": SITES, "tau": tau}}
@@ -269,6 +269,84 @@ def test_width_and_alarm():                                         # 拿起开�
     c = pl.alarm_counts([s, q], 0.010)
     assert (c["hit"], c["false_alarms"], c["known_not"], c["leads"]) == (1, 0, 1, [7])
     assert pl.auc([s, q]) == 1.0 and pl.auc([s, dict(q, width=s["width"])]) == 0.5
+
+
+def test_supplement_a_slip_in_hand():                              # 手里先滑下去再脱手：原定义不算，补充甲算；手在上升
+    e = episode(40)
+    hold(e, 3, 12)                                                  # u = 13，最高点在 s_2 … s_12 里找
+    e["state_obj_pos"][9:, 0, 2] = 1.03
+    for k, z in ((10, 1.02), (11, 1.01), (12, 1.005)):
+        e["state_obj_pos"][k, 0, 2] = z
+    height(e, 13, 1.0)
+    e["state_eef_pos"][:, 2] += 0.005 * np.arange(41)
+    s = one(e)
+    assert (s["release"], s["drop"], s["event"], s["drop_a"], s["event_a"], s["peak"]) == ("close", False, False, True, True, 9)
+    assert abs(s["bowl_fell"] - 0.025) < 1e-12 and abs(s["hand_fell"] + 0.015) < 1e-12
+    c, a = pl.alarm_counts([s], 0.001), pl.alarm_counts([s], 0.001, "event_a")
+    assert (c["events"], c["false_alarms"], a["events"], a["false_alarms"], a["hit"]) == (0, 1, 1, 0, 1)
+    grip(e, 12, -1)                                                 # 有开命令：补充甲不算，也不记最高点
+    s = one(e)
+    assert (s["event"], s["event_a"]) == (False, False) and "peak" not in s
+
+
+def test_supplement_a_lowered_by_hand():                            # 手带着碗放低 3 厘米后全合脱手：补充甲算，看得出手也降了
+    e = episode(40)
+    hold(e, 3, 12)
+    for k in range(7, 41):
+        d = 0.006 * min(k - 6, 5)
+        e["state_obj_pos"][k, 0, 2], e["state_eef_pos"][k, 2] = 1.0 - d, 1.1 - d
+    s = one(e)
+    assert (s["drop"], s["event_a"]) == (False, True) and abs(s["bowl_fell"] - 0.03) < 1e-12 and abs(s["hand_fell"] - 0.03) < 1e-12
+
+
+def test_supplement_a_window():                                     # 最高点只看 max(t0−1, u−11) … u−1；后面不足 10 步仍是未知
+    for k, want in ((8, False), (9, True)):                         # u = 20：窗口从 s_9 起
+        e = episode(40)
+        hold(e, 3, 19)
+        e["state_obj_pos"][k, 0, 2] = 1.03
+        assert one(e)["drop_a"] is want, k
+    for k, want in ((3, False), (4, True)):                         # t0 = 5、u = 10：窗口从 s_4 起，不到拿起之前去找
+        e = episode(40)
+        hold(e, 5, 9)
+        e["state_obj_pos"][k, 0, 2] = 1.03
+        assert one(e)["drop_a"] is want, k
+    e = episode(20)
+    hold(e, 3, 11)
+    height(e, 11, 0.9)
+    s = one(e)
+    assert (s["drop"], s["drop_a"], s["event_a"]) == (None, None, None)
+    e = episode(20)                                                 # 没有脱手：两种定义都未知
+    hold(e, 3, 20)
+    s = one(e)
+    assert (s["event"], s["event_a"]) == (None, None)
+
+
+def test_supplement_b_one_sided():                                  # 单侧夹起（左指 + 手掌）后掉落：没有持物段，补充乙有一段
+    e = episode(40)
+    e["contact_mask"][2:12, [L, PALM]] = FULL
+    height(e, 14, 0.9)
+    assert pl.hold_segments(e) == []
+    s, = pl.one_sided_segments(e)
+    assert (s["t0"], s["u"], s["n"], s["release"], s["drop"], s["event"]) == (3, 13, 10, "close", True, True)
+    e["contact_mask"][2:12, TABLE] = 1                              # 有别的支撑：不算
+    assert pl.one_sided_segments(e) == []
+    e = episode(40)                                                 # 三者两两都不到 20 个子步：不算
+    e["contact_mask"][4, L], e["contact_mask"][4, R], e["contact_mask"][4, PALM] = bits(0, 19), bits(0, 25), bits(6, 25)
+    assert pl.one_sided_segments(e) == []
+
+
+def test_supplement_b_excludes_two_finger_holds():                  # 先单侧、后来双指拿着：不算补充乙；反过来也不算；之后另有一段单侧的单独算
+    e = episode(40)
+    e["contact_mask"][2:6, [L, PALM]] = FULL
+    hold(e, 7, 12)
+    assert pl.one_sided_segments(e) == [] and one(e)["t0"] == 7
+    e = episode(40)
+    hold(e, 3, 6)
+    e["contact_mask"][6:12, [R, PALM]] = FULL
+    assert pl.one_sided_segments(e) == [] and one(e)["u"] == 13
+    e["contact_mask"][19:40, [R, PALM]] = FULL                      # 第 20 步起又单侧夹着，到记录结束：是否脱手未知
+    s, = pl.one_sided_segments(e)
+    assert (s["t0"], s["u"], s["n"], s["event"]) == (20, None, 21, None)
 
 
 def test_in_box():

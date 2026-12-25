@@ -6,7 +6,7 @@
     python scripts/gen2_record.py check <plan.json>     # 齐全、数组长度、缺失、NaN、与参照（E1 / 旧评估）是否一致
     python scripts/gen2_record.py smoke_check           # 试跑的 a ~ d 四项核对（只有开发半边）
     python scripts/gen2_record.py timing                # 同一组 10 个回合，单进程依次跑：记录关、记录开、记录开 + 延续
-    python scripts/gen2_record.py labels <plan.json> [--criteria <判据文件>]   # 逐回合的标签 → labels_dev.json（或 labels_all.json）
+    python scripts/gen2_record.py labels <plan.json> [--criteria <判据文件>] [--out <json>]   # 逐回合的标签 → labels_dev.json（或 labels_all.json），不覆盖
 
 起点编号 = 回合编号 % 50：0~24 是开发半边，25~49 是测试半边。
 测试半边封存：labels 默认不打开它（只报有多少个没处理）；要显式给 --criteria（冻结的判据文件，哈希写进输出）才打开。
@@ -360,14 +360,17 @@ def label_episode(path):
     with np.load(path) as z:
         rec = {k: z[k] for k in z.files}
     tau = pl.meta_of(rec)["tau"]
-    return {"tau": tau, "T": len(rec["pred"]), "segments": pl.hold_segments(rec), "settle": pl.settle_summary(rec),
+    return {"tau": tau, "T": len(rec["pred"]), "segments": pl.hold_segments(rec), "one_sided": pl.one_sided_segments(rec), "settle": pl.settle_summary(rec),
             "hand_at_tau": None if tau is None else pl.hand_at(rec, tau)}
 
 
-def labels(plan_path, criteria):
+def labels(plan_path, criteria, out=None):
     """逐回合标签。测试半边默认不打开；给了冻结的判据文件才处理，并记下它的哈希。"""
     if criteria is not None and not Path(criteria).is_file():
         raise SystemExit(f"判据文件不存在：{criteria}")
+    out = Path(out) if out else Path(plan_path).parent / ("labels_dev.json" if criteria is None else "labels_all.json")
+    if out.exists():
+        raise SystemExit(f"{out} 已存在，不覆盖；换一个 --out")
     rows, sealed = [], 0
     for j, r in done(load(plan_path)):
         if r is None or not j["record"]:
@@ -378,7 +381,6 @@ def labels(plan_path, criteria):
                 continue
             rows.append({"model": j["model"], "k": j["k"], "episode": e["episode"], "start": e["episode"] % STARTS, "dev": is_dev(e["episode"]),
                          **label_episode(Path(j["out"]) / e["steps_file"])})
-    out = Path(plan_path).parent / ("labels_dev.json" if criteria is None else "labels_all.json")
     out.write_text(json.dumps({"criteria": criteria and {"path": criteria, "sha256": sha256_file(criteria)}, "sealed_not_opened": sealed, "episodes": rows},
                               ensure_ascii=False, indent=1))
     yn = {True: "是", False: "否", None: "未知"}
@@ -395,13 +397,18 @@ def labels(plan_path, criteria):
             lost = {False: "否", None: "没放稳过", pl.UNSEEN: "看不到"}[s["lost"]]
         seg = "；".join(f"{q['t0']}–{'末' if q['u'] is None else q['u'] - 1}（{q['n']} 步，开度 {'—' if q['width'] is None else format(q['width'] * 100, '.2f')}）"
                        + ("" if q["u"] is None else f"脱手 {q['u']} {q['release']}{'+零' if q['open_and_zero'] else ''}，掉落 {yn[q['drop']]}"
-                             f"{'（已看到掉了）' if q['drop_seen_early'] else ''}，碰过 {'、'.join(sorted({x[1] for x in q['touched']})) or '无'}") for q in r["segments"])
-        print(f"{r['model']} #{r['k']} 回合 {r['episode']}：τ {r['tau']}；持物 {seg or '无'}；"
+                             f"{'（已看到掉了）' if q['drop_seen_early'] else ''}，碰过 {'、'.join(sorted({x[1] for x in q['touched']})) or '无'}"
+                             + (f"，补充甲 {yn[q['drop_a']]}（碗降 {q['bowl_fell'] * 100:.1f}、手降 {q['hand_fell'] * 100:.1f} 厘米）" if q["release"] == "close" else "")) for q in r["segments"])
+        side = "；".join(f"{q['t0']}–{'末' if q['u'] is None else q['u'] - 1} 脱手 {q['release']}，掉落 {yn[q['drop']]}" for q in r["one_sided"])
+        print(f"{r['model']} #{r['k']} 回合 {r['episode']}：τ {r['tau']}；持物 {seg or '无'}；" + (f"单侧夹起 {side}；" if side else "")
               + ("无 τ" if s is None else f"τ 步手碰碗 {yn[r['hand_at_tau']]}，首次放稳 {first}，τ+40 稳 {yn[s['at_main']]}，后续失稳 {lost}"))
     dev = [r["settle"] for r in rows if r["dev"] and r["settle"]]
     print(f"开发半边有 τ 的 {len(dev)} 回合：曾放稳（到 τ+40）{sum(s['by_main'] is True for s in dev)}，τ+40 仍稳 {sum(s['at_main'] is True for s in dev)}"
           f"（其中中途失稳过 {sum(s['resettled'] for s in dev)}）；后续失稳 {sum(s['lost'] is True for s in dev)}，看不到 {sum(s['lost'] == pl.UNSEEN for s in dev)}，"
           f"没放稳过 {sum(s['first'] is None for s in dev)}；掉落未知但已看到掉了的持物段 {sum(q['drop_seen_early'] for r in rows if r['dev'] for q in r['segments'])}")
+    segs, side = ([q for r in rows if r["dev"] for q in r[x]] for x in ("segments", "one_sided"))
+    print(f"开发半边的目标事件：原定义 {sum(q['event'] is True for q in segs)}，补充甲 {sum(q['event_a'] is True for q in segs)}；"
+          f"补充乙（单侧夹起后全合掉落，另列）{sum(q['event'] is True for q in side)}，单侧夹起共 {len(side)} 段")
     print(f"{out}：{len(rows)} 回合；测试半边没有打开的 {sealed} 回合")
 
 
@@ -419,6 +426,7 @@ def main():
     p = sub.add_parser("labels")
     p.add_argument("plan")
     p.add_argument("--criteria", default=None)
+    p.add_argument("--out", default=None)
     a = ap.parse_args()
     os.chdir(ROOT)
     if a.cmd == "plan":
@@ -428,7 +436,7 @@ def main():
     elif a.cmd == "timing":
         timing()
     elif a.cmd == "labels":
-        labels(a.plan, a.criteria)
+        labels(a.plan, a.criteria, a.out)
     else:
         sys.exit(0 if (check(a.plan) if a.cmd == "check" else smoke_check()) else 1)
 

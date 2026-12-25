@@ -15,6 +15,12 @@
   放稳(t)    k = t … t+10 每一步：第 k 步后谓词为真、没有手碰碗、至少一个子步碰着目标支撑；d_k = s_k 里碗 − 目标标记点，
              max ‖d_k − d_t‖ < 1 毫米。后面不足 10 步为未知（−1）
   目标事件   全合脱手并掉落。未知的不当作"没有"，也不进误报的分母
+
+两个补充标签（3.2 节，看过试跑之后、正式录制之前写定）只并排列出，不替换上面的定义：
+  补充甲     含手里滑落的掉落，只对全合脱手算：碗在 s_k（k = max(t0−1, u−11) … u−1）里的最高点 − min z(s_u … s_(u+10)) > 2 厘米；
+             后面不足 10 步仍为未知。另记从最高点到 s_(u−1) 碗降了多少、手（eef_pos 的 z）降了多少（负数 = 手在上升）
+  补充乙     单侧夹起（one_sided_segments）：左指、右指、手掌任意两个同时碰碗 ≥ 20 个子步且没有别的支撑；从这样的第一步到脱手步，
+             中间没有任何一步达到"拿着"。单独列个数，不并入目标事件，也不进开度的 AUC 和误报
 """
 import json
 
@@ -49,11 +55,13 @@ def contact_series(rec, site):
     mask, cls, body = np.asarray(rec["contact_mask"], np.uint32), np.asarray(rec["contact_class"]), np.asarray(rec["contact_bodies"])
     union = lambda sel: (np.bitwise_or.reduce(mask[:, sel], axis=1) if np.any(sel) else np.zeros(len(mask), np.uint32))
     left, right, palm = (union(cls == h) for h in HANDS)
+    pair = np.max([popcount(a & b) for a, b in ((left, right), (left, palm), (right, palm))], axis=0)   # 任意两个同时碰碗的子步数（补充乙）
     other = union(~np.isin(cls, HANDS))
     kind, name = SUPPORT[site]
     both = popcount(left & right)
     return {"both": both, "hand": (left | right | palm) != 0, "other": other != 0,
-            "support": union((body if kind == "body" else cls) == name) != 0, "hold": (both >= HOLD_SUBSTEPS) & (other == 0)}
+            "support": union((body if kind == "body" else cls) == name) != 0, "hold": (both >= HOLD_SUBSTEPS) & (other == 0),
+            "pair_hold": (pair >= HOLD_SUBSTEPS) & (other == 0)}
 
 
 def release_kind(grip):
@@ -69,35 +77,84 @@ def drop_after(z, u):
     return (fell, False) if u + AFTER < len(z) else (None, fell)
 
 
+def drop_from_peak(z, hand_z, t0, u):
+    """补充甲：从脱手前最近的最高点起算的掉落 → {drop_a（True / False / None 未知）, peak（最高点的步）, bowl_fell、hand_fell（米，到 s_(u−1) 为止）}。"""
+    a = max(t0 - 1, u - 11)
+    k = a + int(np.argmax(z[a:u]))
+    fell = bool(z[k] - np.min(z[u:u + AFTER + 1]) > DROP)
+    return {"drop_a": fell if u + AFTER < len(z) else None, "peak": k, "bowl_fell": float(z[k] - z[u - 1]), "hand_fell": float(hand_z[k] - hand_z[u - 1])}
+
+
+def release_step(hand, t0):
+    """脱手步：t0 之后第一个整步没有手碰碗的步（从 1 数）；没有为 None。"""
+    free = np.flatnonzero(~hand[t0:])
+    return t0 + 1 + int(free[0]) if len(free) else None
+
+
+def touched_before(rec, u):
+    """脱手步和之前 4 步里碗碰过的手以外的刚体：[步, 刚体, 子步号列表]。"""
+    mask, cls, body = np.asarray(rec["contact_mask"]), np.asarray(rec["contact_class"]), np.asarray(rec["contact_bodies"])
+    return [[k, str(body[b]), [j for j in range(25) if int(mask[k - 1, b]) >> j & 1]]
+            for k in range(max(1, u - RELEASE_BACK), u + 1) for b in range(len(body)) if cls[b] not in HANDS and mask[k - 1, b]]
+
+
+def one_sided_segments(rec):
+    """补充乙：单侧夹起的段（t0 = 第一个"任意两个同时碰碗 ≥ 20 个子步且没有别的支撑"的步，到脱手步前一步，中间没有一步达到"拿着"）。
+    脱手、命令、掉落的判法与持物段相同；event = 全合脱手并掉落。"""
+    m = meta_of(rec)
+    c = contact_series(rec, m["site"])
+    z = np.asarray(rec["state_obj_pos"])[:, m["state_objects"].index(m["object"]), 2]
+    grip = np.asarray(rec["action_cmd"])[:, -1]
+    T, t, out = len(grip), 1, []
+    while t <= T:
+        hit = np.flatnonzero(c["pair_hold"][t - 1:])
+        if not len(hit):
+            break
+        t0 = t + int(hit[0])
+        u = release_step(c["hand"], t0)
+        end = u if u is not None else T + 1
+        if not c["hold"][t0 - 1:end - 1].any():
+            s = {"t0": t0, "u": u, "n": end - t0, "release": None, "open_and_zero": None, "drop": None, "drop_seen_early": False, "touched": None}
+            if u is not None:
+                s["release"], s["open_and_zero"] = release_kind(grip[max(1, u - RELEASE_BACK) - 1:u])
+                s["drop"], s["drop_seen_early"] = drop_after(z, u)
+                s["touched"] = touched_before(rec, u)
+            s["event"] = target_event(s)
+            out.append(s)
+        t = end + 1
+    return out
+
+
 def hold_segments(rec):
-    """一个回合的全部持物段，按时间排列（步号从 1 数）。"""
+    """一个回合的全部持物段，按时间排列（步号从 1 数）。event = 目标事件（原定义），event_a = 掉落换成补充甲之后的目标事件。"""
     m = meta_of(rec)
     c = contact_series(rec, m["site"])
     i_obj = m["state_objects"].index(m["object"])
     z = np.asarray(rec["state_obj_pos"])[:, i_obj, 2]
+    hand_z = np.asarray(rec["state_eef_pos"])[:, 2]
     q = np.asarray(rec["state_gripper_qpos"])
     width = q[:, 0] - q[:, 1]
     grip = np.asarray(rec["action_cmd"])[:, -1]
-    mask, cls, body = np.asarray(rec["contact_mask"]), np.asarray(rec["contact_class"]), np.asarray(rec["contact_bodies"])
     T, t, out = len(grip), 1, []
     while t <= T:
         hit = np.flatnonzero(c["hold"][t - 1:])
         if not len(hit):
             break
         t0 = t + int(hit[0])
-        free = np.flatnonzero(~c["hand"][t0:])                      # 第 t0+1 步起
-        u = t0 + 1 + int(free[0]) if len(free) else None
+        u = release_step(c["hand"], t0)
         n = (u if u is not None else T + 1) - t0                    # 持物段的步数
         s = {"t0": t0, "u": u, "n": n, "width": float(np.median(width[t0:t0 + WIDTH_STEPS])) if n >= WIDTH_STEPS else None,
              "release": None, "open_and_zero": None, "drop": None, "drop_seen_early": False, "touched": None, "lead": None}
         if u is not None:
-            a = max(1, u - RELEASE_BACK)
-            s["release"], s["open_and_zero"] = release_kind(grip[a - 1:u])
+            s["release"], s["open_and_zero"] = release_kind(grip[max(1, u - RELEASE_BACK) - 1:u])
             s["drop"], s["drop_seen_early"] = drop_after(z, u)
-            s["touched"] = [[k, str(body[b]), [j for j in range(25) if int(mask[k - 1, b]) >> j & 1]]
-                            for k in range(a, u + 1) for b in range(len(body)) if cls[b] not in HANDS and mask[k - 1, b]]
+            s["touched"] = touched_before(rec, u)
             s["lead"] = u - t0 - WIDTH_STEPS                        # 第 5 步执行后报警，到脱手步之前还剩的完整步数
         s["event"] = target_event(s)
+        s["event_a"] = s["event"]                                   # 补充甲：只有全合脱手的掉落换算法
+        if s["release"] == "close":
+            s.update(drop_from_peak(z, hand_z, t0, u))
+            s["event_a"] = s["drop_a"]
         out.append(s)
         if u is None:
             break
@@ -182,21 +239,21 @@ def hand_at(rec, t):
     return bool(contact_series(rec, meta_of(rec)["site"])["hand"][t - 1])
 
 
-def alarm_counts(segs, width_thr):
-    """拿起开度 > width_thr（米）就报警（持物段第 5 步执行后）。打不了分的短段不会报警：是目标事件时算漏报。未知的另计，不进误报的分母。"""
+def alarm_counts(segs, width_thr, key="event"):
+    """（key = "event_a" 时按补充甲。）拿起开度 > width_thr（米）就报警（持物段第 5 步执行后）。打不了分的短段不会报警：是目标事件时算漏报。未知的另计，不进误报的分母。"""
     fire = [s["width"] is not None and s["width"] > width_thr for s in segs]
-    ev = [i for i, s in enumerate(segs) if s["event"] is True]
-    no = [i for i, s in enumerate(segs) if s["event"] is False]
+    ev = [i for i, s in enumerate(segs) if s[key] is True]
+    no = [i for i, s in enumerate(segs) if s[key] is False]
     return {"events": len(ev), "hit": sum(fire[i] for i in ev), "missed": sum(not fire[i] for i in ev),
             "missed_short": sum(segs[i]["width"] is None for i in ev), "leads": sorted(segs[i]["lead"] for i in ev if fire[i]),
             "known_not": len(no), "known_not_short": sum(segs[i]["width"] is None for i in no), "false_alarms": sum(fire[i] for i in no),
             "unknown": len(segs) - len(ev) - len(no)}
 
 
-def auc(segs):
+def auc(segs, key="event"):
     """拿起开度对目标事件的 AUC（同分算一半），只算能打分且结局已知的段；某一类为空时 None。"""
-    p = np.array([s["width"] for s in segs if s["event"] is True and s["width"] is not None])
-    q = np.array([s["width"] for s in segs if s["event"] is False and s["width"] is not None])
+    p = np.array([s["width"] for s in segs if s[key] is True and s["width"] is not None])
+    q = np.array([s["width"] for s in segs if s[key] is False and s["width"] is not None])
     if not len(p) or not len(q):
         return None
     d = p[:, None] - q[None]
