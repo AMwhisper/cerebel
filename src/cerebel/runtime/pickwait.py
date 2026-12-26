@@ -23,6 +23,8 @@ HoldMiddle 不改 Cerebel 的任何判断（完成、超时、移位、停滞）
                      抬        作废刚启动的移位，改成停住：参照 = 此刻实测的位姿，高度加 up，爪张着，走 steps 步。不采样，不问完成谓词，不算进这句的步数；随机流在这句开始时已经重设好
                      抬完      净升高 = 实测手心高度的差。≥ least：用此刻的位姿重新启动移位器（不重启，它会按抬之前的高度平移，等于没抬），不再查起始区域。不到：停住，爪张着，交还（why = not_clear），不移位
                      又来一句  抬的途中先记着，抬完按那一句重新查要不要移位，不再抬第二次；没退开照样交还，记着的那句不做（事件里带 dropped）
+                     没退开以后  锁住（locked），新一轮 reset 才解开：手指可能还在碗里。再来任何一句都停在原地、爪张着，当场再交还一次（还是 not_clear，dropped = 那一句），
+                               不移位、不抬、不采样、不取随机数、不换阶段。也不再抬一次：每次都按当下高度加 up，连说会越抬越高。别的交还原因（没拿起来、没把握、超时）不锁
 环境真正收到的命令由接线告诉它：env_step 里先 mid.sent(cmd) 再 scene.step(cmd)。
 控制器的一个性质：转动命令恰好全 0 时，它沿用上一次的朝向目标（robosuite osc.py）。停住的第一步 R 就是 R₀，会碰上；和"提起碗后换去向"的手写保持一样，照旧。
 
@@ -33,6 +35,8 @@ SlotMiddle：收到原子指令或 pick 原样转交；收到技能名，查卡�
     不认识的地方      → 再问一次（ask，why = not_in_list），不动
   放好 → 停满 → 自己接下一件，不再问上层。最后一件报完成 → done；任何一件交还 → 整件交还
   没有在等空位、但手里有碗时收到技能名，同样 refused（hand_full）
+  内层因为没退开锁住以后，收到什么都交还（not_clear）：先于查卡片，所以不认识的名字也一样，计划和载体都不改
+  停满时报的 ready 如果带着 then，说明内层已经自己接上了停的时候排队的那句：手里有计划时只记进日志，不当成"上一件停满了"，也不报给上层
 """
 from dataclasses import dataclass
 
@@ -88,6 +92,7 @@ class HoldMiddle(Cerebel):
         self.ok, self.bad, self.rest = [], 0, 0
         self.last_done = self.lifting = None                        # 刚报完成、下一句还没开始的那句；放完先抬手：正在抬时已经走了几步
         self.lifts = []                                             # 每次抬的起点那步、当时的手心高度、净升高（米）
+        self.locked = False                                         # 没退开交还过：这一轮不再动
 
     @property
     def idle(self):
@@ -107,7 +112,9 @@ class HoldMiddle(Cerebel):
         self._report = None
         if mode != "new":
             raise ValueError(f"只能以 new 下达，收到 {mode}")
-        if self.rest or self.lifting is not None:
+        if self.locked:
+            self._report = self._event("handback", why="not_clear", rise=self.lifts[-1]["rise"], dropped=text)
+        elif self.rest or self.lifting is not None:
             self.pending = text                                     # 还没停满、还没抬完：到那一步再开始
         elif self.waiting and not (self.held and len(self.ok) >= WINDOW and all(self.ok[-WINDOW:])):
             self._report = self._unsure("last" if self.held else "first")
@@ -211,6 +218,7 @@ class HoldMiddle(Cerebel):
         nxt, self.pending = self.pending, None
         x["rise"] = float(self.state["eef_pos"][2]) - x["z"]
         if x["rise"] < self.lift_off.least:
+            self.locked = True
             self._stop(OPEN)
             return self._event("handback", why="not_clear", rise=x["rise"], **({} if nxt is None else {"dropped": nxt}))
         if nxt is not None:
@@ -248,6 +256,7 @@ class SlotMiddle:
 
     def _clear(self):
         self.plan, self.name, self.i, self.asking, self.place, self.finished = None, None, 0, False, None, []
+        self.back = None                                            # 这张卡片整件交还时报的那件事
 
     def take_report(self):
         r, self._report = self._report, None
@@ -259,7 +268,15 @@ class SlotMiddle:
     # ---------------- 下达 ----------------
     def set_instruction(self, text, mode="new"):
         self._report = None
-        if self.asking:
+        if self.inner.locked:                                       # 没退开：先于一切，什么都不查、不改，只再交还一次
+            self.inner.set_instruction(text)
+            r, first = self.inner.take_report(), self.back
+            if first is not None:                                   # 是照卡片做的时候锁住的：名字、放在哪、做完了哪几件都和第一次交还时一样
+                info = {**first.info, **r.info}
+                self._log("handback", **info)
+                r = Event("handback", first.instruction, self.step, 0, 0, info)
+            self._report = r
+        elif self.asking:
             self._answer(text)
         elif text in self.atoms or text == self.inner.pick:
             self._clear()
@@ -332,7 +349,7 @@ class SlotMiddle:
                 return r
             if not self.inner.rest:                                 # 不用停满的那种：马上接下一件
                 return self._next()
-        return self._next() if ev.kind == "ready" else None
+        return self._next() if ev.kind == "ready" and ev.info["then"] is None else None      # 带着 then 的是旧任务停满了，内层已经接上了排队的那句
 
     def _next(self):
         self.i += 1
@@ -341,7 +358,7 @@ class SlotMiddle:
 
     def _handback(self, ev):
         r = self._say("handback", **ev.info)
-        self.plan, self.asking = None, False
+        self.plan, self.asking, self.back = None, False, r
         return r
 
     def _log(self, what, **kw):

@@ -27,7 +27,7 @@ from cerebel.evaluation.pickwait_flow import FLOW
 from cerebel.evaluation.redirect_design import NAMES, SOURCES, TEXT
 from cerebel.runtime import Repositioner, StallDetector
 from cerebel.runtime.cards import CardStore
-from cerebel.runtime.pickwait import LiftOff, SlotMiddle
+from cerebel.runtime.pickwait import LiftOff
 
 S, LOW = rs.S, rs.far(0.8)                                          # 默认剧本第 189 步停满；LOW：起始区域比手低，移位不抬，直接平移
 X = FLOW["lift_off"]
@@ -36,22 +36,23 @@ OK5 = rs.OK5
 
 
 @cache
-def before():
-    """改之前的三个模块：中间层、接线、E 的中间层。后两个里的导入改指旧的那份。→ (接线, E)。"""
+def before(commit=BEFORE):
+    """某个提交上的三个模块：中间层、接线、E 的中间层。后两个里的导入改指旧的那份。→ (接线, E)。"""
     root = Path(__file__).resolve().parents[3]
     def load(path, name, swap):
-        text = subprocess.run(["git", "-C", str(root), "show", f"{BEFORE}:{path}"], capture_output=True, text=True, check=True).stdout
+        text = subprocess.run(["git", "-C", str(root), "show", f"{commit}:{path}"], capture_output=True, text=True, check=True).stdout
         for a, b in swap:
             if text.count(a) != 1:
                 raise RuntimeError(f"{path} 里“{a}”出现 {text.count(a)} 次")
             text = text.replace(a, b)
         mod = types.ModuleType(name)
         sys.modules[name] = mod
-        exec(compile(text, f"{BEFORE}:{path}", "exec"), mod.__dict__)
+        exec(compile(text, f"{commit}:{path}", "exec"), mod.__dict__)
         return mod
-    load("src/cerebel/runtime/pickwait.py", "_before_middle", ())
-    wiring = load("src/cerebel/evaluation/pickwait.py", "_before_wiring", [("from cerebel.runtime.pickwait import HoldMiddle", "from _before_middle import HoldMiddle")])
-    return wiring, load("src/cerebel/evaluation/retreat.py", "_before_retreat", [("from cerebel.evaluation import pickwait as pw", "import _before_wiring as pw"), ("from cerebel.runtime.pickwait import OPEN", "from _before_middle import OPEN")])
+    middle, wires = f"_{commit}_middle", f"_{commit}_wiring"
+    load("src/cerebel/runtime/pickwait.py", middle, ())
+    wiring = load("src/cerebel/evaluation/pickwait.py", wires, [("from cerebel.runtime.pickwait import HoldMiddle", f"from {middle} import HoldMiddle")])
+    return wiring, load("src/cerebel/evaluation/retreat.py", f"_{commit}_retreat", [("from cerebel.evaluation import pickwait as pw", f"import {wires} as pw"), ("from cerebel.runtime.pickwait import OPEN", f"from {middle} import OPEN")])
 
 
 class SynLog(base.SynLog):
@@ -96,15 +97,22 @@ def chance(i, key=20270101):
 
 
 class Drive:
-    """直接对中间层说话：said = {第几步之后: 说什么}，0 = 一开始。跑到第 until 步。slot：外面再包照卡片的执行器（只用来转交，不下达技能名）。"""
+    """直接对中间层说话：said = {第几步之后: 说什么}，0 = 一开始。跑到第 until 步。slot：外面再包照卡片的执行器。code：用哪一份代码（pw = 现在的，before(提交)[0] = 旧的）。"""
 
-    def __init__(self, said, sc=None, region=LOW, lid=None, lift_off=X, until=260, carrier="?", regions=None, seed=7, slot=None):
+    def __init__(self, said, sc=None, region=LOW, lid=None, lift_off=X, until=260, carrier="?", regions=None, seed=7, slot=None, code=pw):
         world = rs.World(sc or base.Script(preds=OK5), lid)
         kit = base.kit_of(world)
         regions = {**kit.regions, pd.STOVE: region, **(regions or {})}
-        self.inner = pw.Recorded(kit.policy, kit.cfg, kit.encode, lambda t: world.check(kit.goals[t]), stall=StallDetector(), start_regions=regions, repositioner=Repositioner(), done_hold=10, pick=pd.PICK, carrier=carrier, i_obj=0, places=TEXT.values(), max_pos=0.05, max_rot=0.5, lift_off=lift_off)
-        mid = self.inner if slot is None else SlotMiddle(self.inner, CardStore(slot[1]), kit.goals)
+        self.inner = code.Recorded(kit.policy, kit.cfg, kit.encode, lambda t: world.check(kit.goals[t]), stall=StallDetector(), start_regions=regions, repositioner=Repositioner(), done_hold=10, pick=pd.PICK, carrier=carrier, i_obj=0, places=TEXT.values(), max_pos=0.05, max_rot=0.5, lift_off=lift_off)
+        self.mid = self.inner if slot is None else code.SlotMiddle(self.inner, CardStore(slot[1]), kit.goals)
+        self.world, self.kit = world, kit
+        self.go(said, until, seed)
+
+    def go(self, said, until, seed=7):
+        """新的一轮：从 reset 开始。"""
+        mid, world, kit = self.mid, self.world, self.kit
         ad, self.now, self.z, self.events, self.p = ControlAdapter(kit.action_spec, world.control_spec), [], [], [], []
+        kit.policy.calls = []
         mid.reset(world.reset(), seed)
         self.z.append(world.p[2])
         self.p.append(world.p.copy())
@@ -121,7 +129,7 @@ class Drive:
                 mid.set_instruction(said[t])
                 r = mid.take_report()
                 self.events += [r] if r is not None else []
-        self.cmds, self.calls, self.mid = np.array(world.cmds), kit.policy.calls, mid
+        self.cmds, self.calls = np.array(world.cmds), kit.policy.calls
 
     col = lambda self, k: np.array([x.get(k, 0) for x in self.now])
     lifted = property(lambda self: (np.flatnonzero(self.col("lift")) + 1).tolist())
@@ -249,8 +257,9 @@ def items(tmp):
     c.append((x.lifted == [] and x.first_move is not None and x.inner.last_done is None, "放好以后先说了放盘子，5 步后改说打开炉子：刚做完的那句已经清掉"))
     x = Drive({0: pd.PICK, 100: TOP, S: PLATE, 520: pd.STOVE}, sc=sc, until=560)
     c.append((x.kinds("handback") and x.kinds("handback")[0][0] < 520 and x.lifted == [] and x.now[520]["phase"] >= 0, "中间那句超时交还以后再说打开炉子"))
+    # 2026-12-26 改过：原来这里断言"不再抬，直接移位（由上层定）"。没退开时手指可能还在碗里，移位会把碗带下来，Jingqi 批准改成锁住这一轮。逐条的检查在 edge_synth
     x = Drive({**BASIC, S + 30: pd.STOVE}, lid=(S, lambda t: 0.03 if t <= S + 20 else 1.0))
-    c.append((x.kinds("handback") == [(S + 20, "handback")] and x.lifted == span() and x.now[S + 30]["phase"] >= 0, "没退开交还以后上层又说打开炉子：不再抬，直接移位（由上层定）"))
+    c.append((x.kinds("handback") == [(S + 20, "handback"), (S + 30, "handback")] and x.lifted == span() and x.first_move is None and (x.col("hold")[S:] == -1).all(), "没退开交还以后上层又说打开炉子：不抬也不移位，再交还一次"))
     x = Drive({0: pd.PICK})
     c.append((x.lifted == [] and x.inner.held, "拿起以后停着等"))
     add("刚做完的那句，下一句开始就清掉", c)

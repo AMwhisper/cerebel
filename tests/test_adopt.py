@@ -149,6 +149,25 @@ def test_verify_stops_at_the_first_failed_item(script, fake, capsys, arm, upto):
     assert said.count("| 通过 |") == upto - 1 and said.count("**不通过**") == 1 and "action_cmd" in said and not (fake / "report.json").exists()
 
 
+def test_out_dir_reaches_the_workers(script, tmp_path, monkeypatch):
+    """--out 换了输出目录，跑批的子进程也要用同一个；不给就是原来那个。"""
+    seen = []
+    monkeypatch.setattr(script, "BASE", script.BASE)                # 用完还原
+    monkeypatch.setattr(script, "needs", lambda: None)
+    monkeypatch.setattr(script.batch, "launch", lambda entry, out, name, plan, n, extra=(): seen.append((out, extra, plan["memory"])) or True)
+    (tmp_path / "system").mkdir()
+    (tmp_path / "system/teach.json").write_text(json.dumps({"sha256": "s"}))
+    monkeypatch.setattr("sys.argv", ["x", "run", "--out", str(tmp_path)])
+    with pytest.raises(SystemExit) as e:
+        script.main()
+    assert e.value.code == 0 and seen == [(tmp_path / "run", ("--out", str(tmp_path)), "s")]
+    monkeypatch.setattr(script, "worker", lambda *a: seen.append((script.BASE, a)))
+    for extra, want in ((["--out", str(tmp_path)], tmp_path), ([], Path("runs/gen2_retreat_adopt"))):
+        monkeypatch.setattr("sys.argv", ["x", "worker", "run", "3", "14", *extra])
+        script.main()
+        assert seen[-1] == (want, ("run", 3, 14))
+
+
 def test_refuses_out_of_order(script, tmp_path, monkeypatch):
     monkeypatch.setattr(script, "BASE", tmp_path)
     with pytest.raises(SystemExit, match="合成检查还没有过"):

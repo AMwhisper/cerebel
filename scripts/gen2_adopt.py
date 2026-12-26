@@ -1,11 +1,12 @@
 """把"放完先抬手"写进「拿起、停住」的流程 · 核对的运行入口（任务与结果见 docs/gen2/retreat.md"写进流程"一节；清单在 evaluation/adopt_design.py）。
 
-    python scripts/gen2_adopt.py synth      # 第 1 条：合成检查，不开仿真 → synth/
+    python scripts/gen2_adopt.py synth      # 第 1 条：合成检查（adopt_synth、edge_synth），不开仿真 → synth/
     python scripts/gen2_adopt.py teach      # 重新教一遍卡片和口令，校验值要和 C 那时的相同 → system/
     python scripts/gen2_adopt.py run        # 第 2～5 条的 105 回合；上面两样没过就拒绝 → run/
     python scripts/gen2_adopt.py verify     # 依次与旧记录逐位比，有一条不过就停 → run/report.json
 
-输出在 runs/gen2_retreat_adopt/，不覆盖已有的；跑批的办法见 evaluation/batch.py。只核一致，不算成功率。以后用采用的流程的新入口：run_pickwait(..., **pickwait_flow.FLOW)。
+每一条都可以加 --out <目录>，换一个输出目录：之后改过 runtime/pickwait.py，要把同一套核对重做一遍时用（修两处边角那次是 runs/gen2_retreat_fix）。
+默认输出在 runs/gen2_retreat_adopt/，不覆盖已有的；跑批的办法见 evaluation/batch.py。只核一致，不算成功率。以后用采用的流程的新入口：run_pickwait(..., **pickwait_flow.FLOW)。
 """
 import argparse
 import json
@@ -48,13 +49,17 @@ def needs():
             raise SystemExit(f"{what}之后改过代码：先重做")
 
 
-def synth():
+def synth_part(name):
+    import importlib
     import tempfile
-
-    from cerebel.evaluation import adopt_synth
-    batch.need_clean()
     with tempfile.TemporaryDirectory() as d:
-        items = adopt_synth.items(d)
+        return importlib.import_module(f"cerebel.evaluation.{name}").items(d)
+
+
+def synth():
+    batch.need_clean()
+    with Pool(2) as pool:
+        items = sum(pool.map(synth_part, ("adopt_synth", "edge_synth"), chunksize=1), [])
     ok = all(x for _, x, _ in items)
     lines = ["# 第 1 条：合成检查", "", *item_table(items)]
     batch.write_new({BASE / "synth/report.json": dump({"passed": ok, "commit": batch.head(), "items": plain(items)}), BASE / "synth/report.md": "\n".join(lines) + "\n"})
@@ -86,7 +91,7 @@ def memory_of(arm):
 
 def run(n_jobs):
     needs()
-    return batch.launch(__file__, BASE / "run", "run", {"tasks": ad.tasks(), "memory": load_json(BASE / "system/teach.json")["sha256"]}, n_jobs)
+    return batch.launch(__file__, BASE / "run", "run", {"tasks": ad.tasks(), "memory": load_json(BASE / "system/teach.json")["sha256"]}, n_jobs, ("--out", str(BASE)))
 
 
 def worker(name, i, n):
@@ -169,17 +174,19 @@ def verify(n_jobs=8):
 
 
 def main():
+    global BASE
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for c in ("synth", "teach", "verify"):
-        sub.add_parser(c)
-    sub.add_parser("run").add_argument("--jobs", type=int, default=14)
-    p = sub.add_parser("worker")
-    p.add_argument("batch", choices=("run",))
-    p.add_argument("i", type=int)
-    p.add_argument("n", type=int)
+    P = {c: sub.add_parser(c) for c in ("synth", "teach", "run", "verify", "worker")}
+    for p in P.values():
+        p.add_argument("--out", default=ad.OUT)
+    P["run"].add_argument("--jobs", type=int, default=14)
+    P["worker"].add_argument("batch", choices=("run",))
+    P["worker"].add_argument("i", type=int)
+    P["worker"].add_argument("n", type=int)
     a = ap.parse_args()
     os.chdir(ROOT)
+    BASE = Path(a.out)
     if a.cmd == "worker":
         return worker(a.batch, a.i, a.n)
     ok = run(a.jobs) if a.cmd == "run" else {"synth": synth, "teach": teach, "verify": verify}[a.cmd]()
