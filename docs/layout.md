@@ -49,6 +49,11 @@ cerebel/
 │   │   ├── confirm_rules.py # 放稳确认的三条规则：只收可观测量，不导入标签模块（二代 V2.1）
 │   │   ├── confirm_score.py # 放稳确认：两个查谓词的对照（特权量）、稳定区间评分、配对差与区间
 │   │   ├── seal.py          # 测试半边的封存：load_record、open_test_half
+│   │   ├── confirm_online.py # 规则乙的在线写法（只收目标名字、两个位置、夹爪命令），连续几步由中间层的 done_hold 数
+│   │   ├── handoff_design.py # 小闭环"放碗后换指令"写死的数：链、支、种子、批次、门槛
+│   │   ├── handoff.py       # 小闭环的接线：StageMiddle（换段时 done_hold 改回 10、重设随机流）、ChainLog、run_chain
+│   │   ├── handoff_stats.py # 小闭环的逐位比较、机制计数、整簇重抽与符号翻转、报表（只用 numpy）
+│   │   ├── handoff_synth.py # 小闭环的合成核对：python -m cerebel.evaluation.handoff_synth --n 24000 --jobs 24
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
@@ -73,6 +78,7 @@ cerebel/
 │   ├── eval_libero.py       # 在 LIBERO 环境中逐条指令评估 checkpoint：成功率、平均步数、11×11 混淆矩阵、视频、JSON；补录用的 --episode_list、--extend、--record_steps（默认关，二代 V2.1）
 │   ├── gen2_record.py       # 二代 V2.1 补录：作业清单、并发运行、完整性与试跑核对、开发半边的标签
 │   ├── gen2_confirm.py      # 二代 V2.1 放稳确认：开发半边复现与演练（rehearse）；打开测试半边的唯一入口（open，核对判据文件后只能跑一次）
+│   ├── gen2_handoff.py      # 二代小闭环：run / verify check、baseline、formal；正式批和噪声诊断默认拒绝运行
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示
@@ -108,6 +114,8 @@ cerebel/
 │   │                                #   按表示分流与合成反例（漏配、重号、零分母、未闭合、方向不一致）
 │   ├── test_d5.py                   # E1 的判定与汇总：R_paired 与非劣的边界、严格下界、四级判定的优先次序、共用重抽、S_irr 缺格、2×2、暂停规则、扇区
 │   ├── test_substeps.py             # 按控制模式保持（scene.hold）、子步记录器：开关不改变轨迹、记录的步号与类别（需要 LIBERO）
+│   ├── test_handoff.py              # 小闭环：规则乙在线写法的隔离、换段后 done_hold 是 10、随机流、第 300 步、统计与报表、入口的拒绝（合成数据）
+│   ├── test_handoff_scene.py        # 小闭环在真场景上的接线：移位、逐步记录自洽、开关记录器与重跑逐位相同（需要 LIBERO）
 │   ├── test_demogen.py              # 示教生成 v2：窗口长度、偏移轨迹、事件与过渡窗口、P1 统计；真实数据上的 β 与 P3 计数
 │   ├── test_mix_sampler.py          # G3b 第 1 关：采样器的合成小例（回退不对称、B 关、丢尾跨 epoch、长度与变体数不等；手写键、闭式期望、Bernstein 模拟）
 │   ├── test_config.py               # config.ROOT：默认是项目根目录，CEREBEL_ROOT 可以覆盖

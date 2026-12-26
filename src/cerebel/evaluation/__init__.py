@@ -11,5 +11,10 @@
     confirm_rules.py 放稳确认的三条规则（规则乙、几何首次 + 20 步、规则甲）：只收可观测量 Observables
     confirm_score.py 放稳确认的两个查谓词的对照（特权量）、稳定区间评分、配对差与区间（判据见 docs/gen2/confirm_freeze.md）
     seal.py         测试半边（起点 25～49）的封存：读逐步记录的唯一入口 load_record，打开的条件 open_test_half
+    confirm_online.py 规则乙的在线写法 RuleBOnline：只收目标名字、State 里两个位置、本步下发的夹爪命令
+    handoff_design.py 小闭环"放碗后换指令"写死的数（链、支、种子、批次、门槛，设计见 docs/gen2/handoff.md）
+    handoff.py      小闭环的接线：分两段的中间层 StageMiddle、整链逐步记录 ChainLog、run_chain（直接用 cerebel.runtime 的循环）
+    handoff_stats.py 小闭环的逐位比较、每回合的机制计数、整簇重抽与整簇符号翻转、各张报表
+    handoff_synth.py 小闭环的合成核对：在线的三个判断与离线首报逐回合相同
 评估层可以依赖训练数据和环境的对象表；中间层和上层不依赖它。
 """
