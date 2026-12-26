@@ -1,4 +1,4 @@
-"""停、继续、换、取消 · 补一的合成检查（规矩 a～f 见 docs/gen2/stop_go.md"补一"），不开仿真。假场景、真执行器，都沿用 stopgo_synth。
+"""停、继续、换、取消 · 补一、补二的合成检查（规矩 a～f 见 docs/gen2/stop_go.md"补一"，整句撞上地方名见"补二"），不开仿真。假场景、真执行器，都沿用 stopgo_synth。
 
     python -m cerebel.evaluation.stopgo_fix_synth
 写法和 stopgo_synth 一样：每条检查 → 问题列表（CHECKS），先在真代码上应当一个问题都没有；再把每条规矩故意弄错一次（FAULTS），同一批检查应当查得出。
@@ -35,7 +35,7 @@ from cerebel.evaluation.stopgo_design import NEXT, SWAP_AT, SWAP_HOLD
 from cerebel.evaluation.stopgo_synth import DROP, FIRE, GO, H, P, SAYS, STAY, SWAP, _all, _swap, _then, after_lock, drive_on, flow, script, through
 from cerebel.protocols import CONTINUE, Command
 from cerebel.runtime import pause, pickwait
-from cerebel.runtime.cards import CardStore
+from cerebel.runtime.cards import CardStore, slot_form
 from cerebel.runtime.pause import Pausable
 from cerebel.runtime.pickwait import SlotMiddle
 
@@ -178,6 +178,73 @@ def places(root):
         # 没停的时候照卡片回答：不在这次范围，照旧
         x = run(way, root, says={0: SAYS[way][0], 100: ["盘子"]}, until=110)
         ok(x.inner.text == BOX and not x.seen("refused"), "没停时照卡片回答，应当照旧")
+    return bad
+
+
+# ======================================================================
+# 补二 说的话既是整句，又正好是卡片里的地方名
+# ======================================================================
+ODD = "rule-9"
+CLASHES = (                                                         # (名字, 卡片里能选的地方, 说什么, 该做哪句（None = 拒绝）, 卡片留不留)
+    ("同名同值", {PLATE: PLATE, "炉子": STOVE_PLACE}, PLATE, PLATE, False), ("同名不同值", {PLATE: STOVE_PLACE, "柜顶": TOP}, PLATE, PLATE, False),
+    ("不是放的整句撞名", {BOX: PLATE, "炉子": STOVE_PLACE}, BOX, None, True), ("拿起那句撞名", {pd.PICK: PLATE, "炉子": STOVE_PLACE}, pd.PICK, None, True),
+    ("平常的简称", {"盘子": PLATE, "炉子": STOVE_PLACE}, "盘子", PLATE, True), ("平常的整句", {"盘子": PLATE, "炉子": STOVE_PLACE}, PLATE, PLATE, False))
+
+
+def clash(root):
+    """五种卡片（另加"拿起"那句撞名）× 停着等时换、放的时候换、取消以后说。卡片都先过真的核验。"""
+    bad = []
+    for name, options, word, do, keep in CLASHES:
+        ok = lambda cond, what, name=name: None if cond else bad.append(f"{name}：{what}")
+        with tempfile.TemporaryDirectory() as d:                    # 每个进程写自己的目录
+            _, store = es.teach(Path(d))
+            CardStore(store).save(slot_form(ODD, (pd.PICK, "拿起碗"), (pd.QUESTION, options), "放到你说的地方", [(FIRE, "打开炉子")], (STOVE_PLACE, "放到炉子")))
+            first = next(k for k in options if k != word)           # 先答另一个地方
+            go = partial(run, "照卡片", d, sc=script(opens=NEVER, preds={5: lambda t: False, 9: base.late(130)}))
+            for when, t in (("停着等的时候", 60), ("放的时候", 110)):
+                says = {0: [ODD], **({100: [first]} if t > 100 else {})}
+                n0 = 1 + (t > 100)                                  # 之前下过几句
+                stops = {t: [(STAY, None)], t + 1: [(SWAP, word)]}
+                # 当下真下的是哪句，卡片留不留
+                x = go(says=says, stops=stops, until=t + 22)
+                got = [w for _, w in x.ex.issued[n0:]]
+                if do is None:
+                    y = go(says={**says, 100: [first]}, stops={t: [(STAY, None)], t + 40: [(GO, None)]}, until=330)
+                    z = go(says={**says, 100: [first]}, stops={**stops, t + 40: [(GO, None)]}, until=330)
+                    ok(x.seen("refused") == [(t + 20, "refused", "hand_full")] and x.one("refused").info["text"] == pause.FULL and got == [] and x.ex.plan is not None and x.quiet(t), f"{when}换：{x.seen()} {got}")
+                    ok(z.cmds.tobytes() == y.cmds.tobytes() and z.inner.marks == y.inner.marks and z.rows == y.rows and z.ex.issued == y.ex.issued and not rf.changed(syn.slim(z), syn.slim(y)), f"{when}换，拒绝了，可是手上的活和没说过的不一样")
+                else:
+                    ok(x.one("unpaused").info.get("switched") == word and got == [do] and (x.ex.plan is not None) == keep and (x.ex.place == word) == keep, f"{when}换：{x.seen()}，下的是 {got}，卡片{'还在' if x.ex.plan else '没了'}")
+                    # 换过去马上取消：报的做完、没做
+                    x = go(says=says, stops={**stops, t + 22: [(DROP, None)]}, until=t + 24)
+                    c = x.one("cancelled").info
+                    ok((c.get("finished"), c.get("undone")) == (([pd.PICK], [PLATE, FIRE]) if keep else ([], [PLATE])), f"{when}换，马上取消：报的做完 {c.get('finished')}，没做 {c.get('undone')}")
+                    # 一路走到底：没有多做，没有少做
+                    x = go(says=says, stops=stops, until=430)
+                    want = [do, FIRE] if keep else [do]
+                    done = [m["text"] for m in x.inner.marks if m["kind"] == "done"]
+                    last = [(e.kind, e.instruction) for _, e in x.events if e.kind in ("done", "ready")]
+                    ok([w for _, w in x.ex.issued[n0:]] == want == done and last == ([("done", ODD)] if keep else [("done", do), ("ready", do)]) and x.ex.plan is None and x.inner.n == n0 + len(want) - 1, f"{when}换，走到底：下过 {x.ex.issued[n0:]}，做完 {done}，报的 {last}")
+                # 取消以后说：本来就没有卡片，说简称也只放这一件
+                x = go(says=says, stops={t: [(DROP, None)]}, until=t + 15)
+                before = syn.shot(x.ex)
+                r = then(x, word)
+                if do is None:
+                    ok(r is not None and (r.kind, r.info["why"], r.info["text"]) == ("refused", "hand_full", pause.FULL) and x.mid.mode == "still" and rf.changed(before, syn.shot(x.ex)) == [], f"{when}取消，再说：{r}")
+                    continue
+                ok(r is None and [w for _, w in x.ex.issued[n0:]] == [do] and x.ex.plan is None and x.mid.mode == "run", f"{when}取消，再说：{r} {x.ex.issued[n0:]}")
+                y = go(says=says, stops={t: [(DROP, None)]}, until=t + 15)
+                then(y, word)
+                y.mid.cancel()
+                drive_on(y, 1)
+                c = y.events[-1][1].info
+                ok((c.get("finished"), c.get("undone"), c.get("already")) == ([], [PLATE], False), f"{when}取消，再说，马上又取消：{c.get('finished')} {c.get('undone')}")
+                drive_on(x, 330)
+                ok([w for _, w in x.ex.issued[n0:]] == [do] == [m["text"] for m in x.inner.marks if m["kind"] == "done"], f"{when}取消，再说，走到底：{x.ex.issued[n0:]}")
+            # 没停的时候照卡片回答：这次不动，先查卡片里的名字
+            x = go(says={0: [ODD], 100: [word]}, until=104)
+            want = options.get(word)
+            ok([w for _, w in x.ex.issued[1:]] == ([want] if want else []) and x.ex.plan is not None, f"没停时照卡片回答，应当照旧：{x.ex.issued}")
     return bad
 
 
@@ -580,7 +647,7 @@ def spoil_swaps(new, t):
     yield "最后没有报做完", 6, lambda r: r["meta"]["events"].pop()
 
 
-CHECKS = (("重复取消", again), ("放到哪儿", places), ("会做的清单", lists), ("手的状态，逐格", hands), ("手的状态，随机", follow), ("别的线程", threads), ("连说两次换", twice), ("换的接线和核法", swapping))
+CHECKS = (("重复取消", again), ("放到哪儿", places), ("整句撞上地方名", clash), ("会做的清单", lists), ("手的状态，逐格", hands), ("手的状态，随机", follow), ("别的线程", threads), ("连说两次换", twice), ("换的接线和核法", swapping))
 
 
 # ======================================================================
@@ -637,6 +704,39 @@ def _old_place(where):
             return real(self, text)
         return place_of
     return make
+
+
+def _by_name(real):
+    """补二之前的 put：按名字在不在卡片里，决定留不留卡片。"""
+    def put(self, text):
+        do = self.place_of(text)
+        if self.plan is not None and text in self.plan.options:
+            self.asking, self.place, self.i, self.finished = False, text, 0, []
+            self._log("answer", place=text, do=do)
+        else:
+            self._clear()
+        self._issue(do)
+    return put
+
+
+def _as_short(where):
+    """补二之前的 place_of：不是放的整句，降成卡片里的简称。where：卡片还在的时候，还是已经取消了。"""
+    def make(real):
+        def place_of(self, text):
+            if (self.plan is not None) != (where == "停着换"):
+                return real(self, text)
+            do = self.inner.place_of(text) or (self.offered if self.plan is None else self.plan.options).get(text)
+            return None if do is None else self.inner.place_of(do)
+        return place_of
+    return make
+
+
+def _card_first(real):
+    """先查卡片里的名字，再当整句。"""
+    def place_of(self, text):
+        do = (self.offered if self.plan is None else self.plan.options).get(text, text)
+        return self.inner.place_of(do)
+    return place_of
 
 
 def _no_need(real):
@@ -777,6 +877,7 @@ FAULTS = (                                                          # (弄错的
     ("a 查完以后再取消，又报一次拿稳了", (_swap(P, "_cancel", _probe_again),)), ("a 再取消，清单重报", (_swap(P, "_cancel", _new_list),)), ("a 再取消，一声不吭", (_swap(P, "_cancel", _silent_again),)), ("a 接上新活以后，还算同一次取消", (_swap(P, "_leave", lambda real: lambda self: _keep_dropped(real, self)),)),
     ("b 停着换，只看名字在不在卡片里", (_swap(SlotMiddle, "place_of", _old_place("停着换")),)), ("b 取消以后说，只看名字在不在卡片里", (_swap(SlotMiddle, "place_of", _old_place("取消以后")),)), ("b 卡片里的地方名都不认了", (_swap(SlotMiddle, "place_of", lambda real: lambda self, text: self.inner.place_of(text)),)),
     ("b 换成整句以后，还认卡片里的地方", (_swap(SlotMiddle, "put", lambda real: lambda self, text: _keep_offered(real, self, text)),)),
+    ("补二 按名字在不在卡片里，决定留不留卡片", (_swap(SlotMiddle, "put", _by_name),)), ("补二 不是放的整句，降成卡片里的简称", (_swap(SlotMiddle, "place_of", _as_short("停着换")),)), ("补二 取消以后那条路没改", (_swap(SlotMiddle, "place_of", _as_short("取消以后")),)), ("补二 先查卡片里的名字，再当整句", (_swap(SlotMiddle, "place_of", _card_first),)),
     ("c 不给 atoms，构造时不报错", (_swap(P, "__init__", _no_need),)), ("c 自己知道会做什么的，也非要 atoms", (_swap(P, "__init__", _always_need),)), ("c 不认识的话也许换", (_swap(P, "_cannot", _any_word),)),
     ("d 里面自己停住时发的不算", (_swap(H, "sent", _hold_free),)), ("d 做别的整句报做完，不算松过手", (_swap(H, "observe", _done_stays),)), ("d 没合过就报放好，不算松过手", (_swap(H, "observe", _done_place_stays),)),
     ("d 手里有东西又接别的整句，张爪不算", (_swap(H, "sent", _sent(lambda self, was, carry, g: was if g < 0 and full(was) and not put(self) and self.text != self.pick else None)),)), ("d 手里有东西又去拿，张爪不算", (_swap(H, "sent", _sent(lambda self, was, carry, g: was if g < 0 and full(was) and self.text == self.pick else None)),)),
@@ -829,6 +930,7 @@ def run_check(job):
 
 SAY = {"重复取消": "拿着碗取消以后第 1～9 步，每一步再取消、连着取消、停了再取消，全稳和第 1～10 步各有一步不稳，两个时刻：位姿、清单、那 10 步都不重来，不稳照样报、照样锁；查完以后再取消；接上新活、说了被拒的话、停着换成了以后再取消；锁住的、空着的；四种执行器",
        "放到哪儿": "卡片里“盘子”填成别的整句：停着换、停着等时换、取消以后说，都拒绝，手上的活和没说过一样；本来能换的照旧；卡片换成整句以后不再认地方名；没停时照旧",
+       "整句撞上地方名": "同名同值、同名不同值、不是放的整句撞名、“拿起”那句撞名、平常的简称、平常的整句，六种卡片都过真的核验 × 停着等时换、放的时候换、取消以后说：当下真下的是哪句、卡片留不留，马上取消时报的做完和没做，一路走到底没有多做，拒绝时什么都没变；没停时照卡片回答照旧",
        "会做的清单": "四种执行器，不给 atoms：Cerebel、HoldMiddle 构造时报错，另两种不用给；换成不认识的，回一句，仍然停着",
        "手的状态，逐格": f"{len(CASES)} 个场景、{sum(len(p) for *_, p in CASES)} 个时刻，明说和照卡片，各试停、换成放盘子、换成开炉子、取消、取消以后再说放盘子",
        "手的状态，随机": "600 个随机剧本，每一步都和照规矩另写的一份推算相同，五种状态都走到",
@@ -847,7 +949,7 @@ def items(tmp, jobs=None):
         checks, faults = dict(a), list(b)
     out = [(name, not checks[name], f"{SAY[name]}。有问题的 {len(checks[name])} 个 {checks[name][:2] or ''}") for name, _ in CHECKS]
     missed = [FAULTS[i][0] for i, x in enumerate(faults) if not x]
-    out.append(("补一的每条规矩故意弄错一次，都查得出", not missed, f"{len(FAULTS)} 种，没查出的 {len(missed)} 种 {missed or ''}。各由哪条查出：" + "；".join(f"{FAULTS[i][0]} → {'、'.join(x) or '没有'}" for i, x in enumerate(faults))))
+    out.append(("补一、补二的每条规矩故意弄错一次，都查得出", not missed, f"{len(FAULTS)} 种，没查出的 {len(missed)} 种 {missed or ''}。各由哪条查出：" + "；".join(f"{FAULTS[i][0]} → {'、'.join(x) or '没有'}" for i, x in enumerate(faults))))
     return out
 
 
@@ -857,7 +959,7 @@ def main():
     for name, ok, text in res:
         print("过" if ok else "没过", name, "——", text)
     assert all(ok for _, ok, _ in res)
-    print(f"补一的合成检查 {len(res)} 项全过")
+    print(f"补一、补二的合成检查 {len(res)} 项全过")
 
 
 if __name__ == "__main__":

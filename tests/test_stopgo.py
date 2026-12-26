@@ -41,11 +41,11 @@ def test_synthetic_checks():
 
 
 def test_fix_checks():
-    """补一 a～f：真代码上没有问题，每条规矩故意弄错一次都查得出。"""
+    """补一 a～f、补二：真代码上没有问题，每条规矩故意弄错一次都查得出。"""
     with tempfile.TemporaryDirectory() as d:
         res = fix.items(d)
     assert len(res) == len(fix.CHECKS) + 1 and not [(n, t) for n, ok, t in res if not ok]
-    assert {n[0] for n, _ in fix.FAULTS} == set("abcdef")
+    assert {n[0] for n, _ in fix.FAULTS} == set("abcdef补")
 
 
 def test_every_step_is_really_every_step():

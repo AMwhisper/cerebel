@@ -1,15 +1,16 @@
-"""停、继续、换、取消 · 甲和补一：核对的运行入口（设计见 docs/gen2/stop_go.md；清单在 evaluation/stopgo_design.py）。只核对不对，不算成功率，不看成败。
+"""停、继续、换、取消 · 甲、补一、补二：核对的运行入口（设计见 docs/gen2/stop_go.md；清单在 evaluation/stopgo_design.py）。只核对不对，不算成功率，不看成败。
 
-    python scripts/gen2_stopgo.py synth                     # 第 1 条：合成检查，原来的和补一的，不开仿真 → synth/
+    python scripts/gen2_stopgo.py synth                     # 第 1 条：合成检查，原来的和补一、补二的，不开仿真 → synth/
     python scripts/gen2_adopt.py synth|teach|run|verify --out runs/gen2_stopgo/flow      # 第 2 条：流程 105 回合，不套这一层
     python scripts/gen2_stopgo.py verify flow               # 第 2 条：那 105 回合再和 runs/gen2_refuse/ 的逐位比
     python scripts/gen2_stopgo.py run|verify memory         # 第 2 条：「教一次」25 回合，不套
     python scripts/gen2_stopgo.py run|verify wrap           # 第 3 条：30 回合，套了、不喊停
     python scripts/gen2_stopgo.py run|verify same           # 第 4 条：F 的"停后重算"110 回合，走真接口
     python scripts/gen2_stopgo.py run|verify swap           # 补一：真仿真里停下来换个地方放，30 回合
+    python scripts/gen2_stopgo.py twin --out <新目录> --old <旧目录>    # 补二：上面几批的每个记录，和以前那次重跑的逐位比 → 新目录/twin/
 golden 10 组用 scripts/refactor/run_golden.sh、check_golden.sh。乙没有批准：这里没有它的入口。
 
-每一条都可以加 --out <目录>（补一用 runs/gen2_stopgo_fix）；默认 runs/gen2_stopgo/，是甲那次的。不覆盖已有的；跑批的办法见 evaluation/batch.py。合成检查没过、之后改过代码都拒绝。有一条不过就停，不写报表。
+每一条都可以加 --out <目录>（补一用 runs/gen2_stopgo_fix、_fix2，补二用 _fix3）；默认 runs/gen2_stopgo/，是甲那次的。不覆盖已有的；跑批的办法见 evaluation/batch.py。合成检查没过、之后改过代码都拒绝。有一条不过就停，不写报表。
 """
 import argparse
 import importlib
@@ -67,7 +68,7 @@ def synth():
     with ThreadPoolExecutor(2) as two:                              # 两份各开自己的进程，同时跑
         parts = list(two.map(synth_part, ("stopgo_synth", "stopgo_fix_synth")))
     items = sum(parts, [])
-    ok, lines = all(x for _, x, _ in items), ["# 合成检查", "", "## 原来的", "", *item_table(parts[0]), "", "## 补一", "", *item_table(parts[1])]
+    ok, lines = all(x for _, x, _ in items), ["# 合成检查", "", "## 原来的", "", *item_table(parts[0]), "", "## 补一、补二", "", *item_table(parts[1])]
     batch.write_new({BASE / "synth/report.json": dump({"passed": ok, "commit": batch.head(), "items": plain(items)}), BASE / "synth/report.md": "\n".join(lines) + "\n"})
     print("\n".join(f"{'过' if ok else '没过'} {name}" for name, ok, _ in items))
     return ok
@@ -258,11 +259,47 @@ def verify_swap(n_jobs=12):
     return True
 
 
+def twin_one(new, old, name, t):
+    """同一个回合，两次重跑的记录逐位比：两边的列本来就一样，全都比；再故意改坏 4 次。"""
+    p, q = (Path(root) / ("flow/run" if name == "flow" else name) / t["file"] for root in (new, old))
+    if not p.exists() or not q.exists():
+        return {"batch": name, "file": t["file"], "bad": ["少了一边的记录"], "steps": 0, "cols": 0, "keys": 0, "spoiled": 0, "commits": []}
+    a, b = hs.load(p), hs.load(q)
+    n, cols, keys, d = st.compare(a, b, "flow")
+    g = np.random.default_rng([20261226, 2, t.get("seed", 0), len(t["file"])])
+    return {"batch": name, "file": t["file"], "bad": d, "steps": n, "cols": cols, "keys": keys, "spoiled": sum(bool(st.compare(st.spoiled(a, g, "flow")[0], b, "flow")[3]) for _ in range(4)), "commits": [a["meta"]["git_commit"], b["meta"]["git_commit"]]}
+
+
+def twin(old, n_jobs=12):
+    batch.need_clean()
+    needs()
+    if Path(old).resolve() == BASE.resolve():
+        raise SystemExit("新旧是同一个目录")
+    names, rows, got = ("flow", *sd.BATCHES), [], []
+    with Pool(n_jobs) as pool:
+        for name in names:
+            T = tasks_of(name)
+            r = pool.map(partial(twin_one, str(BASE), old, name), T, chunksize=2)
+            now, was = ({x["commits"][i] for x in r if x["commits"]} for i in (0, 1))
+            ok = not any(x["bad"] for x in r) and all(x["spoiled"] == 4 for x in r) and len(now) == len(was) == 1 and now != was
+            rows.append([name, ok, f"{len(r)} 回合、{sum(x['steps'] for x in r):,} 步，每回合比 {min(x['cols'] for x in r)} 列、{min(x['keys'] for x in r)} 项以上的记录信息。不同 {sum(bool(x['bad']) for x in r)}；故意改坏 {sum(x['spoiled'] for x in r)}/{4 * len(r)} 查得出；提交 {'、'.join(x[:7] for x in now)} 对 {'、'.join(x[:7] for x in was)}"])
+            got += r
+    print("\n".join(item_table(rows)))
+    if not all(ok for _, ok, _ in rows):
+        print(*[f"{x['batch']}/{x['file']}：{y}" for x in got for y in x["bad"]][:30], "有一条没过：停。没有写报表", sep="\n")
+        return False
+    batch.write_new({BASE / "twin/report.json": dump({"passed": True, "old": old, "report_commit": batch.head(), "items": plain(rows), "rows": got}), BASE / "twin/report.md": "\n".join([f"# 和 {old} 的记录逐位相同", "", *item_table(rows)]) + "\n"})
+    return True
+
+
 def main():
     global BASE
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("synth").add_argument("--out", default=sd.OUT)
+    p = sub.add_parser("twin")
+    p.add_argument("--out", required=True)
+    p.add_argument("--old", required=True)
     for c in ("run", "verify", "worker"):
         p = sub.add_parser(c)
         p.add_argument("--out", default=sd.OUT)
@@ -277,7 +314,7 @@ def main():
     BASE = Path(a.out)
     if a.cmd == "worker":
         return worker(a.batch, a.i, a.n)
-    sys.exit(0 if (synth() if a.cmd == "synth" else run(a.batch, a.jobs) if a.cmd == "run" else verify_swap() if a.batch == "swap" else verify(a.batch)) else 1)
+    sys.exit(0 if (synth() if a.cmd == "synth" else twin(a.old) if a.cmd == "twin" else run(a.batch, a.jobs) if a.cmd == "run" else verify_swap() if a.batch == "swap" else verify(a.batch)) else 1)
 
 
 if __name__ == "__main__":

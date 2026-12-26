@@ -473,15 +473,19 @@ class SlotMiddle:
         except CardError as e:
             return e
 
+    def _whole(self, text):
+        """是不是已知的整句。卡片里的地方也可能叫这个名字：一律照整句算，不当成卡片里的简称。"""
+        return text in self.atoms or text == self.inner.pick
+
     def place_of(self, text):
-        """整句指令，或者卡片里问的那几个地方。看最后要做的那句：卡片里填的不是"放到哪儿"，也不算。"""
-        do = self.inner.place_of(text) or (self.offered if self.plan is None else self.plan.options).get(text)
+        """已知的整句，看它自己是不是"放到哪儿"；不是整句的，才查卡片里问的那几个地方，看最后要做的那句：填的不是"放到哪儿"，也不算。"""
+        do = text if self._whole(text) else (self.offered if self.plan is None else self.plan.options).get(text)
         return None if do is None else self.inner.place_of(do)
 
     def put(self, text):
-        """说的是这张卡片里的地方：卡片接着做，从放那一步重来。说的是整句，或者卡片已经取消：只做这一句。"""
+        """说的是这张卡片里的地方：卡片接着做，从放那一步重来。说的是整句，或者卡片已经取消：只做这一句，卡片不要了。"""
         do = self.place_of(text)
-        if self.plan is not None and text in self.plan.options:
+        if self.plan is not None and not self._whole(text):
             self.asking, self.place, self.i, self.finished = False, text, 0, []
             self._log("answer", place=text, do=do)
         else:
