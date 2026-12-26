@@ -1,8 +1,8 @@
 """停、继续、换、取消：套在现有执行器外面的一层（设计见 docs/gen2/stop_go.md）。默认不装；不套就和现在完全一样。
 
-    mid = Pausable(执行器, max_pos=0.05, max_rot=0.5, spec=scene.state_spec)      # 执行器：Cerebel、HoldMiddle、SkillMiddle、SlotMiddle
+    mid = Pausable(执行器, max_pos=0.05, max_rot=0.5, spec=scene.state_spec, atoms=会做的指令)      # 执行器：Cerebel、HoldMiddle、SkillMiddle、SlotMiddle；后两种自己知道会做什么，不用给 atoms
     out = run_skill_episode(planner, mid, ...)                                     # 两个运行循环都能用
-    mid.pause()、mid.unpause()、mid.switch("盘子")、mid.cancel()                    # 直接叫：人按按钮，下一步就生效
+    mid.pause()、mid.unpause()、mid.switch("盘子")、mid.cancel()                    # 直接叫：人按按钮，下一步就生效；别的线程也可以叫，只有这四个（和 command）可以
     Command("pause" / "unpause" / "switch" / "cancel", instruction=换成什么)         # 上层用命令：循环转给 command()
 
 三种情形（mode）
@@ -12,20 +12,20 @@
           例外：拿起后停着等的那段（从抓到那一步起），里面本来就停着，照旧让它自己发命令、自己查、自己报，这里只记"在暂停"
   still   取消了，手上没有活。也由这里发停住的命令；说了能做的新话才离开
 
-同一步里撞上了：先由循环把这一步的事件和上层的回话结清，到发下一步动作之前才处理（_boundary）。几句一起来：取消 > 停 > 换 > 继续，只算最前的那句。
+同一步里撞上了：先由循环把这一步的事件和上层的回话结清，到发下一步动作之前才处理（_boundary）。几句一起来：取消 > 停 > 换 > 继续，只算最前的那句；连说两次换，算后一句。
   停        再说停：回一句已经停着，锁的位姿不换；还没轮到的继续、换作废
   继续、换  最少停满 least 步才查、才做。先后都说了，只算换；换不成也不退回去照继续动
-  取消      当场
+  取消      当场。从第一次取消到真正接上新活，都是同一次取消：这中间再说取消（插了停也一样）只回一句已经取消，锁的位姿、报过的清单、正在查的那一窗都不重来
 继续        照策略做的：扔掉剩下的动作，用眼前的状态重新算，连续成立从 0 数，步数上限接着算。移位、停满：接着走。抬手：目标不变，步数重新给满。不查起始区域，不重置随机流
 换          只在暂停时有效。能换就结束暂停、换过去；不能就回一句，仍然停着，手上的活不变
 停着时普通的下指令不算换：回一句"在暂停"，什么都不变，以后也不补发
 
 手里有什么，只有 HoldMiddle 知道（hand，见 pickwait.py 开头）；别的执行器报"不知道"，换和取消照现在的规矩
            换                                             取消
-  空着      照现在的规矩                                   停下，不锁
+  空着、不知道  照现在的规矩                               停下，不锁
   没抓到    不换                                          停下，锁住（maybe_held）
   抓到以后  最后 WINDOW 步都拿稳、停的那一刻也稳才换，      停下，再查 WINDOW 步：都拿稳就不锁，再说新话只接"放到哪儿"，放行时最后 WINDOW 步都要稳；
-            而且只换成"放到哪儿"那几句                      不是就报没拿稳，锁住（unsure）
+            而且只换成"放到哪儿"那几句（看最后要做的那句）   不是就报没拿稳，锁住（unsure）
   松过手    不换                                          停下，锁住（not_clear）
   停着时一直查拿没拿稳，只在：抓到以后、报过拿稳、停的那一刻也稳。连续 WINDOW 步不稳，或者继续时最后 WINDOW 步不全稳 → 交还（handback，why = unsure，window = paused），这件活作废，锁住
   停的那一刻就不稳的，不当成掉了，可以继续，不许换（快放到的时候碗本来就低）
@@ -35,23 +35,28 @@
   paused     doing 正在做哪句、phase 在哪个阶段、skill 哪张卡片、hand 手的状态、caught 抓到了没有、already 是不是早就停着
   unpaused   steps 停了几步；moved 各物体从停下到现在挪了多少米、turned 转了多少度、joints 抽屉和旋钮变了多少：只报数，不据此拒绝；switched 换成了什么（继续时为空）
   cancelled  finished 做完的、undone 没做的（含排队的）、hand、locked、why 锁的原因、secure：None = 不用查，或者还要再查；手里拿着的，查完再报一次，secure = True
+             already = True：早就取消了，这句只是回话（清单还是第一次报的，secure 总是 None）
   refused    why：no_work 没有停着的活；paused 在暂停；unknown_skill 等（CardError 的 kind）不认识、不能做；in_bowl 手可能还在碗里；hand_full 手里有碗，或者说不准
   handback   没拿稳
-  被更要紧的一句盖掉的，写在那件事的 voided 里
+  被更要紧的一句盖掉的，写在那件事的 voided 里：只写是哪种话，同一种只写一次；前一句换被后一句换盖掉的也写（switch）
 一步里有几件事要报就排队：observe 每步先给里面报的那件，循环接着用 more() 取完这一步剩下的。这一步里又说话得到的回话，run_episode 不当场取，下一步再报。
 回合结束后循环用 drain() 把剩的取走，不多走一步
+
+别的线程按停：四种话只往 _asked 里放一句；放进去、照一份来看（idle）、全部取走（_boundary），都在 _key 这把锁里，各只做这一下，锁里不跑策略、不碰执行器，所以按的人不用等。
+取走以后才放进去的，下一步动作之前处理：正在算的那一步拦不住，再下一步一定拦得住。别的方法都只许循环那条线程叫。reset 会清掉还没处理的话，正好碰上的那一下会丢
 """
+import threading
 from collections import deque
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
 from cerebel.protocols import EefDelta, Event
-from cerebel.runtime.pickwait import ACT, CAUGHT, EMPTY, LIFTING, LOOSE, MAYBE, MOVE, NONE, WAIT, WINDOW, limited
+from cerebel.runtime.pickwait import ACT, CAUGHT, EMPTY, LIFTING, LOOSE, MAYBE, MOVE, NONE, UNKNOWN, WAIT, WINDOW, limited
 
 RUN, PAUSED, STILL = "run", "paused", "still"
 LEAST = 20                                                          # 最少停几步
-HANDS = {EMPTY: "empty", MAYBE: "maybe", CAUGHT: "maybe", LOOSE: "loose"}      # 对外报的手的状态；不知道 = "unknown"
+HANDS = {EMPTY: "empty", MAYBE: "maybe", CAUGHT: "maybe", LOOSE: "loose", UNKNOWN: "unknown"}      # 对外报的手的状态
 IN_BOWL, UNSURE, FULL = "手可能还在碗里，先继续，或者取消", "手里可能有碗，说不准拿没拿稳，先继续，或者取消", "手里有碗，只能说放到哪儿，或者先继续、取消"
 
 
@@ -101,13 +106,16 @@ class Pausable:
     """满足 cerebel.protocols.MiddleLayer，另有 idle、take_report()，和给循环用的 command()、more()、drain()。"""
 
     def __init__(self, inner, *, max_pos, max_rot, spec=None, atoms=None, least=LEAST):
-        """spec：StateSpec，给了就按名字报每样东西动了多少。atoms：会做的指令，只在执行器自己不知道时用（Cerebel、HoldMiddle）；不给就不核，换成不认识的照旧由编码那一步报错。"""
+        """spec：StateSpec，给了就按名字报每样东西动了多少。atoms：会做的指令；执行器自己不知道的（Cerebel、HoldMiddle）必须给，不然换成不认识的话，要到编码那一步才在循环里报错。"""
+        if atoms is None and not hasattr(inner, "can"):
+            raise ValueError(f"{type(inner).__name__} 自己不知道会做什么，要给 atoms（会做的指令）")
         self.ex = inner if hasattr(inner, "where") else Bare(inner)
         self.core, self.atoms = inner, None if atoms is None else frozenset(atoms)
         while hasattr(self.core, "inner"):
             self.core = self.core.inner                             # 最里面的 Cerebel
         self.hand = self.core if hasattr(self.ex, "put") else None  # 知道手里有什么的（HoldMiddle）
         self.max_pos, self.max_rot, self.spec, self.least = max_pos, max_rot, spec, least
+        self._key, self._asked = threading.RLock(), deque()         # 还没处理的话；放、看、取都在这把锁里（可重入：信号处理函数里也能按停）
 
     # ---------------- 协议 ----------------
     step = property(lambda self: self.ex.step)
@@ -115,7 +123,9 @@ class Pausable:
     @property
     def idle(self):
         """停着、取消以后，或者刚喊了停、取消还没处理，都不算空着：不然循环会直接结束。"""
-        return self.mode == RUN and not any(k in ("pause", "cancel") for k, _ in self._asked) and getattr(self.ex, "idle", False)
+        with self._key:
+            asked = tuple(self._asked)
+        return self.mode == RUN and not any(k in ("pause", "cancel") for k, _ in asked) and getattr(self.ex, "idle", False)
 
     def status(self):
         return self.ex.status()
@@ -125,7 +135,9 @@ class Pausable:
         self.mode, self.held, self.own = RUN, 0, False              # 停的第几步；这一步的命令是不是这里发的
         self.now = {"mode": RUN, "held": 0, "own": False}           # 发动作之前的样子，给逐步记录用
         self.log = []                                               # 这一层报过的每件事
-        self._asked, self._want = deque(), {}                       # 还没处理的话；等着停满的继续、换
+        self._want = []                                             # 等着停满的继续、换：[(哪种话, 换成什么)]
+        with self._key:
+            self._asked = deque()
         self._queue, self._out, self._report = deque(), deque(), None      # 要报的事；这一步正在报的；当场的回话
         self._leave()
 
@@ -134,6 +146,7 @@ class Pausable:
         self.pose, self.at = None, None                             # 锁住的位姿；停下那一刻的状态
         self.good = deque(maxlen=WINDOW)                            # 停住以后最近一窗，每步稳不稳
         self.sure = self.watch = self.probe = False                 # 停的那一刻稳不稳；要不要一直查；取消以后还在查
+        self.dropped = False                                        # 取消过，还没接上新活
 
     def sent(self, cmd):
         """这一步实际发给环境的命令。这里自己发的停住命令不转给里面：爪子的 0 不算合，也不算张。"""
@@ -141,17 +154,21 @@ class Pausable:
             self.hand.sent(cmd)
 
     # ---------------- 四种话 ----------------
+    def _ask(self, kind, text=None):
+        with self._key:
+            self._asked.append((kind, text))
+
     def pause(self):
-        self._asked.append(("pause", None))
+        self._ask("pause")
 
     def unpause(self):
-        self._asked.append(("unpause", None))
+        self._ask("unpause")
 
     def switch(self, text):
-        self._asked.append(("switch", text))
+        self._ask("switch", text)
 
     def cancel(self):
-        self._asked.append(("cancel", None))
+        self._ask("cancel")
 
     def command(self, kind, text=None):
         """上层的命令，由运行循环转来。"""
@@ -159,22 +176,27 @@ class Pausable:
 
     def _boundary(self):
         """上一步已经结清，下一步的动作还没发：处理这中间收到的话。"""
-        asked = []
-        while self._asked:
-            asked.append(self._asked.popleft())
-        kinds = [k for k, _ in asked]
-        first = next((k for k in ("cancel", "pause", "switch", "unpause") if k in kinds), None)
-        if first in ("cancel", "pause"):
-            voided = [k for k in dict.fromkeys([*self._want, *kinds]) if k != first]
-            self._want = {}
-            self._cancel(voided) if first == "cancel" else self._pause(voided)
+        with self._key:
+            asked, self._asked = self._asked, deque()               # 整个换掉：换之前放进来的都在里面，之后放的留到下一步
+        said, self._want = [*self._want, *asked], []
+        first, text, voided = self._first(said)
+        if first == "cancel":
+            self._cancel(voided)
+        elif first == "pause":
+            self._pause(voided)
         elif first is not None and self.mode != PAUSED:
-            self._tell(self._refuse(first, dict(asked)[first], "no_work", "没有停着的活"))
-        else:
-            self._want.update(asked)
-        if self.mode == PAUSED and self._want and self.held >= self.least:
-            want, self._want = self._want, {}
-            self._switch(want["switch"], ["unpause"] if "unpause" in want else []) if "switch" in want else self._unpause()
+            self._tell(self._refuse(first, text, "no_work", "没有停着的活", voided))
+        elif first is not None and self.held < self.least:
+            self._want = said
+        elif first is not None:
+            self._switch(text, voided) if first == "switch" else self._unpause()
+
+    @staticmethod
+    def _first(said):
+        """几句话里算哪一句 → (哪种, 换成什么, 被盖掉的有哪几种)。同一种说了几遍算最后一遍；换说了几遍，前面的也是被盖掉的。"""
+        kinds = [k for k, _ in said]
+        first = next((k for k in ("cancel", "pause", "switch", "unpause") if k in kinds), None)
+        return first, next((x for k, x in reversed(said) if k == first), None), [k for k in dict.fromkeys(kinds) if k != first or k == "switch" and kinds.count(k) > 1]
 
     # ---------------- 停 ----------------
     def _pause(self, voided):
@@ -254,8 +276,7 @@ class Pausable:
         if hasattr(self.ex, "can"):
             e = self.ex.can(text)
             return None if e is None else (e.kind, e.text)
-        known = self.atoms is None or text in self.atoms or text == getattr(self.ex, "pick", None)
-        return None if known else ("unknown_skill", f"不认识“{text}”")
+        return None if text in self.atoms or text == getattr(self.ex, "pick", None) else ("unknown_skill", f"不认识“{text}”")
 
     def _moved(self):
         a, b, s = self.at, self.core.state, self.spec
@@ -266,6 +287,9 @@ class Pausable:
 
     # ---------------- 取消 ----------------
     def _cancel(self, voided):
+        if self.dropped:                                            # 早就取消了：只回一句，别的都接着原来的
+            self.mode, self.held = STILL, 0
+            return self._tell(self._cancel_event(None, voided, already=True))
         h, w, work = self.hand, self.ex.where(), self.ex.work()
         if self.mode == RUN:
             self._leave()
@@ -274,15 +298,15 @@ class Pausable:
         if h is not None and h.hand in (LOOSE, MAYBE):
             h.lock_up("not_clear" if h.hand == LOOSE else "maybe_held")
         self.probe = self._holding() and not h.locked
-        self.mode, self.held, self.watch = STILL, 0, False
+        self.mode, self.held, self.watch, self.dropped = STILL, 0, False, True
         self.good.clear()                                           # 从取消算起，再查一窗
         self._cancelled = w["doing"], {**work, **self._hand()}
         self._tell(self._cancel_event(None, voided))
 
-    def _cancel_event(self, secure, voided=()):
+    def _cancel_event(self, secure, voided=(), already=False):
         doing, info = self._cancelled
         h = self.hand
-        return self._event("cancelled", doing, **info, locked=h is not None and h.locked, why=h.lock["why"] if h is not None and h.locked else None, secure=secure, voided=list(voided))
+        return self._event("cancelled", doing, **info, locked=h is not None and h.locked, why=h.lock["why"] if h is not None and h.locked else None, secure=secure, already=already, voided=list(voided))
 
     # ---------------- 下达 ----------------
     def set_instruction(self, text, mode="new"):

@@ -1,4 +1,4 @@
-"""停、继续、换、取消 · 甲（docs/gen2/stop_go.md 第 1～8 节）：设计原文不变；合成检查全过，每种规矩故意弄错一次都查得出；清单；逐位比的办法查得出每一种不同；
+"""停、继续、换、取消 · 甲和补一（docs/gen2/stop_go.md）：设计原文不变；合成检查全过，每种规矩故意弄错一次都查得出；清单；逐位比的办法查得出每一种不同；
 合成检查没过就拒绝跑；没有乙的入口；这一层没有装进任何现有的入口。不需要 LIBERO。"""
 import copy
 import hashlib
@@ -13,6 +13,7 @@ import pytest
 
 from cerebel.evaluation import handoff_stats as hs
 from cerebel.evaluation import stopgo_design as sd
+from cerebel.evaluation import stopgo_fix_synth as fix
 from cerebel.evaluation import stopgo_stats as st
 from cerebel.evaluation import stopgo_synth as syn
 
@@ -39,6 +40,14 @@ def test_synthetic_checks():
     assert len(res) == len(syn.CHECKS) + 1 and not [(n, t) for n, ok, t in res if not ok]
 
 
+def test_fix_checks():
+    """补一 a～f：真代码上没有问题，每条规矩故意弄错一次都查得出。"""
+    with tempfile.TemporaryDirectory() as d:
+        res = fix.items(d)
+    assert len(res) == len(fix.CHECKS) + 1 and not [(n, t) for n, ok, t in res if not ok]
+    assert {n[0] for n, _ in fix.FAULTS} == set("abcdef")
+
+
 def test_every_step_is_really_every_step():
     """不是抽几步：每种执行器从第 1 步到最后一件做完以后，一步不漏，停 20 步和 80 步各一次。"""
     jobs = {(way, n): [t for w, _, t, m, _ in syn.every_step("x") if (w, m) == (way, n)] for way in syn.LAST for n in (20, 80)}
@@ -54,7 +63,11 @@ def test_task_lists(script, monkeypatch):
     stops = {f"{k}_{e}": 1 + k + e for k in range(11) for e in range(100)}
     s = sd.tasks("same", stops)
     assert len(s) == 110 and {(t["instr"], t["episode"]) for t in s} == {(k, e) for k in range(11) for e in range(10)} and all(t["arm"] == "C" and t["seed"] == 98000 + 100 * t["instr"] + t["episode"] and t["t"] == stops[f"{t['instr']}_{t['episode']}"] for t in s)
-    assert len(sd.tasks("memory")) == 25 and set(sd.BATCHES) == {"memory", "wrap", "same"}
+    assert len(sd.tasks("memory")) == 25 and set(sd.BATCHES) == {"memory", "wrap", "same", "swap"}
+    # 补一的 30 回合：换去哪儿和专题里那张表相同
+    table = {1: (5, 9, 5, 9, 5), 5: (9, 1, 9, 1, 9), 9: (1, 5, 1, 5, 1)}
+    x = sd.tasks("swap")
+    assert len(x) == len({t["file"] for t in x}) == 30 and {(t["arm"], t["target"], t["episode"]): t["to"] for t in x} == {(a, k, e): table[k][e] for a in ("on", "on_card") for k in table for e in range(5)} and all((t["at"], t["hold"], t["seed"], t["wait"]) == (10, 20, 97000 + t["episode"], 80) for t in x)
 
 
 @pytest.mark.parametrize("batch, path", [("memory", "runs/gen2_refuse/memory/mem/A_ep000.npz"), ("wrap", "runs/gen2_refuse/flow/run/on_card/retreat_1_ep001.npz"), ("same", "runs/gen2_pause/bcd/steps/C_i04_ep003.npz")])
@@ -95,6 +108,6 @@ def test_refuses_before_the_synthetic_checks(script, tmp_path, monkeypatch):
 
 def test_not_installed_anywhere():
     """默认不装：除了这一份核对自己的接线，src 和 scripts 里没有别的地方用到它。"""
-    mine = {"src/cerebel/runtime/pause.py", "src/cerebel/evaluation/stopgo.py", "src/cerebel/evaluation/stopgo_synth.py"}
+    mine = {"src/cerebel/runtime/pause.py", "src/cerebel/evaluation/stopgo.py", "src/cerebel/evaluation/stopgo_synth.py", "src/cerebel/evaluation/stopgo_fix_synth.py"}
     used = {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if "runtime.pause" in (t := p.read_text()).replace("runtime/pause", "") or "import pause" in t and "runtime import" in t and "Pausable" in t}
     assert used <= mine and "src/cerebel/evaluation/stopgo.py" in used

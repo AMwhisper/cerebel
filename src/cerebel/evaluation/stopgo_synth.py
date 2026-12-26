@@ -66,10 +66,11 @@ class Still:
 
 
 class World(rs.World):
-    """frozen()：这一步是不是由外面那层停着 → 剧本的钟不走。during(k)：停的第 k 步，碗高和开度改成什么。slow()：为真时手起步慢（停过以后又从静止起步）。"""
+    """frozen()：这一步是不是由外面那层停着 → 剧本的钟不走。during(k)：停的第 k 步，碗高和开度改成什么。slow()：为真时手起步慢（停过以后又从静止起步）。more：另加的几句指令 → 剧本第几步成立。"""
 
-    def __init__(self, sc, lid=None, during=None):
+    def __init__(self, sc, lid=None, during=None, more=None):
         super().__init__(sc, lid)
+        self.more = more or {}
         self.during, self.frozen, self.slow, self.k, self.run = during, lambda: False, lambda: False, 0, 0
 
     def _state(self):
@@ -95,6 +96,9 @@ class World(rs.World):
             self.p[2] = min(self.p[2], z + (0.0032 if self.run > 3 else 0.0))
             out = self._state()
         return out
+
+    def check(self, goal):
+        return bool(self.more[goal](self.t)) if isinstance(goal, str) else super().check(goal)
 
 
 def script(up=None, wide=None, grip=None, preds=None, z0=0.9, opens=OPEN_AT):
@@ -122,9 +126,10 @@ class Run:
     """says = {剧本第几步之后: [说什么]}；after = {收到什么事: 接着说什么}；stops = {第几个环境步之后: [(四种话, 换成什么)]}；press 同 stops，但在那一步走到一半时喊（环境动了，结果还没交给执行器）。
     暂停的时候，says 等到没停了再说（now=True 的照说，用来试按钟点来的旧回答）。"""
 
-    def __init__(self, way, says, after=None, stops=None, press=None, until=340, root=None, sc=None, lid=None, during=None, slow=False, lift=X, freeze=False, stale=False, wrap=True, region=ad.LOW, regions=None, carrier=TEXT[1], limits=None):
-        self.way, self.world = way, World(sc or script(), lid, during)
+    def __init__(self, way, says, after=None, stops=None, press=None, until=340, root=None, sc=None, lid=None, during=None, slow=False, lift=X, freeze=False, stale=False, wrap=True, region=ad.LOW, regions=None, carrier=TEXT[1], limits=None, more=None):
+        self.way, self.world = way, World(sc or script(), lid, during, more)
         kit = base.kit_of(self.world)
+        kit.goals.update({k: k for k in more or {}})
         kit.policy = Still(self.world, kit.cfg.n_action_steps)
         self.kit, w = kit, self.world
         kw = {} if limits is None else {"limits": limits}
@@ -140,9 +145,11 @@ class Run:
         own = lambda: wrap and mid.own
         w.frozen = own
         adapter, todo = ControlAdapter(spec, w.control_spec), sorted((s, i, x) for s, xs in says.items() for i, x in enumerate(xs))
-        self.events, self.rows, self.p, self.bad, frozen = [], [], [], [], None
-        mid.reset(w.reset(), seed)
+        self.events, self.rows, self.p, self.bad, self.high, frozen = [], [], [], [], [], None
+        state = w.reset()
+        mid.reset(state, seed)
         self.p.append(w.p.copy())
+        self.high.append(state["obj_pos"][0, 2])
 
         def tell(t, ev):
             while ev is not None:
@@ -174,6 +181,7 @@ class Run:
                     frozen = None
                 self.rows.append({**({"own": True, **mid.now} if own() else {"own": False, "held": mid.now["held"] if wrap else 0, **inner.now}), "hand": inner.hand})
                 self.p.append(w.p.copy())
+                self.high.append(state["obj_pos"][0, 2])
                 tell(t, ev)
             while todo and (w.t >= todo[0][0]) and (stale or not wrap or mid.mode != "paused"):
                 say(t, todo.pop(0)[2])
@@ -233,6 +241,7 @@ class Line:
         self.there = self.lifted + moves()
         self.lit = late(self.there, LIT)
         self.opens = min(max(opens or 10 ** 9, self.asked + 1), self.placed)      # 只在放的时候数
+        self.shut = opens is None                                    # 剧本从头到尾不张爪：开炉子的第一步就发合爪
 
     def phase(self, s):
         """剧本第 s 步之后在哪个阶段、在做哪句。"""
@@ -242,7 +251,7 @@ class Line:
         return "none", None
 
     def hand(self, s):
-        return "empty" if s < CLOSE_AT else "maybe" if s < F0 else "caught" if s < self.opens else "loose" if s < self.lifted else "empty"
+        return "empty" if s < CLOSE_AT else "maybe" if s < F0 else "caught" if s < self.opens else "loose" if s < self.lifted else "unknown" if self.shut and s > self.there else "empty"
 
     def work(self, s):
         """手上的活：做完的、没做的。"""
@@ -292,7 +301,7 @@ def flow_faults(way, root, t, n, press=False):
     k, doing = line.phase(t)
     waiting, none = k == "wait", k == "none"
     ev = x.one("paused")
-    stage = {"empty": "empty", "maybe": "maybe", "caught": "maybe", "loose": "loose"}[line.hand(t)]
+    stage = {"caught": "maybe"}.get(line.hand(t), line.hand(t))
     ok((ev.step, ev.instruction, ev.info.get("doing"), ev.info.get("phase"), ev.info.get("hand"), ev.info.get("caught")) == (t, doing, doing, k, stage, {"maybe": False, "caught": True}.get(line.hand(t))), f"停下时报的 {ev.step} {ev.info}，应为 {k} {doing} {line.hand(t)}")
     own = [r["own"] for r in x.rows]
     ok(own == [not waiting and t <= i < (t + n if not none else 10 ** 9) for i in range(len(own))], "哪几步由外面这层停住")
@@ -824,7 +833,7 @@ def drop_faults(way, root, t, line=None):
         c, hand = x.one("cancelled"), line.hand(t)
         fin, und = line.work(t)
         ok((c.step, c.info.get("finished"), c.info.get("undone")) == (t, fin, und), f"做完的、没做的 {c.info.get('finished')} {c.info.get('undone')}，应为 {fin} {und}")
-        ok((c.info.get("locked"), c.info.get("why")) == {"empty": (False, None), "caught": (False, None), "maybe": (True, "maybe_held"), "loose": (True, "not_clear")}[hand], f"锁没锁 {c.info.get('locked')} {c.info.get('why')}")
+        ok((c.info.get("locked"), c.info.get("why")) == {"empty": (False, None), "unknown": (False, None), "caught": (False, None), "maybe": (True, "maybe_held"), "loose": (True, "not_clear")}[hand], f"锁没锁 {c.info.get('locked')} {c.info.get('why')}")
         rest = [(e.step, e.kind) for _, e in x.events if e.step > t]
         ok(rest == ([(t + 10, "cancelled")] if hand == "caught" else []), f"之后还报了 {rest}")
         ok(x.quiet(t) and all(r["own"] for r in x.rows[t:]) and not x.mid.idle and x.mid.step == t + 110, "之后 110 步没有一直停住")
@@ -1129,7 +1138,7 @@ def _boundary_priority(real):
 
 def _keep_want(real):
     def pause_(self, voided):
-        self._want = {k: None for k in voided if k == "unpause"}
+        self._want = [(k, None) for k in voided if k == "unpause"]
         return real(self, voided)
     return pause_
 

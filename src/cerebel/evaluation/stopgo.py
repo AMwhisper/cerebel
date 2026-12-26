@@ -1,7 +1,8 @@
-"""停、继续、换、取消 · 甲的接线（设计见 docs/gen2/stop_go.md 第 8 节第 3、4 条）：执行器外面套上 runtime/pause.py 的 Pausable。场景由调用方给，本模块不载入 LIBERO。
+"""停、继续、换、取消 · 甲和补一的接线（设计见 docs/gen2/stop_go.md）：执行器外面套上 runtime/pause.py 的 Pausable。场景由调用方给，本模块不载入 LIBERO。
 
-    run_flow(scene, kit, task, init, log, memory, lift_off)          # 「拿起、停住」的整串，照抄 evaluation/pickwait.py 的 run_pickwait，只多套一层
+    run_flow(scene, kit, task, init, log, memory, lift_off)          # 「拿起、停住」的整串，照抄 evaluation/pickwait.py 的 run_pickwait，只多套一层；task 里有 to 的，放到一半停下来换成 to
     run_basic(scene, kit, task, text, goals, init, fixtures, log)    # 一条基本指令，照抄 evaluation/pause.py 的 run_pause；停点到了喊停，停满 80 步那一刻说继续
+    first_chunk(kit, rec, step, text, seed)                          # 从逐步记录重算：第 step 步做完以后，照 text 那句、用这个随机流，策略给的那一段动作
 那两个原来的函数不改。套上以后，逐步记录里"发动作之前的样子"由这一层给（now_of）：这里自己发停住命令的那些步，里面的 act 没有被叫到，它留的 now 是旧的。
 """
 import json
@@ -17,6 +18,7 @@ from cerebel.evaluation.pickwait import PickLog, Recorded
 from cerebel.evaluation.pickwait_design import CARRIERS, PHRASE, PICK
 from cerebel.evaluation.redirect import FRAME_KEYS, digest
 from cerebel.evaluation.redirect_design import BOWL, DONE_HOLD, NAMES, TEXT
+from cerebel.evaluation.stopgo_stats import HANDS
 from cerebel.protocols import CONTINUE, Command, PolicyAction
 from cerebel.runtime import Cerebel, Repositioner, StallDetector, run_episode
 from cerebel.runtime.pause import PAUSED, Pausable
@@ -40,8 +42,21 @@ class StopLog(PickLog):
         self._add(pause=np.int16(mid.now["held"] if mid.now["mode"] != "still" else -1))
 
 
+class SwapLog(StopLog):
+    """StopLog 的全部，另加一列 hand：这一步做完以后手的状态（HANDS 的下标）。"""
+
+    def before_layer(self, mid, inner, action, cmd):
+        self.inner = inner
+        super().before_layer(mid, inner, action, cmd)
+
+    def after_step(self, state, count):
+        super().after_step(state, count)
+        self._add(hand=np.int8(HANDS.index(self.inner.hand)))
+
+
 def run_flow(scene, kit, task, init, log=None, memory=None, lift_off=None):
-    """照抄 run_pickwait（evaluation/pickwait.py），执行器外面套 Pausable。结果另带 layer：这一层报过的事。"""
+    """照抄 run_pickwait（evaluation/pickwait.py），执行器外面套 Pausable。结果另带 layer：这一层报过的事。
+    task 里有 to：放的第 at 个动作做完喊停，停满 hold 步那一刻喊换成 to（明说的说整句，照卡片的说地方名），都是直接叫。"""
     state = scene.reset(init, seed=task["seed"])
     spec, ctl, k = scene.state_spec, scene.control_spec, task["target"]
     most = dict(max_pos=ctl.pos_scale * ctl.limit, max_rot=ctl.rot_scale * ctl.limit)
@@ -72,7 +87,14 @@ def run_flow(scene, kit, task, init, log=None, memory=None, lift_off=None):
     def on_step(ev, cmds):
         if log is not None:
             log.after_step(now["state"], 0 if mid.own or inner.now["hold"] else inner.done_count)
+        if left == ["stop", "swap"] and inner.n == 1 and inner.instr_step == task["at"]:
+            left.remove("stop")
+            mid.pause()
+        elif left == ["swap"] and mid.mode == PAUSED and mid.held == task["hold"]:
+            left.clear()
+            mid.switch((TEXT if memory is None else NAMES)[task["to"]])
 
+    left = ["stop", "swap"] if "to" in task else []
     if log is not None:
         log.start(state)
     out = run_skill_episode(planner, mid, PHRASE, state, task["seed"], env_step, adapter=adapt, tick_every=1, on_step=on_step, max_total_steps=1000 - scene.settle_steps)
@@ -182,6 +204,18 @@ def run_basic(scene, kit, task, text, goals, init, fixtures=None, log=None, wrap
     return {"arm": task["arm"], "instr": k, "seed": task["seed"], "t": task["t"], "text": text, "goal_own": goals[k], "first": first, "success": first is not None, "ten": out["finish"] == "done", "steps": out["steps"], "task_steps": inner.instr_step,
             "finish": out["finish"], "end_pred": got["end_pred"], "left": got["left"], **seen, "goal_true_at_start": bool(before[k]), "samples": inner.samples, "control": adapter.pop_stats(), "n_obs_steps": kit.cfg.n_obs_steps, "n_action_steps": kit.cfg.n_action_steps,
             "events": out["events"], "layer": mid.log}
+
+
+def first_chunk(kit, rec, step, text, seed):
+    """另起一个中间层，只喂记录里第 step−1、step 步做完以后的状态 → 下达 text、随机流设成 seed 以后的那一段动作（n_action_steps × 7）。"""
+    at = lambda i: {k: rec[f"state_{k}"][i] for k in FRAME_KEYS}
+    mid = Cerebel(kit.policy, kit.cfg, kit.encode, lambda s: False, name_emb=kit.name_emb, stall=StallDetector(), device=kit.device)
+    mid.reset(at(step - 1), seed)
+    mid.hist.push(at(step))
+    mid.state = at(step)
+    mid.set_instruction(text)
+    mid.gen.manual_seed(seed)
+    return np.array([mid.act().vec for _ in range(kit.cfg.n_action_steps)])
 
 
 if __name__ == "__main__":

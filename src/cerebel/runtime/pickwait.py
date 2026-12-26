@@ -41,11 +41,14 @@ SlotMiddle：收到原子指令或 pick 原样转交；收到技能名，查卡�
   停满时报的 ready 如果带着 then，说明内层已经自己接上了停的时候排队的那句：手里有计划时只记进日志，不当成"上一件停满了"，也不报给上层
 
 给外面那一层（runtime/pause.py：停、继续、换、取消；设计见 docs/gen2/stop_go.md）留的，不套那一层就没有人用：
-  手的阶段 hand    只在拿起、放的时候数，看实际发给环境的爪子命令（sent 收到的）；只往前走，中间又合又张都不退回
+  手的阶段 hand    看里面实际发给环境的每一条爪子命令（sent 收到的）：照策略做、移位、自己停住时发的都算；外面那一层停住时发的 0 不转过来，不算。同一件事里只往前走，中间又合又张都不退回
                      EMPTY   空着：一开始；抬手的最后一步验过够高以后
-                     MAYBE   可能拿着，还没抓到：拿起时第一次发合爪起
+                     MAYBE   可能拿着，还没抓到：拿起时第一次发合爪起；没拿就直接放，第一次发合爪起。没合过爪就超时，停住时合爪也算
                      CAUGHT  可能拿着，抓到以后：f 那一步起（那一步本身就算）
-                     LOOSE   松过手，还没退开：放的时候第一次发张爪，或者报放好，先到为准。停满、抬到一半过了线都还算；没抬过又去拿，要到再一次发合爪才离开
+                     LOOSE   松过手，还没退开。停满、抬到一半过了线都还算；没抬过又去拿，要到再一次发合爪才离开
+                             放的时候：手里可能有东西（MAYBE、CAUGHT）以后第一次发张爪，或者报放好，先到为准。没合过爪就张着，不算
+                             手里可能有东西，又接了别的活（carry：再拿一次，或者不是"放到哪儿"的整句）：接了以后第一次发张爪；不是"放到哪儿"的整句报做完也算（接着就自己张爪停住）
+                     UNKNOWN 不知道：空着的时候，做既不是拿也不是放的整句（开抽屉、放酒瓶……），发过合爪以后；到下一次拿或放发合爪为止。只是报得对，不加保护：换和取消都和空着一样
   锁 lock          原因和净升高（可以为空）记在锁自己身上。以前只有"没退开"会锁，现在取消、停着时没拿稳也用这一把；再交还时报的就是锁的原因
   where 在哪个阶段；work 做完的、没做的；can 会不会做；place_of 是不是"放到哪儿"那几句；put 换到那儿；cancel 取消；lose 停着时没拿稳；relift 抬手重新给步数
 """
@@ -62,7 +65,7 @@ LIFT, LIFT_MIN, GRIP_MIN, WINDOW = 0.03, 0.015, 0.002, 10           # 触发的�
 REST, SEED_STEP = 60, 1_000_000
 LIMITS = {"pick": 300, "place": 240, "other": 300}                  # 每种动作最多几步
 CLOSE, OPEN = 1.0, -1.0
-EMPTY, MAYBE, CAUGHT, LOOSE = "empty", "maybe", "caught", "loose"    # 手的阶段（见模块开头）
+EMPTY, MAYBE, CAUGHT, LOOSE, UNKNOWN = "empty", "maybe", "caught", "loose", "unknown"      # 手的阶段（见模块开头）
 ACT, MOVE, WAIT, RESTING, LIFTING, NONE = "act", "reposition", "wait", "rest", "lift", "none"      # 在哪个阶段：照策略做、移位、拿起后停着等、放好以后停满、放完抬手、没有活
 
 
@@ -107,6 +110,7 @@ class HoldMiddle(Cerebel):
         self.lifts = []                                             # 每次抬的起点那步、当时的手心高度、净升高（米）
         self.locked = False                                         # 没退开交还过：这一轮不再动
         self.hand, self.lock = EMPTY, None                          # 手的阶段；锁的原因和净升高 {"why", "rise"}
+        self.carry = False                                          # 接这件活的时候手里可能有东西，而这件不是放：下一次发张爪就算松手
 
     @property
     def idle(self):
@@ -120,10 +124,14 @@ class HoldMiddle(Cerebel):
     def sent(self, cmd):
         """这一步实际发给环境的命令（适配之后）。"""
         self.cmd = np.array(cmd, dtype=np.float64)
-        if self.picking and self.cmd[-1] > 0:
-            self.hand = MAYBE
-        elif self.hold is None and self.text in self.places and self.cmd[-1] < 0:
-            self.hand = LOOSE
+        grip, put = self.cmd[-1], self.text in self.places
+        if grip > 0:
+            if self.text == self.pick and self.f is None or put and self.hand in (EMPTY, UNKNOWN):      # 这次拿还没抓到
+                self.hand = MAYBE
+            elif not put and self.hand == EMPTY:
+                self.hand = UNKNOWN
+        elif grip < 0 and self.hand in (MAYBE, CAUGHT) and (put or self.carry):
+            self.hand, self.carry = LOOSE, False
 
     # ---------------- 下达 ----------------
     def set_instruction(self, text, mode="new"):
@@ -143,6 +151,7 @@ class HoldMiddle(Cerebel):
         last, self.last_done = self.last_done, None
         self.n += 1
         self.text, self.picking = text, text == self.pick
+        self.carry = self.hand in (MAYBE, CAUGHT) and text not in self.places
         say = self.carrier if self.picking else text
         self.max_instr_steps = self.limits["pick" if self.picking else "place" if text in self.places else "other"]
         regions = self.start_regions
@@ -202,8 +211,8 @@ class HoldMiddle(Cerebel):
             self._stop(OPEN)
             self.held, self.rest = False, self.rest_steps if self.text in self.places else 0
             self.last_done = self.text
-            if self.text in self.places:
-                self.hand = LOOSE                                   # 一条张爪都没发过也算：停住的命令这时还没有发出去
+            if self.text in self.places or self.hand in (MAYBE, CAUGHT):
+                self.hand, self.carry = LOOSE, False                # 一条张爪都没发过也算：停住的命令这时还没有发出去
         return ev
 
     def _waited(self, state):
@@ -465,8 +474,9 @@ class SlotMiddle:
             return e
 
     def place_of(self, text):
-        """整句指令，或者卡片里问的那几个地方。"""
-        return self.inner.place_of(text) or (self.offered if self.plan is None else self.plan.options).get(text)
+        """整句指令，或者卡片里问的那几个地方。看最后要做的那句：卡片里填的不是"放到哪儿"，也不算。"""
+        do = self.inner.place_of(text) or (self.offered if self.plan is None else self.plan.options).get(text)
+        return None if do is None else self.inner.place_of(do)
 
     def put(self, text):
         """说的是这张卡片里的地方：卡片接着做，从放那一步重来。说的是整句，或者卡片已经取消：只做这一句。"""
