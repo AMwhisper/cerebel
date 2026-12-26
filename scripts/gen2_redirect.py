@@ -1,11 +1,12 @@
-"""提起碗后换去向 · B0、B1 的运行入口（设计、种子、判据见 docs/gen2/redirect.md；写死的数在 evaluation/redirect_design.py）。
+"""提起碗后换去向 · B0、B1、B2 的运行入口（设计、种子、判据见 docs/gen2/redirect.md；写死的数在 evaluation/redirect_design.py）。
 
     python scripts/gen2_redirect.py map            # B0 第 1 条：合成边界例子、真场景里的指令 / 目标 / 支撑 / 坐标 / 手写保持、旧 S 链十步的数、种子重叠 → map/
     python scripts/gen2_redirect.py run b0         # 282 回合；map 没过就拒绝
     python scripts/gen2_redirect.py verify b0      # 第 2～4 条 → b0/report.json；有一条不符就停
     python scripts/gen2_redirect.py run b1         # 150 回合；b0 没过就拒绝
     python scripts/gen2_redirect.py verify b1      # 每个来源单独判 → b1/report.json
-    python scripts/gen2_redirect.py run b2         # 正式批 4,200 回合：没有批准，默认拒绝；Jingqi 批准之后加 --jingqi_approved
+    python scripts/gen2_redirect.py run b2         # 正式批 4,200 回合，默认拒绝；2026-12-26 批准的那一次加了 --jingqi_approved
+    python scripts/gen2_redirect.py verify b2      # 先核齐全、前缀、噪声和放稳窗口，有一条不过就停、不看成败；都过了才算分 → b2/report.json（出表在 evaluation/redirect_report.py）
 
 输出在 runs/gen2_redirect/，不覆盖已有的；跑批的办法见 evaluation/batch.py。
 """
@@ -14,6 +15,8 @@ import json
 import os
 import sys
 import time
+from functools import partial
+from multiprocessing import Pool
 from pathlib import Path
 
 import numpy as np
@@ -22,6 +25,7 @@ from cerebel.config import REGIONS_PATH, ROOT
 from cerebel.evaluation import batch
 from cerebel.evaluation import handoff_stats as hs
 from cerebel.evaluation import redirect_design as rd
+from cerebel.evaluation import redirect_report as rr
 from cerebel.evaluation import redirect_stats as rs
 from cerebel.evaluation.batch import load_json
 from cerebel.evaluation.confirm_rules import first_run
@@ -193,9 +197,19 @@ def worker(name, i, n, approved):
 # 核对
 # ======================================================================
 def complete(name):
-    out, plan, recs, bad = BASE / name, load_json(BASE / name / "plan.json"), {}, []
-    bad += [] if plan["tasks"] == json.loads(json.dumps(rd.tasks(name))) else ["plan.json 的清单与设计不同"]
-    for t in plan["tasks"]:
+    plan = load_json(BASE / name / "plan.json")
+    recs, bad = records(name, plan, plan["tasks"])
+    return recs, plan_diff(name, plan) + bad
+
+
+def plan_diff(name, plan):
+    return [] if plan["tasks"] == json.loads(json.dumps(rd.tasks(name))) else ["plan.json 的清单与设计不同"]
+
+
+def records(name, plan, tasks):
+    """读这些回合并逐个核：在不在、来源信息对不对、自己前后对不对得上。→ ({文件: 记录}, 问题)。"""
+    out, recs, bad = BASE / name, {}, []
+    for t in tasks:
         if not (out / t["file"]).exists():
             bad.append(f"{t['file']} 没有")
             continue
@@ -207,10 +221,10 @@ def complete(name):
     return recs, bad
 
 
-def cost(recs, name):
+def cost(recs, name, steps=None):
     q = [json.loads(x) for x in open(BASE / name / "queue.jsonl")]
     size = sum((BASE / name / f).stat().st_size for f in recs)
-    return f"{len(recs)} 回合、{sum(r['meta']['steps'] for r in recs.values()):,} 步，{q[-1]['jobs']} 并发 {sum(x['wall'] for x in q):.0f} 秒，{size / 2 ** 20:.0f} MB"
+    return f"{len(recs)} 回合、{sum(r['meta']['steps'] for r in recs.values()) if steps is None else steps:,} 步，{q[-1]['jobs']} 并发 {sum(x['wall'] for x in q):.0f} 秒，{size / 2 ** 20:.0f} MB"
 
 
 def refuse(items, details):
@@ -241,10 +255,15 @@ def old_checks(recs):
 
 
 def prefix_checks(recs, n_ep, group):
+    n, bad = prefix_counts(recs, range(n_ep), group)
+    return prefix_items(n, bad, n_ep), bad
+
+
+def prefix_counts(recs, episodes, group):
     """同编号的初态和设施；每个来源各支到 f 逐位相同；H 三支到 f+20；六支第二句之后取噪声前的随机流按块对应；O 不混进来；前缀里只有原来那条指令。"""
     bad, n_start, n_pre, steps, n_noise, trig, none = [], 0, 0, 0, 0, {s: 0 for s in rd.SOURCES}, {s: [] for s in rd.SOURCES}
     R = lambda s, b, i: recs[f"{group}/{s}_{b}_ep{i:03d}.npz"]
-    for i in range(n_ep):
+    for i in episodes:
         a = R(rd.SOURCES[0], "O", i)
         for s in rd.SOURCES:
             for b in rd.BRANCHES:
@@ -275,11 +294,15 @@ def prefix_checks(recs, n_ep, group):
             bad += [] if m and len({tuple(v[:m]) for v in noise.values()}) == 1 else [f"{i} 号 来源 {s}：六支第二句之后的随机流对不上"]
             later = [q["noise"] for q in o["meta"]["samples"] if q["step"] > f]
             bad += [f"{i} 号 来源 {s}：O 的随机流被重设了"] if set(later) & set(noise["I1"]) else []
-    items = [("4. 同编号各来源、各支的初态和设施相同", not any("初态" in x for x in bad), f"{n_start} 个记录"),
+    return {"start": n_start, "pre": n_pre, "steps": steps, "noise": n_noise, "trig": trig, "none": none}, bad
+
+
+def prefix_items(n, bad, n_ep):
+    n_start, n_pre, steps, n_noise, trig, none = (n[k] for k in ("start", "pre", "steps", "noise", "trig", "none"))
+    return [("4. 同编号各来源、各支的初态和设施相同", not any("初态" in x for x in bad), f"{n_start} 个记录"),
              ("4. 每个来源各支到 f 逐位相同（状态、命令、谓词、接触、观测历史）；H 三支到 f+20", not any("到第" in x or "到 f+20" in x for x in bad), f"{n_pre} 对、{steps:,} 步"),
              ("4. 六支第二句之后的随机流按动作块对应，O 不重设", not any("随机流对不上" in x or "被重设" in x for x in bad), f"比了 {n_noise} 个动作块"),
              ("4. 每个来源都有可比的前缀", all(trig.values()), "，".join(f"#{s} 触发 {trig[s]}/{n_ep}" + (f"（没触发 {none[s]}）" if none[s] else "") for s in rd.SOURCES))]
-    return items, bad
 
 
 def verify_b0():
@@ -341,21 +364,52 @@ def verify_b1():
     return ok
 
 
-def verify_b2():
-    """B2 没有批准。先核齐全、前缀和噪声，都过了才读成败。"""
-    recs, bad = complete("b2")
-    items = [("齐全与自洽", not bad, f"{len(recs)} 个记录，问题 {len(bad)}")]
+def b2_check(plan, i):
+    """第 i 号开头的 21 个记录：齐全、自洽、前缀、噪声、放稳窗口。不看成败。"""
+    recs, bad = records("b2", plan, [t for t in plan["tasks"] if t["episode"] == i])
+    if bad:
+        return {"bad": bad, "n": len(recs)}
+    n, wrong = prefix_counts(recs, [i], "steps")
+    short = [f for f, x in recs.items() if x["meta"]["r"] is not None and len(x["action_cmd"]) < x["meta"]["r"] + rd.AFTER]
+    return {"bad": [], "n": len(recs), "total": sum(x["meta"]["steps"] for x in recs.values()), "prefix": n, "wrong": wrong, "short": short}
+
+
+def b2_rows(plan, i):
+    """第 i 号开头的 21 行：三项分数和诊断。"""
+    out = []
+    for t in plan["tasks"]:
+        if t["episode"] == i:
+            rec = hs.load(BASE / "b2" / t["file"])
+            row = rs.row_of(rec)
+            out.append(dict(row, detail=rr.detail(rec, row)))
+    return out
+
+
+def verify_b2(n_jobs=16):
+    """先核齐全、前缀、噪声和放稳窗口，有一条不过就停，不看成败；都过了才算分、写报表。"""
+    batch.need_clean()                                              # 报表代码也要是提交过的
+    plan = load_json(BASE / "b2/plan.json")
+    todo = range(rd.FORMAL_N)
+    each = lambda f: list(map(partial(f, plan), todo)) if n_jobs == 1 else pool.map(partial(f, plan), todo, chunksize=4)
+    pool = None if n_jobs == 1 else Pool(n_jobs)
+    got = each(b2_check)
+    bad = plan_diff("b2", plan) + [x for g in got for x in g["bad"]]
+    items = [("齐全与自洽：触发、换句、计数、采样、观测历史从逐步记录重算相同；没有移位，等待时不采样", not bad, f"{sum(g['n'] for g in got)} 个记录，问题 {len(bad)}")]
     if bad:
         return refuse(items, bad)
-    more, bad = prefix_checks(recs, rd.FORMAL_N, "steps")
-    if bad:
-        return refuse(items + more, bad)
-    rows = [rs.row_of(r) for r in recs.values()]
-    s = rs.summary(rows)
-    pc = lambda p: f"{100 * p['rate']:+.1f}（{100 * p['ci'][0]:+.1f}～{100 * p['ci'][1]:+.1f}）"
-    lines = ["# B2：正式批", "", *item_table(items + more), *hs.table(["同一次提起三个去向全做成", "三来源平均（95% 区间，%）", *(f"#{k}" for k in rd.SOURCES)], [[w, pc(x), *(f"{v:.1%}" for v in x["by_source"].values())] for w, x in s["triple"].items()]),
-             *hs.table(["差（百分点）", "三来源平均（95% 区间）"], [[k, pc(x)] for k, x in s["contrasts"].items()]), *hs.table(["来源_分支", "到达", "接续", "做成", "严格做成", "放稳"], [[k, *v.values()] for k, v in s["cells"].items()])]
-    batch.write_new({BASE / "b2/report.json": dump({"summary": s, "rows": rows}), BASE / "b2/report.md": "\n".join(lines) + "\n"})
+    P, bad, short = [g["prefix"] for g in got], [x for g in got for x in g["wrong"]], [x for g in got for x in g["short"]]
+    n = {k: sum(p[k] for p in P) for k in ("start", "pre", "steps", "noise")} | {"trig": {s: sum(p["trig"][s] for p in P) for s in rd.SOURCES}, "none": {s: [i for p in P for i in p["none"][s]] for s in rd.SOURCES}}
+    items += prefix_items(n, bad, rd.FORMAL_N) + [("报了完成的都录全了放稳窗口", not short, f"缺窗口 {len(short)} 个")]
+    if not all(ok for _, ok, _ in items):
+        return refuse(items, bad + short)
+    rows = [r for g in each(b2_rows) for r in g]
+    if any(r["r"] is not None and r["stable"] is None for r in rows):
+        return refuse(items + [("报了完成的都能判放稳", False, "")], [])
+    rows.sort(key=lambda r: (rd.SOURCES.index(r["source"]), rd.BRANCHES.index(r["branch"]), r["episode"]))
+    rep = rr.report(rows)
+    files = [t["file"] for t in plan["tasks"]]
+    lines = ["# B2：正式批", "", *item_table(items), *rr.lines(rep), "开销：" + cost(files, "b2", sum(g["total"] for g in got))]
+    batch.write_new({BASE / "b2/report.json": dump({"passed": True, "commit": plan["commit"], "report_commit": batch.head(), "items": [[a, bool(b), c] for a, b, c in items], **rep, "rows": rows}), BASE / "b2/report.md": "\n".join(lines) + "\n"})
     print("\n".join(lines))
     return True
 

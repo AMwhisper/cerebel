@@ -128,12 +128,12 @@ def row_of(rec):
     k, f = target(s, b), trigger(rec)
     T = len(rec["action_cmd"])
     row = {"source": s, "branch": b, "target": k, "episode": m["episode"], "start": m["start"], "seed": m["seed"], "f": f, "steps": T, "r": None, "arrive": False, "go_on": False, "go_on_strict": False,
-           "made": False, "made_strict": False, "stable": None, "hand_off_r": None, "tags": []}
+           "made": False, "made_strict": False, "stable": None, "made_stable": False, "hand_off_r": None, "reported": None, "tags": []}
     first = {j: next((t for t in range(1, T + 1) if rec[f"pred{j}"][t - 1]), None) for j in SOURCES}
     row["first_true"] = {str(j): v for j, v in first.items()}
     if f is None:
         r0 = first_run(rec[f"pred{s}"], DONE_HOLD)
-        return dict(row, tags=["没有触发" + ("，原句先报完成" if r0 is not None else "")])
+        return dict(row, reported=r0, tags=["没有触发" + ("，原句先报完成" if r0 is not None else "")])
     t = touch(rec)
     wait = WAIT if b[0] == "H" else 0
     start = f + wait
@@ -157,11 +157,12 @@ def row_of(rec):
     tags += ["空中离手又拿起"] if again and not all(x[2] for x in again) else []
     ever = {j: first_run(np.asarray(rec[f"pred{j}"], bool)[start:end], DONE_HOLD) is not None for j in others}
     if r is None:
-        tags += ["超时"] + (["到了原来的目标"] if k != s and ever[s] else []) + (["到了别的错目标"] if any(ever[j] for j in others if j != s) else [])
+        tags += ["超时"] + (["到了原来的目标"] if k != s and ever[s] else []) + (["到了别的错目标"] if any(ever[j] for j in others if j != s) else []) + ([] if any(ever.values()) else ["哪个目标都没到"])
     elif not arrive:
         tags.append("几个目标同时成立")
     free = [u for u in range(f, end + 1) if not t["hand"][u - 1]]
-    row.update(r=r, arrive=arrive, go_on=go, go_on_strict=strict, made=arrive and go, made_strict=arrive and strict, stable=None if r is None else stable(rec, r, k), hand_off_r=None if r is None else not bool(t["hand"][r - 1]),
+    st = None if r is None else stable(rec, r, k)
+    row.update(r=r, arrive=arrive, go_on=go, go_on_strict=strict, made=arrive and go, made_strict=arrive and strict, stable=st, made_stable=arrive and go and st is True, reported=r, hand_off_r=None if r is None else not bool(t["hand"][r - 1]),
                tags=tags, first_free=free[0] if free else None, hold_f=bool(t["hold"][f - 1]), hold_wait=bool(t["hold"][start - 1]) if wait else None,
                after8=float(np.linalg.norm(rec["state_eef_pos"][min(start + 8, T)] - rec["state_eef_pos"][start])), policy_steps=(r or end) - start)
     return row
@@ -200,7 +201,7 @@ def hold_gate(rows):
 
 
 # ======================================================================
-# B2 · 正式批的统计（B2 没有批准，这些只在合成数据上验过）
+# B2 · 正式批的统计（诊断和出表在 redirect_report.py）
 # ======================================================================
 CONTRASTS = {"立即改口": ("I改", "I重"), "等待后改口": ("H改", "H重"), "插入等待": ("H重", "I重"), "打断再下达": ("I重", "O")}
 
@@ -228,13 +229,13 @@ def boot(g, f):
         tot, cnt = np.array([sum(f(v) for v in x if v["start"] == a) for a in u]), np.array([sum(v["start"] == a for v in x) for a in u])
         point.append(tot.sum() / cnt.sum())
         draws.append(tot[pick].sum(1) / cnt[pick].sum(1))
-    return {"rate": float(np.mean(point)), "by_source": dict(zip(map(str, SOURCES), map(float, point))), "ci": [float(q) for q in np.quantile(np.mean(draws, 0), [0.025, 0.975])]}
+    return {"rate": float(np.mean(point)), "by_source": dict(zip(map(str, SOURCES), map(float, point))), "ci_by_source": {str(s): [float(q) for q in np.quantile(d, [0.025, 0.975])] for s, d in zip(SOURCES, draws)}, "ci": [float(q) for q in np.quantile(np.mean(draws, 0), [0.025, 0.975])]}
 
 
 def summary(rows):
     """主数（同一次提起三个去向全做成）、21 格、四个差值。"""
     g = groups(rows, "made")
-    cell = {f"{s}_{b}": {k: sum(bool(r[k]) for r in rows if (r["source"], r["branch"]) == (s, b)) for k in ("arrive", "go_on", "made", "made_strict", "stable")} for s in SOURCES for b in BRANCHES}
+    cell = {f"{s}_{b}": {k: sum(bool(r[k]) for r in rows if (r["source"], r["branch"]) == (s, b)) for k in ("arrive", "go_on", "made", "made_strict", "stable", "made_stable")} for s in SOURCES for b in BRANCHES}
     return {"triple": {w: dict(boot(g, lambda v, w=w: v[w + "三"]), counts={str(s): [sum(v[w + "数"] == n for v in g if v["source"] == s) for n in range(4)] for s in SOURCES}) for w in "IH"}, "cells": cell,
             "contrasts": {n: boot(g, lambda v, a=a, b=b: v[a] - v[b]) for n, (a, b) in CONTRASTS.items()}}
 

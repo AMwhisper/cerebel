@@ -1,7 +1,11 @@
-"""提起碗后换去向（docs/gen2/redirect.md）：设计原文不变、清单、合成边界例子、记录自洽和前缀核对查得出故意弄错的一处、正式批默认拒绝。不需要 LIBERO。"""
+"""提起碗后换去向（docs/gen2/redirect.md）：设计原文不变、清单、合成边界例子、记录自洽和前缀核对查得出故意弄错的一处、正式批默认拒绝；
+正式批的核对入口在假批次上走完、有一处不对就停而且不露成败。不需要 LIBERO。"""
 import copy
 import hashlib
 import importlib.util
+import json
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +46,67 @@ def test_task_lists():
 
 def test_boundary_examples():
     assert not [(n, t) for n, ok, t in syn.items() if not ok]
+
+
+def test_report_examples():
+    assert not [(n, t) for n, ok, t in syn.report_items() if not ok]
+
+
+def test_report_module_needs_only_numpy():
+    code = "import sys, cerebel.evaluation.redirect_report; print([m for m in ('torch', 'scipy', 'libero', 'robosuite', 'mujoco', 'h5py', 'cerebel.data', 'cerebel.envs', 'cerebel.runtime') if m in sys.modules])"
+    assert subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout.strip() == "[]"
+
+
+@pytest.fixture
+def fake(script, tmp_path, monkeypatch):
+    """两个开头的假正式批，写在临时目录里。"""
+    info = {"git_commit": "0" * 40, "git_dirty": False, "ckpt_sha256": "x", "ema": "y"}
+    monkeypatch.setattr(rd, "FORMAL_N", 2)
+    monkeypatch.setattr(script, "BASE", tmp_path)
+    monkeypatch.setattr(script.batch, "need_clean", lambda: None)
+    monkeypatch.setattr(script.batch, "head", lambda: "1" * 40)
+    (tmp_path / "b2/steps").mkdir(parents=True)
+
+    def write(rec):
+        np.savez_compressed(tmp_path / "b2" / rec["meta"]["file"], **{k: v for k, v in rec.items() if k != "meta"}, meta=np.array(json.dumps(dict(rec["meta"], **info), ensure_ascii=False)))
+    recs = {rec["meta"]["file"]: rec for i in range(2) for _, rec in syn.fake_records(i)}
+    for rec in recs.values():
+        write(rec)
+    (tmp_path / "b2/plan.json").write_text(json.dumps({"tasks": rd.tasks("b2"), "commit": info["git_commit"], "ckpt_sha256": "x", "ema": "y"}))
+    (tmp_path / "b2/queue.jsonl").write_text(json.dumps({"wall": 1, "jobs": 8}))
+    return recs, write
+
+
+def test_formal_report_runs_on_a_fake_batch(script, fake, tmp_path):
+    assert script.verify_b2(1)
+    rep = json.loads((tmp_path / "b2/report.json").read_text())
+    text = (tmp_path / "b2/report.md").read_text()
+    assert rep["passed"] and len(rep["rows"]) == 42 and len(rep["cells"]) == 21 and len(rep["pairs"]) == 18 and [p[0] for p in rep["predictions"]] == ["Claude 2", "Claude 3", "Claude 4", "Claude 5", "Astra 1", "Astra 2", "Astra 3"]
+    order = [text.index(x) for x in ("## 主数", "## 四个差值", "## 预测", "## 逐格", "## 单一来源", "## 诊断", "**事后加的**")]
+    assert order == sorted(order)                                   # 主数、差值、预测在前，诊断在后
+    with pytest.raises(SystemExit, match="不覆盖"):
+        script.verify_b2(1)
+
+
+@pytest.mark.parametrize("what", ["接触", "噪声", "少一个", "窗口"])
+def test_formal_report_stops_before_showing_scores(script, fake, tmp_path, capsys, what):
+    recs, write = fake
+    rec = copy.deepcopy(next(r for r in recs.values() if r["meta"]["f"] and r["meta"]["r"] and r["meta"]["branch"] == "I5"))
+    if what == "接触":
+        rec["contact_mask"][3, 5] ^= 1
+    elif what == "噪声":
+        rec["meta"]["samples"][-1]["noise"] = "0"
+        rec["meta"]["samples"][[x["step"] > rec["meta"]["second"] for x in rec["meta"]["samples"]].index(True)]["noise"] = "0"
+    elif what == "窗口":                                            # 报完成之后少录一步
+        T = rec["meta"]["steps"]
+        rec = {k: v[:-1] if isinstance(v, np.ndarray) and len(v) in (T, T + 1) else v for k, v in rec.items()}
+        rec["meta"]["steps"] = T - 1
+    (tmp_path / "b2" / rec["meta"]["file"]).unlink()
+    if what != "少一个":
+        write(rec)
+    assert not script.verify_b2(1)
+    said = capsys.readouterr().out
+    assert "没有写报表" in said and not any(x in said for x in ("主数", "做成", "Claude")) and not (tmp_path / "b2/report.json").exists() and not (tmp_path / "b2/report.md").exists()
 
 
 def test_formal_batch_is_refused(script, tmp_path, monkeypatch):

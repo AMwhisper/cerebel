@@ -1,7 +1,8 @@
 """提起碗后换去向 · 合成的边界例子和接线核对（设计见 docs/gen2/redirect.md 第 5 节 B0 第 1 条），不开仿真。
 
     python -m cerebel.evaluation.redirect_synth
-两类：① 用真的 RedirectMiddle + run_episode，假场景按剧本给碗高和三个谓词，核触发、换句、计数、上限、采样和手写保持；② 手工造的逐步记录，核三项分数、保持判据和统计。
+四类：① 用真的 RedirectMiddle + run_episode，假场景按剧本给碗高和三个谓词，核触发、换句、计数、上限、采样和手写保持；② 手工造的逐步记录，核三项分数、保持判据和统计；
+③ 正式批报表的手算例子（report_items）；④ fake_batch：一整批假记录，前缀照样逐位相同，接触、碗和盘子随机，给核对入口和独立复算脚本走完整条管线用。
 """
 import json
 
@@ -12,9 +13,10 @@ from cerebel.config import Config
 from cerebel.control import LIBERO_OSC_ACTIONS
 from cerebel.envs.libero.specs import JOINTS, OBJECTS, SITES
 from cerebel.evaluation import redirect as rd
+from cerebel.evaluation import redirect_report as rr
 from cerebel.evaluation import redirect_stats as rs
 from cerebel.evaluation.handoff import Kit
-from cerebel.evaluation.redirect_design import BRANCHES, GOAL, SOURCES, SUPPORT, TEXT
+from cerebel.evaluation.redirect_design import BOWL, BRANCHES, GOAL, SOURCES, SUPPORT, TEXT, WAIT, tasks
 from cerebel.protocols import StateSpec
 
 SPEC = StateSpec(objects=tuple(OBJECTS), sites=tuple(SITES), joints=tuple(JOINTS), joint_kinds=("slide",) * 3 + ("hinge",))
@@ -84,7 +86,7 @@ class SynLog(rd.BareLog):
         rec.update(pred=rec["pred1"], flat=np.zeros((T + 1, 79)), goal_pos=np.zeros((T, 3)), goal_ori=np.zeros((T, 3, 3)), gripper_action=np.ones((T, 2)), pred_obj_pos=np.zeros((T, 3)), pred_site_pos=np.zeros((T, 3)),
                    pred_site_mat=np.zeros((T, 3, 3)), contact_bodies=np.array(list(BODY)), contact_class=np.array([c for c in BODY.values()]), contact_mask=np.zeros((T, len(BODY)), np.uint32))
         rec["contact_mask"][:, 0] = rec["contact_mask"][:, 1] = FULL      # 默认两指一直夹着
-        rec["meta"] = json.loads(json.dumps(dict(meta, state_objects=list(OBJECTS), state_sites=list(SITES), missing=[], episode=0, start=0)))
+        rec["meta"] = json.loads(json.dumps(dict(meta, state_objects=list(OBJECTS), state_sites=list(SITES), missing=[], episode=0, start=0, object=BOWL, site="flat_stove_1_cook_region", tau=None)))
         return rec
 
 
@@ -340,14 +342,206 @@ def scoring():
     out.append(("保持批的判据", c))
     # 正式批的统计
     c = []
-    rows = [{"source": s, "branch": b, "episode": e, "start": e % 50, "arrive": True, "go_on": True, "made_strict": True, "stable": True, "made": not ((b == "I5" and s == 1 and e < 20) or (b[0] == "H" and e % 4 == 0))}
+    rows = [{"source": s, "branch": b, "episode": e, "start": e % 50, "arrive": True, "go_on": True, "made_strict": True, "stable": True, "made_stable": True, "made": not ((b == "I5" and s == 1 and e < 20) or (b[0] == "H" and e % 4 == 0))}
             for s in SOURCES for b in BRANCHES for e in range(200)]
     S = rs.summary(rows)
     c.append((abs(S["triple"]["I"]["rate"] - (0.9 + 1 + 1) / 3) < 1e-12 and abs(S["triple"]["H"]["rate"] - 0.75) < 1e-12 and S["triple"]["I"]["counts"]["1"] == [0, 0, 20, 180], "三个去向全做成：各来源等权平均，个数对"))
     c.append((abs(S["contrasts"]["立即改口"]["rate"] + (0.1 / 2) / 3) < 1e-12 and abs(S["contrasts"]["插入等待"]["rate"] + 0.25) < 1e-12 and abs(S["contrasts"]["等待后改口"]["rate"]) < 1e-12 and S["contrasts"]["打断再下达"]["ci"] == [0, 0],
               "四个差值的符号和大小对"))
     c.append((S["triple"]["I"]["ci"][0] <= S["triple"]["I"]["rate"] <= S["triple"]["I"]["ci"][1] and rs.pair([1, 1, 0], [0, 0, 1], [0, 1, 2])["win"] == 2, "区间含点估计；一对结果的胜负数"))
-    out.append(("正式批的统计（B2 没有批准，只在合成数据上验）", c))
+    out.append(("正式批的统计", c))
+    return out
+
+
+# ======================================================================
+# ③ 正式批的报表
+# ======================================================================
+def copied(rec):
+    return {k: v.copy() if isinstance(v, np.ndarray) else v for k, v in rec.items()}
+
+
+def reporting():
+    out, T_ = [], COL["table"]
+
+    def det(change=None, branch="I5", source=1, rec=None):
+        rec = base(branch, source)[0] if rec is None else rec
+        if change:
+            change(rec, rec["contact_mask"])
+        return rr.detail(rec, rs.row_of(rec))
+    # 时刻
+    c = []
+    x = det()["times"]
+    c.append((x == {"goal1": None, "goal5": 41, "goal9": None, "free": 50, "support": 50, "r": 50, "total": 70}, f"I：f = 20，第 61 步谓词成立，r = 70 放手：{x}"))
+    x = det(branch="H5")["times"]
+    c.append((x == {"goal1": None, "goal5": 41, "goal9": None, "free": 50, "support": 50, "r": 50, "total": 90}, "H：从第二句（第 40 步）数起，各项与 I 相同，总步多 20"))
+    x = det(branch="O", source=9)["times"]
+    c.append((x["goal9"] == 41 and x["r"] == 50 and x["total"] == 70, "O 从 f 数起"))
+    x = det(lambda r, m: m.__setitem__((slice(29, 32), slice(0, 3)), 0))
+    c.append((x["times"]["free"] == 10 and x["times"]["support"] == 50, "第 30 步离手、第 70 步才碰着支撑：10 和 50"))
+    x = det(lambda r, m: r["pred1"].__setitem__(slice(19, 25), True))
+    c.append((x["times"]["goal1"] == 1, "f 那步已经成立的目标，从下一步数起"))
+    row = rs.row_of(base("H5")[0])
+    c.append((row["policy_steps"] == 50 and row["reported"] == 90, "后段策略步不含等待"))
+    out.append(("报表：时刻", c))
+    # 事件
+    c = []
+    e = det()["events"]
+    c.append((all(v is None for v in e.values()), "完好的一支：放手那步就碰着目标支撑，没有任何事件"))
+    e = det(lambda r, m: m.__setitem__((slice(29, 32), slice(0, 3)), 0))["events"]
+    c.append(((e["air"], e["air_back"], e["retouch"], e["other"]) == (10, 10, 13, None), "第 30～32 步悬空：离手 10、又拿着 10、重新接触 13"))
+    def grazed(r, m):                                               # 离手期间碰过桌面，之后又拿起
+        m[29:32, :3] = 0
+        m[30, T_] = 1
+    x = det(grazed)
+    c.append(((x["events"]["air"], x["events"]["air_back"], x["events"]["other"], x["other_what"]) == (10, None, 11, ["table"]), "离手期间碰过桌面：不算“空中离手又拿着”，触及桌面 11"))
+    def tap(r, m):                                                  # 放手之后手指又碰了一个子步，没再拿起
+        m[49:, :3] = 0
+        m[54, 0] = 1
+    e = det(tap)["events"]
+    c.append((e["air"] == 30 and e["air_back"] is None and e["retouch"] == 35, "放手后单指又碰一下：重新接触 35，不算又拿着"))
+    drawer, body = COL["wooden_cabinet_1_cabinet_top"], COL["wooden_cabinet_1_base"]
+    x = det(lambda r, m: m.__setitem__((slice(40, 42), [drawer]), 1))
+    y = det(lambda r, m: m.__setitem__((slice(40, 42), [body]), 1))
+    c.append((x["events"]["other"] == 21 and x["other_what"] == ["wooden_cabinet_1"] and y["events"]["other"] is None, "柜顶：抽屉是非目标支撑，柜体不是"))
+    x, y = (det(lambda r, m, t=t: m.__setitem__((t - 1, T_), 1))["events"]["other"] for t in (20, 21))
+    c.append((x is None and y == 1, "触及从 f+1 看起，f 那步不算"))
+    e = det(lambda r, m: m.__setitem__((25, T_), 1), "H5")["events"]
+    c.append((e["other"] == 6, "H 等待里碰的也算，从 f 数起"))
+    def side(r, m):                                                 # 从第 15 步起只有左指和手掌
+        m[:69, :3] = 0
+        m[14:69, [0, 2]] = FULL
+    c.append((det(side)["events"]["one_sided"] == -5, "单侧夹起，f 之前 5 步就开始：−5"))
+    def side_then_hold(r, m):
+        side(r, m)
+        m[30:69, 1] = FULL
+    c.append((det(side_then_hold)["events"]["one_sided"] is None, "后来两指都夹上了：不算单侧夹起（补充乙的定义）"))
+    def fall(r, m, d=0.03):
+        r["state_obj_pos"][72:, 0, 2] -= d
+    e = det(fall)["events"]
+    c.append((e["drop"] == e["drop_a"] == 50, "合着爪脱手，之后掉了 3 厘米：全合脱手并掉落 50"))
+    def slide(r, m):                                                # 脱手前 5 步已经在手里往下滑了 1.5 厘米
+        r["state_obj_pos"][66:, 0, 2] -= 0.015
+        r["state_obj_pos"][72:, 0, 2] -= 0.01
+    e = det(slide)["events"]
+    c.append((e["drop"] is None and e["drop_a"] == 50, "脱手前滑 1.5 厘米、脱手后再掉 1 厘米：只有补充甲算"))
+    def late(r, m):
+        m[69:, :3] = FULL
+        m[255:, :3] = 0
+    _, none = play(1, "I5", Script())
+    x = det(late, rec=none)
+    c.append((x["times"]["r"] is None and x["times"]["total"] == 260 and x["events"]["drop"] is None and x["unknown"] == {"drop": True, "drop_a": True} and x["events"]["air"] == 236, "超时前 5 步才脱手：掉没掉记未知"))
+    out.append(("报表：事件", c))
+    # 盘子、滑动
+    c = []
+    rec = base("I9")[0]
+    rec["state_obj_pos"][40:50, 3, 0] += 0.005
+    rec["state_obj_pos"][85:, 3, 1] += 0.002
+    x = det(rec=rec)["plate"]
+    c.append((np.allclose(x, [0.005, 0.002]), "盘子中途动了 5 毫米又回来、窗口里动了 2 毫米：5 和 2"))
+    rec = base("H5")[0]
+    rec["state_obj_pos"][40:, 0, 0] += 0.012
+    x = det(rec=rec)
+    c.append((abs(x["slip"] - 0.012) < 1e-9 and x["wait"]["off"] < 1e-12 and max(x["wait"]["speed"]) < 1e-12, "第二句那一刻碗在手里已经滑了 12 毫米，手没动"))
+    out.append(("报表：盘子、碗在手里的滑动", c))
+    # 预测的边界
+    def said(miss, n=200):
+        """miss[(来源, 分支)]：前几个开头没做成。"""
+        rows = [{"source": s, "branch": b, "episode": e, "made": e >= miss.get((s, b), 0)} for s in SOURCES for b in BRANCHES for e in range(n)]
+        return {who: v for who, _, _, v in rr.predictions(rows)}
+    change = [(s, k) for s in SOURCES for k in SOURCES if k != s]
+    c = []
+    c.append(([said({(s, f"I{k}"): m for s, k in change})["Claude 2"] for m in (16, 17)] == ["成立", "不成立"], "立即改口恰好 −8.0 个百分点算成立"))
+    c.append((said({(s, f"I{s}"): 6 for s in SOURCES})["Claude 2"] == "成立" and said({(s, f"I{s}"): 7 for s in SOURCES})["Claude 2"] == "不成立", "+3.0 算，+3.5 不算"))
+    c.append(([said({(1, "I5"): m, (5, "I1"): m, (9, "I1"): m})["Claude 3"] for m in (50, 51)] == ["成立", "不成立"], "恰好 75% 算 ≥ 75%"))
+    c.append(([said({(s, f"H{s}"): m for s in SOURCES})["Claude 4"] for m in (40, 41)] == ["成立", "不成立"] and said({(s, f"I{s}"): 5 for s in SOURCES})["Claude 4"] == "不成立", "停的代价：−20.0 算，−20.5 和 +2.5 不算"))
+    c.append(([said({(9, "I5"): m})["Claude 5"] for m in (40, 41)] == ["成立", "不成立"], "六种立即改口：160/200 算，159/200 不算"))
+    six = lambda i, h: said({(s, f"{w}5" if s != 5 else f"{w}1"): m for s in SOURCES for w, m in (("I", i), ("H", h))})["Astra 1"]
+    c.append(([six(80, 90), six(79, 90), six(79, 79)] == ["不成立", "成立", "不成立"], "恰好 60% 不算“超过”；H 等于 I 不算“低于”"))
+    a2 = lambda m, w=0: said({**{(s, f"H{k}"): m for s, k in change}, **{(s, f"H{s}"): w for s in SOURCES}})["Astra 2"]
+    c.append(([a2(39), a2(40), a2(0), a2(0, 5)] == ["成立", "不成立", "不成立", "不成立"], "恰好 −20 不算“小于 20”；0 和正数不算负"))
+    a3 = lambda i1, i9, h1, h9: said({(1, "I9"): i1, (9, "I1"): i9, (1, "H9"): h1, (9, "H1"): h9})["Astra 3"]
+    c.append(([a3(20, 20, 40, 40), a3(20, 20, 40, 20), a3(100, 20, 120, 40)] == ["成立", "不成立", "不成立"] and a3(20, 20, 100, 40).startswith("不可判"), "Astra 3：等待后恰好 50% 时两种读法不一致，写不可判；立即等于等待后不成立"))
+    out.append(("报表：预测判定的边界", c))
+    c = []
+    c.append(([len(rr.pairs_of(s)) for s in SOURCES] == [6, 6, 6] and rr.pairs_of(5) == [("I5", "O"), ("H5", "I5"), ("I1", "I5"), ("I9", "I5"), ("H1", "H5"), ("H9", "H5")], "每个来源 6 对，前项对后项"))
+    c.append((rr.cell_name(1, "O") == "#1 · 原样" and rr.cell_name(5, "I5") == "#5 · 立即重说" and rr.cell_name(9, "H1") == "#9 · 停后改口 #1", "格子的名字"))
+    out.append(("报表：成对和名字", c))
+    return out
+
+
+def fake_records(i):
+    """第 i 号开头的 21 个假记录 → [(清单里的一项, 记录)]。各支到 f、H 三支到 f+20 逐位相同；之后谓词、接触、碗和盘子各自随机。"""
+    todo = {(t["source"], t["branch"]): t for t in tasks("b2") if t["episode"] == i}
+    out, n_col = [], len(BODY)
+    support = {k: next(j for j, (b, c) in enumerate(BODY.items()) if (c if SUPPORT[k][0] == "class" else b) == SUPPORT[k][1]) for k in SOURCES}
+
+    def contact(rng, n, weights):
+        """n 步的接触：一段一段地换样子。"""
+        m, t = np.zeros((n, n_col), np.uint32), 0
+        while t < n:
+            j, kind = t + int(rng.integers(1, 40 if rng.random() < 0.8 else 4)), rng.choice(7, p=weights)
+            if kind in (0, 1):                                      # 两指；1 另碰着外物
+                m[t:j, :2] = FULL
+            if kind == 2:                                           # 左指和手掌
+                m[t:j, [0, 2]] = FULL
+            if kind == 3:                                           # 两指，只够 19 个子步
+                m[t:j, 0], m[t:j, 1] = FULL, np.uint32(2 ** 19 - 1)
+            if kind in (1, 5):
+                m[t:j, rng.integers(3, n_col)] = np.uint32(rng.integers(1, 2 ** 25))
+            if kind == 6:                                           # 轻碰一下
+                m[t:j, rng.integers(0, 3)] = 1
+            t = j                                                   # 4：什么都不碰
+        return m
+    for s in SOURCES:
+        rng = np.random.default_rng([77, i, s])
+        never, a = rng.random() < 0.06, int(rng.integers(12, 60))
+        early = contact(np.random.default_rng([78, i, s]), 400, [0.8, 0.04, 0.05, 0.02, 0.04, 0.03, 0.02])
+        palm = rng.random() < 0.2                                   # 这个开头从头到尾是左指和手掌夹着
+        drift = lambda key, n, scale: np.cumsum(np.random.default_rng(key).normal(0, scale, (n, 3)), 0)
+        for b in BRANCHES:
+            k, own = int(b[1:]) if b != "O" else s, np.random.default_rng([79, i, s, 0 if never else BRANCHES.index(b)])      # 没触发的，各支从头到尾都一样
+            spans = {j: [] for j in SOURCES}
+            for j in SOURCES:
+                if own.random() < (0.85 if j == (s if never else k) else 0.08):
+                    x = a + 21 + int(own.integers(1, 200))
+                    spans[j].append((x, x + int(own.integers(3, 12) if own.random() < 0.2 else 80)))
+            sc = Script(up=lambda t: 0.05 * (t >= a), grip=lambda t: -1.0 if never or t < 5 else 1.0, preds={j: (lambda t, v=v: any(p <= t <= q for p, q in v)) for j, v in spans.items()})
+            t = todo[s, b]
+            r, rec = play(s, b, sc, seed=t["seed"])
+            T, f, m = r["steps"], r["f"], rec["contact_mask"]
+            m[:] = early[:T] if T <= 400 else np.r_[early, early][:T]
+            if f is not None:
+                m[f:] = contact(np.random.default_rng([80, i, s, 9]) if b[0] == "H" else own, T - f, [0.86, 0.03, 0.03, 0.01, 0.03, 0.02, 0.02])
+                bowl, plate = rec["state_obj_pos"][:, 0], rec["state_obj_pos"][:, 3]
+                shared, after = [81, i, s, 9 if b[0] == "H" else BRANCHES.index(b)], f + (WAIT if b[0] == "H" else 0)
+                bowl[f + 1:] += drift(shared, T - f, 0.0015)
+                plate[f + 1:] += drift([82, *shared], T - f, 0.0005)
+                rec["state_eef_pos"][f + 1:] += drift([84, *shared], T - f, 0.0003)
+                rec["gripper_action"][f:] = np.random.default_rng([85, *shared]).random((T - f, 2))
+                if b[0] == "H":                                     # 等待之后各走各的
+                    m[after:] = contact(own, T - after, [0.86, 0.03, 0.03, 0.01, 0.03, 0.02, 0.02])
+                    bowl[after + 1:] += drift([83, i, s, BRANCHES.index(b)], T - after, 0.001)
+                if r["r"] is not None and own.random() < 0.8:       # 多数在快完成时放手，落在目标上，窗口里跟着参照走
+                    u = r["r"] - int(own.integers(0, 6)) + (3 if own.random() < 0.3 else 0)
+                    m[u - 1:] = 0
+                    m[u - 1:, support[k]] = 1
+                    q = r["r"] + 10
+                    bowl[q:] = bowl[q] + (plate[q:] - plate[q] if k == 9 else 0) + (own.normal(0, 0.002, (T + 1 - q, 3)) if own.random() < 0.15 else 0)
+            if palm:
+                m[:, 2] |= m[:, 1]
+                m[:, 1] = 0
+            if f is not None:                                       # 有的脱手之后往下掉，有的脱手之前先在手里滑
+                hand = (m[:, :3] != 0).any(1)
+                for u in np.flatnonzero(hand[:-1] & ~hand[1:]) + 2:
+                    if u > after + 8 and own.random() < 0.4:
+                        lead = 5 if own.random() < 0.5 else 0
+                        rec["state_obj_pos"][u - lead:, 0, 2] -= 0.018 if lead else 0
+                        rec["state_obj_pos"][u + 3:, 0, 2] -= own.choice([0.01, 0.035])
+            for x in rec["meta"]["samples"]:
+                x["hist"] = rs.history_digest(rec, x["step"])
+            rec.update(gripper_action_start=np.zeros(2), fixture_names=np.array(["台子"]), fixture_pos=np.full((1, 3), 0.01 * i), fixture_quat=np.zeros((1, 4)))
+            rec["meta"].update(t, batch="b2")
+            out.append((t, rec))
     return out
 
 
@@ -355,8 +549,12 @@ def items():
     return [(name, all(ok for ok, _ in c), "；".join(("" if ok else "✗ ") + s for ok, s in c)) for name, c in (*wiring(), *scoring())]
 
 
+def report_items():
+    return [(name, all(ok for ok, _ in c), "；".join(("" if ok else "✗ ") + s for ok, s in c)) for name, c in reporting()]
+
+
 def main():
-    res = items()
+    res = items() + report_items()
     for name, ok, text in res:
         print(f"{'通过' if ok else '不过'}  {name}：{text}")
     if not all(ok for _, ok, _ in res):

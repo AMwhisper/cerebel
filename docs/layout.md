@@ -67,7 +67,8 @@ cerebel/
 │   │   ├── redirect_design.py # 提起碗后换去向：写死的数、B0 / B1 / B2 的清单（设计见 gen2/redirect.md）
 │   │   ├── redirect.py      # RedirectMiddle（触发、手写保持、换句，不改 Cerebel）、逐步记录 RedirectLog、run_redirect
 │   │   ├── redirect_stats.py # 离线的触发、到达 / 接续 / 放稳、保持判据、正式批统计、记录自洽（只用 numpy）
-│   │   ├── redirect_synth.py # 合成的边界例子和接线核对：python -m cerebel.evaluation.redirect_synth
+│   │   ├── redirect_report.py # 正式批的报表：逐回合诊断、逐格、成对、分层、预测判定（只用 numpy）
+│   │   ├── redirect_synth.py # 合成的边界例子和接线核对、报表的手算例子、假批次：python -m cerebel.evaluation.redirect_synth
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
@@ -96,7 +97,7 @@ cerebel/
 │   ├── gen2_handoff.py      # 二代小闭环：run / verify check、baseline、formal；正式批和噪声诊断默认拒绝运行
 │   ├── gen2_jam.py          # 移位卡住的诊断：list / recorder（核记录器）/ run（原样重现 53 个回合）/ verify（先核再出表）
 │   ├── gen2_memory.py       # 教一次，留得住：gate1 / run、verify script / teach / run old / expect / run、verify memory
-│   ├── gen2_redirect.py     # 提起碗后换去向：map / run、verify b0 / run、verify b1；正式批 b2 默认拒绝运行
+│   ├── gen2_redirect.py     # 提起碗后换去向：map / run、verify b0 / run、verify b1 / run、verify b2；正式批 b2 默认拒绝运行，要加批准参数
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示
@@ -137,7 +138,7 @@ cerebel/
 │   ├── test_handoff_scene.py        # 小闭环在真场景上的接线：移位、逐步记录自洽、开关记录器与重跑逐位相同（需要 LIBERO）
 │   ├── test_jam.py                  # 移位卡住的诊断：几何、归类、每条核对（故意改坏一处）、时序与末段、预测、限位行（合成记录与单关节小模型）
 │   ├── test_skill_memory.py         # 教一次，留得住：设计原文不变、第一关、独立推算的边界、逐位比较（故意弄错一处）、评分、拒绝运行
-│   ├── test_redirect.py             # 提起碗后换去向：设计原文不变、清单、合成边界例子、自洽和前缀核对（故意弄错一处）、正式批拒绝
+│   ├── test_redirect.py             # 提起碗后换去向：设计原文不变、清单、合成边界例子、自洽和前缀核对（故意弄错一处）、正式批拒绝、报表在假批次上走完和该停就停
 │   ├── test_demogen.py              # 示教生成 v2：窗口长度、偏移轨迹、事件与过渡窗口、P1 统计；真实数据上的 β 与 P3 计数
 │   ├── test_mix_sampler.py          # G3b 第 1 关：采样器的合成小例（回退不对称、B 关、丢尾跨 epoch、长度与变体数不等；手写键、闭式期望、Bernstein 模拟）
 │   ├── test_config.py               # config.ROOT：默认是项目根目录，CEREBEL_ROOT 可以覆盖
