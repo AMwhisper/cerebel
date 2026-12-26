@@ -22,6 +22,9 @@
   cerebel.evaluation.confirm_online  规则乙的在线写法：同 confirm_rules，不载入标签模块和评分模块
   cerebel.evaluation.handoff_design / handoff_stats / handoff_extra  小闭环写死的数、统计和报表：只用 numpy 与标准库
   cerebel.evaluation.handoff / handoff_synth  小闭环的接线与合成核对：可以用 torch、中间层和写死的上层，不载入 LIBERO、训练数据
+  cerebel.runtime.cards / skills  技能卡片和执行器：同 cerebel.runtime；cerebel.upper.phrases  口令和只说口令的上层：同 upper.scripted
+  cerebel.evaluation.memory_design / memory_expect / memory_stats  教一次，留得住：只用 numpy 与标准库；推算停点的 memory_expect 不载入执行器、中间层和上层
+  cerebel.evaluation.memory_run / memory_synth  同 handoff：不载入 LIBERO、训练数据；memory_run 导入时不载入执行器（脚本那一路不经过它）
   cerebel.envs.libero.substeps / steplog  子步接触记录器、逐步记录器：不载入 LIBERO、torch、训练数据
   cerebel.demogen.design / stats / labels / pause  示教生成的冻结设计、P1 统计、标签、P4b 的暂停式推进：只用 numpy；demogen.replay 导入时不载入 LIBERO
   cerebel.demogen.exposure / sampler  理论期望暴露、G3b 的抽签规则：只用 numpy；cerebel.data.demogen_mix 同 data.libero_goal；policies.schedule 不依赖数据
@@ -67,6 +70,15 @@ RULES = {
     "cerebel.evaluation.jam_stats": ENV_AND_DATA + ("torch", "scipy", "robosuite"),
     "cerebel.evaluation.handoff": SIM + ("h5py", "rclpy", "cerebel.data"),           # 小闭环的接线：场景由调用方给
     "cerebel.evaluation.handoff_synth": SIM + ("h5py", "rclpy", "cerebel.data"),
+    "cerebel.runtime.cards": ENV_AND_DATA + ("cerebel.upper",),
+    "cerebel.runtime.skills": ENV_AND_DATA + ("cerebel.upper",),
+    "cerebel.upper.phrases": ENV_AND_DATA + ("torch", "openai", "cv2", "cerebel.runtime"),
+    "cerebel.evaluation.memory_design": ENV_AND_DATA + ("torch", "scipy"),
+    "cerebel.evaluation.memory_expect": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),      # 推算停点：看不到执行器
+    "cerebel.evaluation.memory_stats": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),
+    "cerebel.evaluation.memory_run": SIM + ("h5py", "rclpy", "cerebel.data", "cerebel.runtime.skills", "cerebel.runtime.cards", "cerebel.upper.phrases"),
+    "cerebel.evaluation.memory_synth": SIM + ("h5py", "rclpy", "cerebel.data"),
+    "cerebel.evaluation.batch": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),
     # 子步记录器只读 sim.data（由场景传入），自己不载入 LIBERO；示教生成的设计与统计只用 numpy
     "cerebel.envs.libero.substeps": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),
     "cerebel.envs.libero.steplog": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),

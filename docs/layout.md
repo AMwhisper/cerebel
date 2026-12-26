@@ -16,10 +16,12 @@ cerebel/
 │   ├── provenance.py        # 训练产物的来源信息（只用标准库）：git 提交号、未提交改动的 diff 与哈希、environment.yml 的哈希、命令行；数据文件的哈希、划分清单的哈希
 │   ├── runtime/             # 运行时：中间层与运行循环（不依赖上层）；公开名字都从 cerebel.runtime 导入；python -m cerebel.runtime 自检
 │   │   ├── middle.py        # 中间层 Cerebel（满足 MiddleLayer：act → 动作命令、observe → 事件、status() 快照、check_first）
+│   │   ├── cards.py         # 技能卡片：存、读、核、引用、念出来（教一次，留得住；不从 __init__ 导出）
+│   │   ├── skills.py        # 执行器 SkillMiddle（包在 Cerebel 外面）与兼容循环 run_skill_episode（不从 __init__ 导出）
 │   │   ├── stall.py         # StallDetector 与停滞检测的默认参数
 │   │   ├── reposition.py    # Repositioner：移到起始区域的固定末端增量动作（EefDelta，米 / 弧度）
 │   │   └── loop.py          # run_episode：上层、中间层、控制适配层、环境的同步循环；循环持有环境最新返回的状态
-│   ├── upper/               # 上层（满足 Planner）：scripted.py（写死的 ScriptedPlanner：前置条件、超时后重下）、LLMPlanner、模型客户端（OpenAI / 脚本 / 回放）、eyes.py（Eyes：上层的画面）；python -m cerebel.upper 自检
+│   ├── upper/               # 上层（满足 Planner）：scripted.py（写死的 ScriptedPlanner：前置条件、超时后重下）、LLMPlanner、模型客户端（OpenAI / 脚本 / 回放）、eyes.py（Eyes：上层的画面）、phrases.py（口令 → 技能名，只说口令的上层；不从 __init__ 导出）；python -m cerebel.upper 自检
 │   ├── obs/
 │   │   └── libero_goal.py   # 观测定义（运行时与训练数据共用）：四元数→6D、72 维 build_obs、token_specs / split_obs / token_obs、ObsHistory、元素名字、mean_quat
 │   ├── interface/           # 导出 ModalitySpec
@@ -56,6 +58,12 @@ cerebel/
 │   │   ├── handoff_extra.py # 小闭环在基线批之后补的报表和核对，只作诊断：失败分类、移位没到位、同一时点几何；同一步交接、噪声诊断前缀、起点（只用 numpy）
 │   │   ├── jam_stats.py     # 移位卡住的诊断：清单、肘部几何 q₄*、接触归类、逐位核对、时序与末段、预测与报表（只用 numpy）
 │   │   ├── handoff_synth.py # 小闭环的合成核对：python -m cerebel.evaluation.handoff_synth --n 24000 --jobs 24
+│   │   ├── batch.py         # 2026-12-26 之后的二代新入口共用的跑批：核提交、分进程、续跑、写完才改名、载入登记的模型
+│   │   ├── memory_design.py # 教一次，留得住：写死的数、三关的清单（设计见 gen2/skill_memory.md）
+│   │   ├── memory_expect.py # 从明说脚本的逐步记录独立推算该跳过哪件、第几步停、为什么停；不导入执行器
+│   │   ├── memory_run.py    # 一个回合的接线：明说脚本（run_episode）、照记忆做（执行器 + 口令），逐步记录 MemoryLog
+│   │   ├── memory_stats.py  # 做对的三条、整簇重抽、逐位比较、预测（只用 numpy）
+│   │   ├── memory_synth.py  # 第一关的合成检查：python -m cerebel.evaluation.memory_synth
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
@@ -83,6 +91,7 @@ cerebel/
 │   ├── gen2_confirm.py      # 二代 V2.1 放稳确认：开发半边复现与演练（rehearse）；打开测试半边的唯一入口（open，核对判据文件后只能跑一次）
 │   ├── gen2_handoff.py      # 二代小闭环：run / verify check、baseline、formal；正式批和噪声诊断默认拒绝运行
 │   ├── gen2_jam.py          # 移位卡住的诊断：list / recorder（核记录器）/ run（原样重现 53 个回合）/ verify（先核再出表）
+│   ├── gen2_memory.py       # 教一次，留得住：gate1 / run、verify script / teach / run old / expect / run、verify memory
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示
@@ -122,6 +131,7 @@ cerebel/
 │   ├── test_handoff_extra.py        # 小闭环补的报表和核对：每一类、每条核对，包括故意改坏一处（合成数据）
 │   ├── test_handoff_scene.py        # 小闭环在真场景上的接线：移位、逐步记录自洽、开关记录器与重跑逐位相同（需要 LIBERO）
 │   ├── test_jam.py                  # 移位卡住的诊断：几何、归类、每条核对（故意改坏一处）、时序与末段、预测、限位行（合成记录与单关节小模型）
+│   ├── test_skill_memory.py         # 教一次，留得住：设计原文不变、第一关、独立推算的边界、逐位比较（故意弄错一处）、评分、拒绝运行
 │   ├── test_demogen.py              # 示教生成 v2：窗口长度、偏移轨迹、事件与过渡窗口、P1 统计；真实数据上的 β 与 P3 计数
 │   ├── test_mix_sampler.py          # G3b 第 1 关：采样器的合成小例（回退不对称、B 关、丢尾跨 epoch、长度与变体数不等；手写键、闭式期望、Bernstein 模拟）
 │   ├── test_config.py               # config.ROOT：默认是项目根目录，CEREBEL_ROOT 可以覆盖
