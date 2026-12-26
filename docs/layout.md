@@ -19,6 +19,7 @@ cerebel/
 │   │   ├── cards.py         # 技能卡片：存、读、核、引用、念出来（教一次，留得住；不从 __init__ 导出）
 │   │   ├── skills.py        # 执行器 SkillMiddle（包在 Cerebel 外面）与兼容循环 run_skill_episode（不从 __init__ 导出）
 │   │   ├── pickwait.py      # 拿起、停住、等着，再接着做：HoldMiddle（Cerebel 的子类）、SlotMiddle（照带空位的卡片做）、LiftOff（放完先抬手的配置，默认不用）；不从 __init__ 导出
+│   │   ├── pause.py         # 停、继续、换、取消：套在执行器外面的一层 Pausable，默认不装，现在没有入口用它；不从 __init__ 导出（设计见 gen2/stop_go.md）
 │   │   ├── stall.py         # StallDetector 与停滞检测的默认参数
 │   │   ├── reposition.py    # Repositioner：移到起始区域的固定末端增量动作（EefDelta，米 / 弧度）
 │   │   └── loop.py          # run_episode：上层、中间层、控制适配层、环境的同步循环；循环持有环境最新返回的状态
@@ -96,6 +97,10 @@ cerebel/
 │   │   ├── pause_stats.py   # 记录的自洽、四支互相核对、停住的命令从 State 重算、每个回合一行、配对差、判据、预测（只用 numpy，不导入中间层）
 │   │   ├── pause_report.py  # 各张表和按设计怎么读（只用 numpy）
 │   │   ├── pause_synth.py   # 合成检查、假批次：python -m cerebel.evaluation.pause_synth
+│   │   ├── stopgo_design.py # 停、继续、换、取消 · 甲的核对清单：「教一次」25、套了不喊停 30、F 的停后重算 110（设计见 gen2/stop_go.md）
+│   │   ├── stopgo_stats.py  # 新旧记录逐位比，和故意改坏一处（只用 numpy）
+│   │   ├── stopgo.py        # 接线：run_pickwait、run_pause 外面套上 Pausable，照抄那两个函数，不改它们
+│   │   ├── stopgo_synth.py  # 合成检查：四种执行器每一步都停一次，手的四种状态，撞上谁先谁后，每种规矩故意弄错一次：python -m cerebel.evaluation.stopgo_synth
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
@@ -131,6 +136,7 @@ cerebel/
 │   ├── gen2_adopt.py        # 把“放完先抬手”写进流程的核对：synth / teach / run / verify；有一条不过就停；--out 换输出目录，改过中间层以后重做同一套核对用
 │   ├── gen2_refuse.py       # 听不懂的话不动手上的活：synth / run、verify memory（「教一次」抽过的 25 回合，与旧记录逐位比）；流程那 105 回合用 gen2_adopt.py --out
 │   ├── gen2_pause.py        # 随时停、随时续的主实验：synth / run、verify old / run a / stops / run bcd / verify main；前一步没过、之后改过代码、四支不在同一个提交上都拒绝
+│   ├── gen2_stopgo.py       # 停、继续、换、取消 · 甲的核对：synth / verify flow / run、verify memory、wrap、same；只核一致，不报成功率；没有乙的入口
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示
@@ -179,6 +185,7 @@ cerebel/
 │   ├── test_edge.py                 # 「拿起、停住」的两处边角：合成检查、改之前的代码都查得出、锁住的核对（故意弄错一处）、关着时不会锁
 │   ├── test_refuse.py               # 听不懂的话不动手上的活：设计原文不变、合成检查、“每一项都不变”漏不掉、25 回合的比法（故意弄错一处）、拒绝运行
 │   ├── test_pause.py                # 随时停、随时续的主实验：随机表、清单、停点、合成检查（故意弄错一处）、与旧记录的核对、报表在假批次上走完和该停就停、拒绝运行、预测的边界
+│   ├── test_stopgo.py               # 停、继续、换、取消 · 甲：设计原文不变、合成检查（含故意弄错）、每一步都试到了、清单、逐位比查得出每一种不同、拒绝运行、没有装进别处
 │   ├── test_demogen.py              # 示教生成 v2：窗口长度、偏移轨迹、事件与过渡窗口、P1 统计；真实数据上的 β 与 P3 计数
 │   ├── test_mix_sampler.py          # G3b 第 1 关：采样器的合成小例（回退不对称、B 关、丢尾跨 epoch、长度与变体数不等；手写键、闭式期望、Bernstein 模拟）
 │   ├── test_config.py               # config.ROOT：默认是项目根目录，CEREBEL_ROOT 可以覆盖
