@@ -89,6 +89,7 @@ cerebel/
 │   │   ├── adopt_stats.py   # 新旧记录从头到尾逐位比；打开抬手的记录换成 E 的列名，好离线重算（只用 numpy）
 │   │   ├── adopt_synth.py   # 合成检查，对照改之前的代码和 E 的中间层：python -m cerebel.evaluation.adopt_synth
 │   │   ├── edge_synth.py    # 两处边角的合成检查：没退开以后锁住；旧任务的“停满了”不算新任务的进度。同样的检查也用在改之前的代码上：python -m cerebel.evaluation.edge_synth
+│   │   ├── refuse_synth.py  # 听不懂、不能做的话，不动手上的活：两个执行器的合成检查，同一份也用在改之前的代码上：python -m cerebel.evaluation.refuse_synth（设计见 gen2/pause.md 第 12 节）
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
@@ -122,6 +123,7 @@ cerebel/
 │   ├── gen2_cap.py          # 移位封顶：synth / run、verify same、probe、first、formal；前一步没过、首批没选出来、换了提交都拒绝
 │   ├── gen2_retreat.py      # 放完先抬手：synth / run、verify old、main；前一步没过、之后改过代码都拒绝
 │   ├── gen2_adopt.py        # 把“放完先抬手”写进流程的核对：synth / teach / run / verify；有一条不过就停；--out 换输出目录，改过中间层以后重做同一套核对用
+│   ├── gen2_refuse.py       # 听不懂的话不动手上的活：synth / run、verify memory（「教一次」抽过的 25 回合，与旧记录逐位比）；流程那 105 回合用 gen2_adopt.py --out
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示
@@ -168,6 +170,7 @@ cerebel/
 │   ├── test_retreat.py              # 放完先抬手：设计原文不变、清单、合成检查、核对（故意弄错一处）、丢在移位和判据的边界、报表在假批次上走完和该停就停、拒绝运行
 │   ├── test_adopt.py                # 把“放完先抬手”写进流程：清单、默认关、合成检查、逐位比较（故意弄错一处）、核对在假批次上走完和该停就停、拒绝运行
 │   ├── test_edge.py                 # 「拿起、停住」的两处边角：合成检查、改之前的代码都查得出、锁住的核对（故意弄错一处）、关着时不会锁
+│   ├── test_refuse.py               # 听不懂的话不动手上的活：设计原文不变、合成检查、“每一项都不变”漏不掉、25 回合的比法（故意弄错一处）、拒绝运行
 │   ├── test_demogen.py              # 示教生成 v2：窗口长度、偏移轨迹、事件与过渡窗口、P1 统计；真实数据上的 β 与 P3 计数
 │   ├── test_mix_sampler.py          # G3b 第 1 关：采样器的合成小例（回退不对称、B 关、丢尾跨 epoch、长度与变体数不等；手写键、闭式期望、Bernstein 模拟）
 │   ├── test_config.py               # config.ROOT：默认是项目根目录，CEREBEL_ROOT 可以覆盖
