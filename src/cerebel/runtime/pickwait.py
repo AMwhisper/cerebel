@@ -39,6 +39,15 @@ SlotMiddle：收到原子指令或 pick 原样转交；收到技能名，查卡�
     回的拒绝只说被拒的那句，不带正在做的卡片的版本、地方和做完了哪几件（手里有碗时的 hand_full 也一样；正在等空位的照旧）
   内层因为没退开锁住以后，收到什么都交还（not_clear）：先于查卡片，所以不认识的名字也一样，计划和载体都不改
   停满时报的 ready 如果带着 then，说明内层已经自己接上了停的时候排队的那句：手里有计划时只记进日志，不当成"上一件停满了"，也不报给上层
+
+给外面那一层（runtime/pause.py：停、继续、换、取消；设计见 docs/gen2/stop_go.md）留的，不套那一层就没有人用：
+  手的阶段 hand    只在拿起、放的时候数，看实际发给环境的爪子命令（sent 收到的）；只往前走，中间又合又张都不退回
+                     EMPTY   空着：一开始；抬手的最后一步验过够高以后
+                     MAYBE   可能拿着，还没抓到：拿起时第一次发合爪起
+                     CAUGHT  可能拿着，抓到以后：f 那一步起（那一步本身就算）
+                     LOOSE   松过手，还没退开：放的时候第一次发张爪，或者报放好，先到为准。停满、抬到一半过了线都还算；没抬过又去拿，要到再一次发合爪才离开
+  锁 lock          原因和净升高（可以为空）记在锁自己身上。以前只有"没退开"会锁，现在取消、停着时没拿稳也用这一把；再交还时报的就是锁的原因
+  where 在哪个阶段；work 做完的、没做的；can 会不会做；place_of 是不是"放到哪儿"那几句；put 换到那儿；cancel 取消；lose 停着时没拿稳；relift 抬手重新给步数
 """
 from dataclasses import dataclass
 
@@ -53,6 +62,8 @@ LIFT, LIFT_MIN, GRIP_MIN, WINDOW = 0.03, 0.015, 0.002, 10           # 触发的�
 REST, SEED_STEP = 60, 1_000_000
 LIMITS = {"pick": 300, "place": 240, "other": 300}                  # 每种动作最多几步
 CLOSE, OPEN = 1.0, -1.0
+EMPTY, MAYBE, CAUGHT, LOOSE = "empty", "maybe", "caught", "loose"    # 手的阶段（见模块开头）
+ACT, MOVE, WAIT, RESTING, LIFTING, NONE = "act", "reposition", "wait", "rest", "lift", "none"      # 在哪个阶段：照策略做、移位、拿起后停着等、放好以后停满、放完抬手、没有活
 
 
 def limited(v, most):
@@ -95,6 +106,7 @@ class HoldMiddle(Cerebel):
         self.last_done = self.lifting = None                        # 刚报完成、下一句还没开始的那句；放完先抬手：正在抬时已经走了几步
         self.lifts = []                                             # 每次抬的起点那步、当时的手心高度、净升高（米）
         self.locked = False                                         # 没退开交还过：这一轮不再动
+        self.hand, self.lock = EMPTY, None                          # 手的阶段；锁的原因和净升高 {"why", "rise"}
 
     @property
     def idle(self):
@@ -108,6 +120,10 @@ class HoldMiddle(Cerebel):
     def sent(self, cmd):
         """这一步实际发给环境的命令（适配之后）。"""
         self.cmd = np.array(cmd, dtype=np.float64)
+        if self.picking and self.cmd[-1] > 0:
+            self.hand = MAYBE
+        elif self.hold is None and self.text in self.places and self.cmd[-1] < 0:
+            self.hand = LOOSE
 
     # ---------------- 下达 ----------------
     def set_instruction(self, text, mode="new"):
@@ -115,7 +131,7 @@ class HoldMiddle(Cerebel):
         if mode != "new":
             raise ValueError(f"只能以 new 下达，收到 {mode}")
         if self.locked:
-            self._report = self._event("handback", why="not_clear", rise=self.lifts[-1]["rise"], dropped=text)
+            self._report = self._event("handback", **self.lock, dropped=text)
         elif self.rest or self.lifting is not None:
             self.pending = text                                     # 还没停满、还没抬完：到那一步再开始
         elif self.waiting and not (self.held and len(self.ok) >= WINDOW and all(self.ok[-WINDOW:])):
@@ -172,6 +188,7 @@ class HoldMiddle(Cerebel):
         if self.picking:
             if self.cmd[-1] > 0 and float(state["obj_pos"][self.i_obj][2]) - self.z0 > LIFT:
                 self.f, self.picking, self.waiting = self.step, False, True
+                self.hand = CAUGHT
                 self._stop(CLOSE)
                 return None
             if ev is not None and ev.kind == "timeout":
@@ -185,6 +202,8 @@ class HoldMiddle(Cerebel):
             self._stop(OPEN)
             self.held, self.rest = False, self.rest_steps if self.text in self.places else 0
             self.last_done = self.text
+            if self.text in self.places:
+                self.hand = LOOSE                                   # 一条张爪都没发过也算：停住的命令这时还没有发出去
         return ev
 
     def _waited(self, state):
@@ -220,9 +239,10 @@ class HoldMiddle(Cerebel):
         nxt, self.pending = self.pending, None
         x["rise"] = float(self.state["eef_pos"][2]) - x["z"]
         if x["rise"] < self.lift_off.least:
-            self.locked = True
+            self.locked, self.lock = True, {"why": "not_clear", "rise": x["rise"]}
             self._stop(OPEN)
             return self._event("handback", why="not_clear", rise=x["rise"], **({} if nxt is None else {"dropped": nxt}))
+        self.hand = EMPTY
         if nxt is not None:
             self._begin(nxt)
             return None
@@ -232,6 +252,47 @@ class HoldMiddle(Cerebel):
 
     def _event(self, kind, **info):
         return Event(kind, self.text, self.step, self.instr_step, 0, info)
+
+    # ---------------- 给停、继续、换、取消那一层用的（runtime/pause.py） ----------------
+    def where(self):
+        """正在做哪句、在哪个阶段。"""
+        k = NONE if self.idle else WAIT if self.waiting else RESTING if self.rest else LIFTING if self.lifting is not None else NONE if self.hold is not None else MOVE if self.repositioning else ACT
+        return {"doing": None if k == NONE else self.text, "phase": k, "skill": None}
+
+    def work(self):
+        """手上的活（含排队的）里做完的、没做的。抬的途中排了别的，原来那句就不做了，不算在手上。"""
+        k, queued = self.where()["phase"], [] if self.pending is None else [self.pending]
+        done = k == RESTING or k == WAIT and self.held
+        return {"finished": [self.text] if done else [], "undone": queued if done or queued else [] if k == NONE else [self.text]}
+
+    def place_of(self, text):
+        """是"放到哪儿"那几句的话 → 那句指令；不是 → None。"""
+        return text if text in self.places else None
+
+    def put(self, text):
+        """手里有碗时改放到 text（已经查过是"放到哪儿"、也拿稳了）。"""
+        self.set_instruction(text)
+
+    def relift(self):
+        """抬手停过再继续：目标还是原来那个高度，步数从 0 重数；净升高仍从原起点算，不另记一次。"""
+        self.lifting = 0
+
+    def cancel(self):
+        """手上的活和排队的都不要了，停在此刻。手的阶段、手里有没有碗（held）、起始高度（z0）、锁都留着：不然下一句会查起始区域，先张爪移位。"""
+        self.picking = self.waiting = self.repositioning = False
+        self.rest, self.pending, self.lifting, self._report = 0, None, None, None
+        self._stop(CLOSE if self.hand in (MAYBE, CAUGHT) else OPEN)
+
+    def lock_up(self, why):
+        """锁住这一轮，新一轮 reset 才解开。已经锁着的，原因不改。"""
+        if not self.locked:
+            self.locked, self.lock = True, {"why": why, "rise": None}
+
+    def lose(self):
+        """停着的时候没拿稳：这件活作废，停在原地，锁住。→ 交还的那件事。"""
+        self.cancel()
+        self.lock_up("unsure")
+        return self._unsure("paused")
 
 
 class SlotMiddle:
@@ -259,6 +320,7 @@ class SlotMiddle:
     def _clear(self):
         self.plan, self.name, self.i, self.asking, self.place, self.finished = None, None, 0, False, None, []
         self.back = None                                            # 这张卡片整件交还时报的那件事
+        self.offered = {}                                           # 取消掉的那张卡片里能选的地方：手里还有碗时，照样可以只说地方
 
     def take_report(self):
         r, self._report = self._report, None
@@ -379,6 +441,54 @@ class SlotMiddle:
         r = self._say("handback", **ev.info)
         self.plan, self.asking, self.back = None, False, r
         return r
+
+    # ---------------- 给停、继续、换、取消那一层用的（runtime/pause.py） ----------------
+    def where(self):
+        return {**self.inner.where(), "skill": self.name if self.plan is not None else None}
+
+    def work(self):
+        """照卡片做的：拿起、放到哪儿（还没答的写问的那句）、放好之后的几件，依次。直接说的指令看内层。"""
+        if self.plan is None:
+            return self.inner.work()
+        done = [self.inner.pick, *self.finished] if self.asking or self.place is not None else []
+        seq = [self.inner.pick, self.plan.question if self.place is None else self.plan.options[self.place], *self.plan.then]
+        before = self.inner.work()["finished"] if self.inner.pending is not None else []      # 停着时排的新卡片：手上还有刚放好、没停满的那件
+        return {"finished": before + done, "undone": seq[len(done):]}
+
+    def can(self, text):
+        """→ None = 会做；不会做 → CardError。"""
+        if text in self.atoms or text == self.inner.pick:
+            return None
+        try:
+            self.store.resolve_slots(text, self.atoms)
+        except CardError as e:
+            return e
+
+    def place_of(self, text):
+        """整句指令，或者卡片里问的那几个地方。"""
+        return self.inner.place_of(text) or (self.offered if self.plan is None else self.plan.options).get(text)
+
+    def put(self, text):
+        """说的是这张卡片里的地方：卡片接着做，从放那一步重来。说的是整句，或者卡片已经取消：只做这一句。"""
+        do = self.place_of(text)
+        if self.plan is not None and text in self.plan.options:
+            self.asking, self.place, self.i, self.finished = False, text, 0, []
+            self._log("answer", place=text, do=do)
+        else:
+            self._clear()
+        self._issue(do)
+
+    def cancel(self):
+        offered = self.offered if self.plan is None else self.plan.options
+        self._log("cancelled", **self.work())
+        self.inner.cancel()
+        self._clear()
+        self.offered = offered
+
+    def lose(self):
+        ev = self.inner.lose()
+        self._log(ev.kind, which=ev.instruction, instr_step=ev.instr_step, info=ev.info)
+        return ev if self.plan is None else self._handback(ev)
 
     def _log(self, what, **kw):
         self.log.append({"step": self.step, "what": what, **kw})

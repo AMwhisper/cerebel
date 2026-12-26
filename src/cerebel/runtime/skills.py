@@ -24,9 +24,9 @@
 """
 from dataclasses import asdict
 
-from cerebel.protocols import Event
+from cerebel.protocols import STOP_KINDS, Event
 from cerebel.runtime.cards import ACHIEVE, ANY, ASK, REDO, CardError
-from cerebel.runtime.loop import TICK_EVERY
+from cerebel.runtime.loop import TICK_EVERY, forward, leftover, told
 
 LOST_HOLD = 10                                                      # 盯着的那件连续几步不成立算丢了
 
@@ -167,6 +167,35 @@ class SkillMiddle:
                 return None
         return self._end("handback", why="timeout", which=[s.do], hand={None: "未知", True: "空了并且离开了", False: "没有离开"}[hand])
 
+    # ---------------- 给停、继续、换、取消那一层用的（runtime/pause.py） ----------------
+    def where(self):
+        """正在做哪句、在哪个阶段。直接下的指令报完成、超时以后，手上就没有活了。"""
+        busy = not self.idle and (self.plan is not None or self.direct)
+        return {"doing": self.inner.instruction if busy else None, "phase": "none" if not busy else "reposition" if self.inner.repositioning else "act", "skill": self.name if busy and self.plan is not None else None}
+
+    def work(self):
+        """手上的活里做完的、没做的；照卡片做的另报跳过的。"""
+        if self.where()["phase"] == "none":
+            return {"finished": [], "undone": []}
+        if self.plan is None:
+            return {"finished": [], "undone": [self.inner.instruction]}
+        return {"finished": list(self.finished), "undone": [self.plan.steps[i].do for i in self.todo], "skipped": list(self.skipped)}
+
+    def can(self, text):
+        """→ None = 会做；不会做 → CardError。"""
+        if text in self.atoms:
+            return None
+        try:
+            self.store.resolve(text, self.atoms)
+        except CardError as e:
+            return e
+
+    def cancel(self):
+        """手上的活都不要了，空着。报过完成的（reported）留着。"""
+        self._log("cancelled", **self.work())
+        self.idle, self.direct, self._report = True, False, None
+        self._clear()
+
     def _log(self, what, **kw):
         self.log.append({"step": self.step, "what": what, **kw})
 
@@ -189,7 +218,8 @@ class SkillMiddle:
 
 def run_skill_episode(planner, mid, task, state, seed, env_step, *, adapter, tick_every=TICK_EVERY, max_total_steps=None, on_step=None):
     """与 runtime.loop.run_episode 相同的循环，只多两件事：下达当时就有结果的（不认识、都已经做好）立刻交给上层，不先走一步；
-    执行器空着而上层又没有下达新的，就以 "idle" 结束。只发原子指令时，与 run_episode 逐步相同（tests/test_skill_memory.py 核对）。"""
+    执行器空着而上层又没有下达新的，就以 "idle" 结束。只发原子指令时，与 run_episode 逐步相同（tests/test_skill_memory.py 核对）。
+    停、继续、换、取消，和 run_episode 一样转给 Pausable。"""
     mid.reset(state, seed)
     events, commands, finish = [], [], None
 
@@ -202,7 +232,10 @@ def run_skill_episode(planner, mid, task, state, seed, env_step, *, adapter, tic
             if cmd.kind == "finish":
                 finish = cmd.reason
                 return
-            mid.set_instruction(cmd.instruction, mode=cmd.mode)
+            if cmd.kind in STOP_KINDS:
+                forward(mid, cmd)
+            else:
+                mid.set_instruction(cmd.instruction, mode=cmd.mode)
             ev = mid.take_report()
             if ev is None:
                 return
@@ -219,10 +252,12 @@ def run_skill_episode(planner, mid, task, state, seed, env_step, *, adapter, tic
         state = env_step(adapter(mid.act(), state))
         ev = mid.observe(state)
         issued = []
-        if ev is not None:
-            events.append(ev)
-            issued.append(planner.on_event(ev))
+        for e in told(mid, ev):
+            events.append(e)
+            issued.append(planner.on_event(e))
             apply(issued[-1], issued)
+            if finish is not None:
+                break
         if finish is None and tick_every and mid.step % tick_every == 0:
             issued.append(planner.on_tick(mid.step))
             apply(issued[-1], issued)
@@ -230,6 +265,7 @@ def run_skill_episode(planner, mid, task, state, seed, env_step, *, adapter, tic
             on_step(ev, [c for c in issued if c.kind != "continue"])
         if finish is None and max_total_steps is not None and mid.step >= max_total_steps:
             finish = "max_total_steps"
+    events += leftover(mid)
     return {"events": [asdict(e) for e in events], "commands": commands, "finish": finish, "steps": mid.step}
 
 

@@ -81,8 +81,12 @@ def changed(a, b):
     return sorted(k for k in set(a) | set(b) if k not in a or k not in b or a[k] != b[k])
 
 
+LATER = {"执行器.offered", "中间层.hand", "中间层.lock"}              # 2026-12-26 以后加的（停、继续、换、取消用，见 runtime/pickwait.py）：改之前的代码没有，不比
+
+
 def same_ids(a, b):
     """两次运行的每一项相同；只认对象身份的项（策略、函数）两次本来就不是同一个，不比。"""
+    a, b = ({k: v for k, v in x.items() if k in y or k not in LATER} for x, y in ((a, b), (b, a)))
     big = lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 10 ** 9
     return set(a) == set(b) and not [k for k in a if a[k] != b[k] and not (big(a[k]) and big(b[k]))]
 

@@ -111,6 +111,7 @@ MotionCommand = PolicyAction | EefDelta | EefTarget
 class Event:
     """中间层 → 上层。"""
     kind: str              # "done"：完成谓词成立；"stalled"：停滞；"timeout"：超过步数上限；"reposition"：移到起始区域完成
+                           # 套了 runtime/pause.py 才有："paused" 停下了；"unpaused" 接着做了，或者换过去了；"cancelled" 取消了。带什么见那个模块
     instruction: str       # 当前指令
     step: int              # 回合总步数（事件发生在第几步之后）
     instr_step: int        # 这条指令已执行的步数（含重新下达、被打断前的步数）
@@ -122,6 +123,8 @@ class Event:
 class Command:
     """上层 → 中间层。"""
     kind: str              # "instruct"：执行 instruction；"continue"：不采取行动；"finish"：结束回合
+                           # 套了 runtime/pause.py 才能用（没套就报错）："pause" 停；"unpause" 继续；"switch" 换成 instruction；"cancel" 取消。
+                           # 不要和这两个混："continue" 是不采取行动，mode 的 "resume" 是回到被打断的指令，都不是"继续"
     instruction: str = None
     mode: str = "new"      # instruct 的方式：new 新指令（步数从 0 计）/ retry 重新下达当前指令（清空动作队列、重新采样）
                            #               / resume 回到被插入指令打断的指令（步数接着被打断前的计数）
@@ -129,6 +132,7 @@ class Command:
 
 
 CONTINUE = Command("continue")
+STOP_KINDS = ("pause", "unpause", "switch", "cancel")
 
 
 @dataclass
