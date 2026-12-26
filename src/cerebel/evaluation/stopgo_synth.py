@@ -107,7 +107,9 @@ def script(up=None, wide=None, grip=None, preds=None, z0=0.9, opens=OPEN_AT):
 
 @cache
 def cards(root):
-    return es.teach(Path(root))
+    """教过的口令和卡片在哪。只教一次，由 items() 在开进程之前教好，别的进程只读：几个进程同时写同一张卡片会互相踩。"""
+    up, store = Path(root) / "upper.json", Path(root) / "cards"
+    return (up, store) if up.exists() else es.teach(Path(root))
 
 
 def shot(m):

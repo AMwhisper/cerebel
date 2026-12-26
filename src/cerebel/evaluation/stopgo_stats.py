@@ -183,7 +183,7 @@ def swap_check(new, old, t, noise):
     if card and go:
         x = m["events"][-1]["info"] or {}
         ok(6, [w for _, w in m["issued"]][:3] == ["拿起碗", was, want] and m["issued"][2][0] == E and x.get("place") == said and x.get("finished") == ([want] if D else []) + (["turn on the stove"] if facts["S"] else []) and m["memory_same"], f"卡片接着做：{m['issued']}，{x}")
-    return {"bad": bad, "P": P, "steps": T, "went": due, "firm": sum(grip[-WINDOW:]), "placed": D, "stay": bool(new[f"pred{t['to']}"][-1]), "lifted": bool(m["lifts"]), "moved": facts["R"], "lit": facts["S"], "finish": m["finish"], "opened": int(next((s for s in range(E + 1, end + 1) if cmd[s - 1, 6] < 0), 0) - E) if go else None}
+    return {"bad": bad, "P": P, "steps": T, "went": due, "firm": sum(grip[-WINDOW:]), "placed": D, "stay": bool(new[f"pred{t['to']}"][-1]), "lifted": bool(m["lifts"]), "moved": facts["R"], "lit": facts["S"], "finish": m["finish"], "opened": next((s - E for s in range(E + 1, end + 1) if cmd[s - 1, 6] < 0), None) if go else None}
 
 
 def spoiled(rec, g, batch):

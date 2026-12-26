@@ -506,14 +506,14 @@ class OldLog(base.SynLog):
         self._put(lift=np.int8(now["lift"]))
 
 
-def swap_pair(root, card, k, ep, up=None, never=()):
-    """→ (换过的记录, 没换的记录, 清单里的一项)。"""
+def swap_pair(root, card, k, ep, up=None, never=(), opens=160):
+    """→ (换过的记录, 没换的记录, 清单里的一项)。opens：第几步起张爪。"""
     from cerebel.evaluation.pickwait_flow import FLOW
     t = dict(base.task_of(card=card, target=k, then=[pd.STOVE]), episode=ep, seed=97000 + ep, tail=20, card=card, to=NEXT[NEXT[k]] if ep % 2 else NEXT[k], at=SWAP_AT, hold=SWAP_HOLD)
     out = []
     for cut in (True, False):
         preds = {y: base.late(NEVER if y in never else 150 + y) for y in SOURCES} | {8: base.late(NEVER if 8 in never else 330)}
-        w = base.World(base.Script(up=up, grip=lambda t: 1.0 if 15 <= t < 160 else -1.0, preds=preds))
+        w = base.World(base.Script(up=up, grip=lambda t: 1.0 if 15 <= t < opens else -1.0, preds=preds))
         kit, task = base.kit_of(w), {y: v for y, v in t.items() if cut or y != "to"}
         kit.regions = {**kit.regions, FIRE: rs.far(1.1)}
         log, memory = (SynLog if cut else OldLog)(w), (Path(root) / "upper.json", Path(root) / "cards") if card else None
@@ -526,7 +526,7 @@ def noise(seed):
     return es.fresh(seed)
 
 
-BRANCHES = {"做成": ({}, "unpaused"), "最后 10 步里有一步不稳": ({"up": lambda t: 0.05 if t >= 20 and t != 125 else 0.0}, "refused"), "停着时掉了": ({"up": lambda t: 0.05 if 20 <= t < 113 else 0.0}, "handback"), "新去向没放成": ({"never": (1, 5, 9)}, "unpaused"), "炉子没开成": ({"never": (8,)}, "unpaused")}
+BRANCHES = {"做成": ({}, "unpaused"), "最后 10 步里有一步不稳": ({"up": lambda t: 0.05 if t >= 20 and t != 125 else 0.0}, "refused"), "停着时掉了": ({"up": lambda t: 0.05 if 20 <= t < 113 else 0.0}, "handback"), "新去向没放成": ({"never": (1, 5, 9)}, "unpaused"), "炉子没开成": ({"never": (8,)}, "unpaused"), "没张过爪就报放好": ({"opens": NEVER}, "unpaused")}
 
 
 def swapping(root, few=True):
@@ -540,7 +540,7 @@ def swapping(root, few=True):
         for name, (kw, went) in BRANCHES.items():
             new, old, t = swap_pair(root, card, 5, 1, **kw)
             r = st.swap_check(new, old, t, noise)
-            ok(not r["bad"] and r["went"] == went and bool(r["placed"]) == (went == "unpaused" and "没放成" not in name) and bool(r["lit"]) == (name == "做成"), f"照卡片 {card}，{name}：{r}")
+            ok(not r["bad"] and r["went"] == went and bool(r["placed"]) == (went == "unpaused" and "没放成" not in name) and bool(r["lit"]) == (name in ("做成", "没张过爪就报放好")) and r["opened"] == (30 if went == "unpaused" and "没张过" not in name else None), f"照卡片 {card}，{name}：{r}")
         new, old, t = swap_pair(root, card, 9, 0)
         for name, i, f in spoil_swaps(new, t):
             rec = {y: v.copy() if isinstance(v, np.ndarray) else syn.json.loads(syn.json.dumps(v)) for y, v in new.items()}
@@ -834,7 +834,7 @@ SAY = {"重复取消": "拿着碗取消以后第 1～9 步，每一步再取消�
        "手的状态，随机": "600 个随机剧本，每一步都和照规矩另写的一份推算相同，五种状态都走到",
        "别的线程": "一条线程连说 4,000 句，另一条同时只问、同时又问又取，各一遍：不报错，不丢，不重，次序不乱；策略正在算的时候按得进去，那一步照发、下一步停住，几句一起来取消优先；两个真的运行循环，另一条线程随时按停、按继续各 12 次再取消，每次都报到，停收下以后没有新动作越过去",
        "连说两次换": "先后两步、同一步、夹着继续、三次；后一句换不成不退回前一句；后来又停、又取消；没停时同一步说两句",
-       "换的接线和核法": "假场景里走一遍真的接线：两种说法、三个去向、奇偶编号都对；拒绝、停着时掉了、新去向没放成、炉子没开成四条分支都走到、都核得对；记录故意改坏 21 处，每处都由该查它的那一样查出"}
+       "换的接线和核法": "假场景里走一遍真的接线：两种说法、三个去向、奇偶编号都对；拒绝、停着时掉了、新去向没放成、炉子没开成、没张过爪就报放好五条分支都走到、都核得对；记录故意改坏 21 处，每处都由该查它的那一样查出"}
 
 
 def items(tmp, jobs=None):
