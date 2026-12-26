@@ -21,5 +21,7 @@
     batch.py        2026-12-26 之后的二代新入口共用的跑批：核提交、分进程、续跑、写完才改名、载入登记的模型
     memory_design.py / memory_expect.py / memory_run.py / memory_stats.py / memory_synth.py
                     教一次，留得住：写死的数与清单、独立推算停点（不导入执行器）、一个回合的接线、评分与逐位比较、第一关的合成检查（设计见 docs/gen2/skill_memory.md）
+    redirect_design.py / redirect.py / redirect_stats.py / redirect_synth.py
+                    提起碗后换去向：写死的数与清单、触发 / 手写保持 / 换句的子类和逐步记录、离线评分与统计、合成边界例子（设计见 docs/gen2/redirect.md）
 评估层可以依赖训练数据和环境的对象表；中间层和上层不依赖它。
 """
