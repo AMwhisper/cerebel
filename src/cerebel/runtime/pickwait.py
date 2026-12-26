@@ -35,6 +35,8 @@ SlotMiddle：收到原子指令或 pick 原样转交；收到技能名，查卡�
     不认识的地方      → 再问一次（ask，why = not_in_list），不动
   放好 → 停满 → 自己接下一件，不再问上层。最后一件报完成 → done；任何一件交还 → 整件交还
   没有在等空位、但手里有碗时收到技能名，同样 refused（hand_full）
+  收到做不了的技能名（不认识、卡片坏了、版本不对、缺要用的指令）→ refused。先查，查得过才换：手上有活时，计划、名字、载体、排队的那句、内层的一切都不动，接着做；
+    回的拒绝只说被拒的那句，不带正在做的卡片的版本、地方和做完了哪几件（手里有碗时的 hand_full 也一样；正在等空位的照旧）
   内层因为没退开锁住以后，收到什么都交还（not_clear）：先于查卡片，所以不认识的名字也一样，计划和载体都不改
   停满时报的 ready 如果带着 then，说明内层已经自己接上了停的时候排队的那句：手里有计划时只记进日志，不当成"上一件停满了"，也不报给上层
 """
@@ -282,17 +284,19 @@ class SlotMiddle:
             self._clear()
             self._issue(text)
         elif self.inner.held or self.inner.waiting:
-            self._report = self._full(text)
+            self._report = self._refuse(text, "hand_full", self._put_down(text)) if self._busy() else self._full(text)
         else:
             if mode != "new":
                 raise ValueError(f"技能只能以 new 下达，收到 {mode}")
-            self._clear()
-            self.name = text
             try:
-                plan = self.store.resolve_slots(text, self.atoms)
+                plan = self.store.resolve_slots(text, self.atoms)   # 先查，查得过才换
             except CardError as e:
-                self._report = self._say("refused", why=e.kind, text=e.text)
+                if not self._busy():
+                    self._clear()
+                    self.name = text
+                self._report = self._refuse(text, e.kind, e.text)
                 return
+            self._clear()
             self.plan, self.name, self.inner.carrier = plan, plan.name, plan.carrier
             self._log("accept", skill=plan.name, version=plan.version, cards=plan.cards)
             self._issue(self.inner.pick)
@@ -313,8 +317,23 @@ class SlotMiddle:
             return e.kind != "unknown_skill"
         return True
 
+    def _busy(self):
+        """手上有没有活：照着卡片做，或者内层在做、停着等、停着还没停满、抬着手。只是停在那里不算。"""
+        m = self.inner
+        return self.plan is not None or not m.idle and (m.hold is None or m.waiting or m.rest > 0 or m.lifting is not None)
+
+    def _refuse(self, text, why, words):
+        """只说被拒的那句，什么都不改。"""
+        info = {"why": why, "text": words, "place": None, "finished": [], "version": None}
+        self._log("refused", **info)
+        return Event("refused", text, self.step, 0, 0, info)
+
+    @staticmethod
+    def _put_down(text):
+        return f"手里有碗，先放下再说“{text}”"
+
     def _full(self, text):
-        return self._say("refused", name=self.name or text, why="hand_full", text=f"手里有碗，先放下再说“{text}”")
+        return self._say("refused", name=self.name or text, why="hand_full", text=self._put_down(text))
 
     def _answer(self, text):
         do = self.plan.options.get(text)

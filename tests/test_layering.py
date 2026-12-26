@@ -30,7 +30,7 @@
   cerebel.evaluation.pickwait_design / pickwait_stats / pickwait_report  拿起、停住、等我说放哪儿：只用 numpy 与标准库，离线推算不载入中间层和上层；pickwait / pickwait_synth  同 handoff
   cerebel.evaluation.cap_design / cap_stats  移位时给"保持朝向"的力气封顶：只用 numpy 与标准库，重算移位不载入移位器；cap / cap_synth  同 handoff
   cerebel.evaluation.retreat_design / retreat_stats / retreat_report  放完先抬手，再移位：只用 numpy 与标准库，离线重算不载入中间层和移位器；retreat / retreat_synth  同 handoff
-  cerebel.evaluation.adopt_design / adopt_stats  把"放完先抬手"写进流程的核对：只用 numpy 与标准库；pickwait_flow（现在采用的流程配置）/ adopt_synth / edge_synth  同 handoff
+  cerebel.evaluation.adopt_design / adopt_stats  把"放完先抬手"写进流程的核对：只用 numpy 与标准库；pickwait_flow（现在采用的流程配置）/ adopt_synth / edge_synth / refuse_synth  同 handoff
   cerebel.envs.libero.substeps / steplog  子步接触记录器、逐步记录器：不载入 LIBERO、torch、训练数据
   cerebel.demogen.design / stats / labels / pause  示教生成的冻结设计、P1 统计、标签、P4b 的暂停式推进：只用 numpy；demogen.replay 导入时不载入 LIBERO
   cerebel.demogen.exposure / sampler  理论期望暴露、G3b 的抽签规则：只用 numpy；cerebel.data.demogen_mix 同 data.libero_goal；policies.schedule 不依赖数据
@@ -109,6 +109,7 @@ RULES = {
     "cerebel.evaluation.adopt_stats": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),
     "cerebel.evaluation.adopt_synth": SIM + ("h5py", "rclpy", "cerebel.data"),
     "cerebel.evaluation.edge_synth": SIM + ("h5py", "rclpy", "cerebel.data"),
+    "cerebel.evaluation.refuse_synth": SIM + ("h5py", "rclpy", "cerebel.data"),
     "cerebel.evaluation.batch": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),
     # 子步记录器只读 sim.data（由场景传入），自己不载入 LIBERO；示教生成的设计与统计只用 numpy
     "cerebel.envs.libero.substeps": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),

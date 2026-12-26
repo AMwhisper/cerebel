@@ -79,8 +79,9 @@ def locks(code, mem):
         out[f"{way}：连说三次"] = run([(STOPPED + 5, pd.STOVE), (STOPPED + 6, pd.PICK), (STOPPED + 40, PLATE)], more=lambda x: kept(x) + ([] if x.inner.hold is not None and np.array_equal(x.inner.hold[0], x.p[STOPPED]) else ["停住的目标变了"]))
         out[f"{way}：抬的途中排了放盘子，之后再说拿起碗"] = run([(STOPPED + 5, pd.PICK)], PLATE, who=(pd.STOVE,))
         if first:                                                   # 抬的途中换了卡片：交还的是新的那张，它的"拿起碗"没有做；说不认识的名字，当场就说不认识，没有排队
+            # 2026-12-26 改过：不认识的那条原来断言"交还的只是打开炉子那句"，因为当时说一句不认识的会把计划丢掉。现在拒绝不动手上的计划（docs/gen2/pause.md 第 12 节），所以照旧带着原来那张卡片
             out[f"{way}：抬的途中排了另一个技能名，之后再说原来的"] = run([(STOPPED + 5, WITH)], pd.PICK, who=(WITHOUT, None, [], 1), said=WITHOUT)
-            out[f"{way}：抬的途中说了不认识的名字，之后再说一遍"] = run([(STOPPED + 5, "冰箱")], who=(pd.STOVE,), said="冰箱")
+            out[f"{way}：抬的途中说了不认识的名字，之后再说一遍"] = run([(STOPPED + 5, "冰箱")], said="冰箱")
     x = Drive({**BASIC, STOPPED + 5: "冰箱", STOPPED + 6: WITH}, lid=LOW_LID, slot=mem, code=code, until=300)
     out["照卡片的执行器，直接说原子指令时锁住：不认识的名字、技能名"] = lock_faults(x, [(STOPPED + 5, "冰箱"), (STOPPED + 6, WITH)]) + ([] if x.mid.plan is None and x.mid.name is None else ["查了卡片"])
     return out

@@ -6,7 +6,8 @@
 现有中间层的判断一条都不改：完成（谓词连续几步）、超时、移位、停滞都由它自己报，执行器只决定下一件下达什么、什么时候停。
 
 收到技能名的那一步
-  卡片查不到、版本对不上、缺要用的技能、绕圈引用、内容不对 → 报 refused，不发动作
+  卡片查不到、版本对不上、缺要用的技能、绕圈引用、内容不对 → 报 refused，不发动作。先查，查得过才换：手上有活时（在照卡片做，或者直接下的原子指令还没报完成、超时），
+    计划、排队的、盯着的、计时、idle、随机流都不动，接着做；回的拒绝只说被拒的那句。手上没活的，报过之后空着
   "使它成立"的：这一回合里报过完成、此刻谓词也为真 → 跳过，从下一步起就盯着它。只有此刻为真、没报过完成的，不算，照做
   "这次要做一遍"的：照做。它的完成要有这次下达以后的证据：从下达那一刻起，谓词至少有一次是假的，在那之后的连续成立才算
   都已经做好 → 当步再查一遍，直接报完成，不发动作
@@ -51,6 +52,7 @@ class SkillMiddle:
         self.reported = set()                                       # 这一回合里报过完成的原子指令
         self.log, self.issued = [], []                              # 每个决定；下给中间层的原子指令 [步, 指令, 方式]
         self.idle, self._report, self.state = True, None, state
+        self.direct = False                                         # 上层直接下的原子指令，还没报完成或超时
         self._clear()
 
     def _clear(self):
@@ -58,20 +60,22 @@ class SkillMiddle:
         self.todo, self.watch, self.late = [], {}, set()
 
     def set_instruction(self, text, mode="new"):
-        self._clear()
-        self.idle, self._report = False, None
         if text in self.atoms:
+            self._clear()
+            self.idle, self._report, self.direct = False, None, True
             self._issue(text, mode)
             return
-        self.t0, self.name = self.step, text
-        self.skipped, self.finished = [], []
         if mode != "new":
             raise ValueError(f"技能只能以 new 下达，收到 {mode}")
         try:
-            plan = self.store.resolve(text, self.atoms)
+            plan = self.store.resolve(text, self.atoms)             # 先查，查得过才换
         except CardError as e:
-            self._report = self._end("refused", why=e.kind, text=e.text)
+            self._report = self._refuse(text, e)
             return
+        self._clear()
+        self.idle, self._report, self.direct = False, None, False
+        self.t0, self.name = self.step, text
+        self.skipped, self.finished = [], []
         self.plan = plan
         self._log("accept", skill=plan.name, version=plan.version, cards=plan.cards, order=plan.order)
         for i, s in enumerate(plan.steps):
@@ -104,6 +108,7 @@ class SkillMiddle:
         if ev is not None and ev.kind == "done":
             self.reported.add(ev.instruction)
         if self.plan is None:
+            self.direct = self.direct and (ev is None or ev.kind not in ("done", "timeout"))
             return ev                                               # 原子指令：原样交给上层
         for i in self.watch:
             self.watch[i] = 0 if self.check(self.plan.steps[i].do) else self.watch[i] + 1
@@ -164,6 +169,15 @@ class SkillMiddle:
 
     def _log(self, what, **kw):
         self.log.append({"step": self.step, "what": what, **kw})
+
+    def _refuse(self, text, e):
+        """不能做：只说被拒的那句。手上有活的，什么都不改；没活的，报过之后空着。"""
+        info = {"why": e.kind, "text": e.text, "skipped": [], "finished": [], "version": None}
+        self._log("refused", **info)
+        if self.plan is None and not self.direct:
+            self.idle, self.t0, self.name, self.skipped, self.finished = True, self.step, text, [], []
+            self._clear()
+        return Event("refused", text, self.step, 0, 0, info)
 
     def _end(self, kind, **info):
         info = {**info, "skipped": list(self.skipped), "finished": list(self.finished), "version": self.plan.version if self.plan else None}
