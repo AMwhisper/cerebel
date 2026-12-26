@@ -98,8 +98,14 @@ def self_check(rec, regions=None):
     ok(r == off, f"报出步 {r}，从本记录离线算是 {off}")
     ok(m["holds"] == [HOLDS[m["arm"]], SECOND_HOLD][:len(m["holds"])], "每段的 done_hold")
     ok(m["seeds"] == [m["seed"], m["seed"] + m["offset"]][:len(m["seeds"])], "每段的种子")
+    def ending():                                                   # 整链回合结束时的谓词和两种口径，没交接的也核
+        ok(m["end_pred"] == [bool(rec["pred"][-1]), bool(rec["pred2"][-1])], "结束时的谓词")
+        ok(m["success"] == all(m["end_pred"]) and m["strict"] == (m["success"] and m["r2"] is not None), "成败的口径")
     if r is None:
         ok(T == MAX_STEPS and m["finish"] == "timeout" and not seg.any() and not act.any(), "第一段没报时应当走满 300 步就结束")
+        ok(m["r2"] is None and not m["start_checks"], "没交接就不应有第二段")
+        if m["second"]:
+            ending()
         return bad
     if not m["second"]:
         ok(T == r and m["finish"] == "plan_complete" and not seg.any(), "核对批应当在报出那一步结束")
@@ -119,8 +125,7 @@ def self_check(rec, regions=None):
     p2 = first_run(rec["pred2"][r + n:], SECOND_HOLD)               # 第二段：移位之后谓词连续 10 步，从 0 数起
     ok(m["r2"] == (None if p2 is None else r + n + p2), f"第二段报完成的步 {m['r2']}")
     ok(T == (m["r2"] if m["r2"] is not None else r + n + MAX_STEPS), "总步数")
-    ok(m["end_pred"] == [bool(rec["pred"][-1]), bool(rec["pred2"][-1])], "结束时的谓词")
-    ok(m["success"] == all(m["end_pred"]) and m["strict"] == (m["success"] and m["r2"] is not None), "成败的口径")
+    ending()
     return bad
 
 
@@ -187,8 +192,14 @@ def paired_text(p):
     if p["ci"] is None:
         return f"{p['n']} 回合里没有不同"
     pt = lambda v: f"{100 * v:+.1f}"
-    return (f"{pt(p['diff'])} 个百分点（{pt(p['ci'][0])}～{pt(p['ci'][1])}），胜 {p['win']} / 负 {p['lose']}，不一致 {(p['win'] + p['lose']) / p['n']:.1%}；"
-            f"整簇符号翻转 p = {p['p_flip']:.3g}，McNemar p = {p['p_mcnemar']:.3g}")
+    return f"{pt(p['diff'])} 个百分点（{pt(p['ci'][0])}～{pt(p['ci'][1])}）"
+
+
+def paired_row(p):
+    """配对差表里的一行：差与 95% 区间、胜负数、不一致率、两个 p。"""
+    num = lambda v: "—" if v is None else f"{v:.3g}"
+    return [p["chain"], f"{NAMES[p['a']]} − {NAMES[p['b']]}", METRICS[p["metric"]], paired_text(p), f"{p['win']} / {p['lose']}", f"{(p['win'] + p['lose']) / p['n']:.1%}",
+            num(p["p_flip"]), num(p["p_mcnemar"])]
 
 
 def reading(p):
@@ -347,7 +358,7 @@ def formal_report(rows, noise=None):
     """正式批的完整报表：配对差（主口径、严格口径）、并列报告、噪声诊断、预测。齐全和公共前缀由调用方先核。"""
     comp = comparisons(rows)
     out = ["## 配对差", "", "两条链共六组，都是探索性的，逐项报告，不下确证结论。", ""]
-    out += table(["链", "比较", "口径", "结果"], [[p["chain"], f"{NAMES[p['a']]} − {NAMES[p['b']]}", METRICS[p["metric"]], paired_text(p)] for p in comp])
+    out += table(["链", "比较", "口径", "差（95% 区间）", "胜 / 负", "不一致率", "整簇符号翻转 p", "McNemar p（只作参照）"], [paired_row(p) for p in comp])
     out += [f"- {p['chain']} 链，乙 − 十步（主口径）：{reading(p)}。" for p in comp if (p["a"], p["b"], p["metric"]) == ("b", "p10", "success")] + [""]
     out += ["## 并列报告，不设线", ""] + report(rows)
     if noise is not None:

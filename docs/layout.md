@@ -53,6 +53,7 @@ cerebel/
 │   │   ├── handoff_design.py # 小闭环"放碗后换指令"写死的数：链、支、种子、批次、门槛
 │   │   ├── handoff.py       # 小闭环的接线：StageMiddle（换段时 done_hold 改回 10、重设随机流）、ChainLog、run_chain
 │   │   ├── handoff_stats.py # 小闭环的逐位比较、机制计数、整簇重抽与符号翻转、报表（只用 numpy）
+│   │   ├── handoff_extra.py # 小闭环在基线批之后补的报表和核对，只作诊断：失败分类、移位没到位、同一时点几何；同一步交接、噪声诊断前缀、起点（只用 numpy）
 │   │   ├── handoff_synth.py # 小闭环的合成核对：python -m cerebel.evaluation.handoff_synth --n 24000 --jobs 24
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
@@ -115,6 +116,7 @@ cerebel/
 │   ├── test_d5.py                   # E1 的判定与汇总：R_paired 与非劣的边界、严格下界、四级判定的优先次序、共用重抽、S_irr 缺格、2×2、暂停规则、扇区
 │   ├── test_substeps.py             # 按控制模式保持（scene.hold）、子步记录器：开关不改变轨迹、记录的步号与类别（需要 LIBERO）
 │   ├── test_handoff.py              # 小闭环：规则乙在线写法的隔离、换段后 done_hold 是 10、随机流、第 300 步、统计与报表、入口的拒绝（合成数据）
+│   ├── test_handoff_extra.py        # 小闭环补的报表和核对：每一类、每条核对，包括故意改坏一处（合成数据）
 │   ├── test_handoff_scene.py        # 小闭环在真场景上的接线：移位、逐步记录自洽、开关记录器与重跑逐位相同（需要 LIBERO）
 │   ├── test_demogen.py              # 示教生成 v2：窗口长度、偏移轨迹、事件与过渡窗口、P1 统计；真实数据上的 β 与 P3 计数
 │   ├── test_mix_sampler.py          # G3b 第 1 关：采样器的合成小例（回退不对称、B 关、丢尾跨 epoch、长度与变体数不等；手写键、闭式期望、Bernstein 模拟）

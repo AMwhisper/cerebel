@@ -60,10 +60,11 @@ def test_design_numbers():
 
 def test_unapproved_batches_refuse():                              # 正式批、噪声诊断不带开关就拒绝，主进程和工作进程都拦
     for batch in ("formal", "noise"):
+        had = (ROOT / "runs/gen2_handoff" / batch).exists()          # 批准之后跑过的，目录已经在
         for cmd in (["run", batch], ["worker", batch, "0", "1"]):
             p = subprocess.run([sys.executable, "scripts/gen2_handoff.py", *cmd], cwd=ROOT, capture_output=True, text=True)
             assert p.returncode != 0 and "没有批准" in p.stderr, (cmd, p.stderr)
-        assert not (ROOT / "runs/gen2_handoff" / batch).exists() or hd.BATCHES[batch]["approved"]
+        assert (ROOT / "runs/gen2_handoff" / batch).exists() == had      # 拒绝时没有建目录
 
 
 # ---------------------------------------------------------------- 规则乙的在线写法

@@ -3,9 +3,9 @@
     python scripts/gen2_handoff.py run check            # 核对批：两条链 × 三支 × 20，报出那一步就结束；另有 30 个关掉记录器的短回合
     python scripts/gen2_handoff.py verify check         # 四条核对 → check.json、check.md；有一条不符退出码 1
     python scripts/gen2_handoff.py run baseline         # 基线批：只跑十步，两条链 × 20；另有 10 个整条重跑。核对批没有通过就拒绝
-    python scripts/gen2_handoff.py verify baseline      # 齐全、重跑逐位相同、门槛、各张表、开销估算 → baseline.json、baseline.md
+    python scripts/gen2_handoff.py verify baseline      # 齐全、重跑逐位相同、起点、门槛、各张表、开销估算 → baseline.json、baseline.md（已有时加 --out 新目录）
     python scripts/gen2_handoff.py run formal | noise   # 正式批、噪声诊断：没有批准，默认拒绝；批准之后加 --jingqi_approved
-    python scripts/gen2_handoff.py verify formal        # 先核齐全，再核三支的公共前缀，都过了才读结果 → formal.json、formal.md
+    python scripts/gen2_handoff.py verify formal        # 两批都齐全之后才跑：先做五条核对，都过了才读结果 → formal.json、formal.md
 
 输出在 runs/gen2_handoff/<批>/：plan.json（提交号、清单）、<组>/<链>_<支>_ep<回合>.npz（每回合一个，写完才改名，改名即完成）、worker<i>.log。
 中断后用同一条命令续跑：同一个提交、同样的种子，只补没有的回合，不覆盖已有的。必须从没有未提交改动的提交上跑。
@@ -23,12 +23,15 @@ import numpy as np
 
 from cerebel.config import REGIONS_PATH, ROOT
 from cerebel.evaluation import handoff_design as hd
+from cerebel.evaluation import handoff_extra as hx
 from cerebel.evaluation import handoff_stats as hs
 from cerebel.evaluation import confirm_score as cs
-from cerebel.evaluation.seal import load_record
+from cerebel.evaluation.seal import is_dev, load_record
 
 BASE = Path("runs/gen2_handoff")
 V21 = "runs/gen2_v2_1/a1/P1_i{k}_dev0/steps/{k:02d}_ep{ep:03d}.npz"       # V2.1 的 P1，开发半边的前 50 个回合
+V21_ALL = "runs/gen2_v2_1/a1/P1_i{k}_{half}{part}/steps/{k:02d}_ep{ep:03d}.npz"      # V2.1 的 P1，全部 200 个回合（只用来核起点）
+EXTRA_HEAD = ["## 补的报表（基线后加，只作诊断，不改主判断）", ""]
 EXPECT = {"S": 17, "D": 18}                                         # 核对批每支应报出几个（设计第 6 节）
 
 
@@ -260,18 +263,42 @@ def finish_check(res, items):
     return write("check", res, lines, res["passed"])
 
 
-def write(name, res, lines, ok):
-    """不覆盖已有的结果。"""
-    for suffix, text in (("json", json.dumps(res, ensure_ascii=False, indent=1)), ("md", "\n".join(lines) + "\n")):
-        p = BASE / name / f"{name}.{suffix}"
+def write(name, res, lines, ok, out=None):
+    """写到 out（缺省是这一批自己的目录），不覆盖已有的结果。"""
+    out = Path(out) if out else BASE / name
+    files = {out / f"{name}.json": json.dumps(res, ensure_ascii=False, indent=1), out / f"{name}.md": "\n".join(lines) + "\n"}
+    for p in files:
         if p.exists():
             raise SystemExit(f"{p} 已存在，不覆盖")
+    out.mkdir(parents=True, exist_ok=True)
+    for p, text in files.items():
         p.write_text(text)
     print("\n".join(lines))
     return ok
 
 
-def verify_baseline():
+def v21_starts(chain, start):
+    """V2.1 的 P1 同指令、同起点编号的全部 4 个记录的起点。只取第 0 行、设施和来源，不读后面的步；测试半边 2026-12-25 已按冻结稿打开过。"""
+    k, out = hd.INDEX[chain][0], []
+    for ep in range(start, 4 * hd.STARTS, hd.STARTS):
+        with np.load(V21_ALL.format(k=k, ep=ep, half="dev" if is_dev(ep) else "test", part=ep // 100)) as z:
+            m = json.loads(str(z["meta"]))
+            if (m["episode"], m["instr"]) != (ep, k):
+                raise SystemExit(f"V2.1 的记录对不上：{k} {ep}")
+            out.append(hx.start_of({"flat": z["flat"][:1], "meta": m, **{f: z[f] for f in hx.FIXTURES}}))
+    return out
+
+
+def start_item(res):
+    return ("起点与 V2.1 的 P1 逐位相同（D 链连设施位姿）", not res["bad"],
+            f"{res['episodes']} 回合，每个对同起点的 4 个记录，共 {res['compared']} 次；核到的起点 " + "，".join(f"{c} {n} 个" for c, n in res["starts"].items()) + f"；不同 {len(res['bad'])}")
+
+
+def item_table(items):
+    return hs.table(["项", "结果", "说明"], [[a, "通过" if b else "**不通过**", c] for a, b, c in items])
+
+
+def verify_baseline(out=None):
     regions = load_json(REGIONS_PATH)["instructions"]
     recs, bad0 = complete("baseline", regions)
     main = {f: r for f, r in recs.items() if f.startswith("steps/")}
@@ -284,17 +311,19 @@ def verify_baseline():
             d += [k for k in ("r", "r2", "steps", "finish", "success", "events", "commands", "start_checks") if rec["meta"][k] != one["meta"][k]]
             n1, steps1 = n1 + 1, steps1 + n
             bad1 += [[f, sorted(set(d))]] if d else []
-    rows = [hs.row_of(r) for r in main.values()]
+    rows = [hx.row_of(r) for r in main.values()]
+    st = hx.starts(list(recs.values()), v21_starts)
     g = hs.gate(rows, hd.GATE_HANDOFF, hd.GATE_SECOND)
-    ok = not bad0 and not bad1 and all(x["passed"] for x in g.values())
-    lines = ["# 基线批（十步）", "", *hs.table(["项", "结果", "说明"], [
-        ["齐全与自洽", "通过" if not bad0 else "**不通过**", f"{len(recs)} 个记录，问题 {len(bad0)} {bad0[:3] if bad0 else ''}"],
-        ["整条重跑逐位相同", "通过" if not bad1 else "**不通过**", f"{n1} 回合、{steps1} 步，不同 {len(bad1)}"],
-        *([f"{c} 链门槛", "通过" if x["passed"] else "**不通过**",
-           f"交接 {x['handoff']}/{x['n']}（要 ≥ {hd.GATE_HANDOFF}），其中第二段报完成 {x['second']}/{x['handoff']}" + (f" = {x['rate']:.1%}" if x["handoff"] else "") + f"（要 ≥ {hd.GATE_SECOND:.0%}）"]
-          for c, x in g.items())]), *hs.report(rows), *cost(main)]
+    ok = not bad0 and not bad1 and not st["bad"] and all(x["passed"] for x in g.values())
+    lines = ["# 基线批（十步）", "", *item_table([
+        ("齐全与自洽", not bad0, f"{len(recs)} 个记录，问题 {len(bad0)} {bad0[:3] if bad0 else ''}"),
+        ("整条重跑逐位相同", not bad1, f"{n1} 回合、{steps1} 步，不同 {len(bad1)}"),
+        start_item(st),
+        *((f"{c} 链门槛", x["passed"],
+           f"交接 {x['handoff']}/{x['n']}（要 ≥ {hd.GATE_HANDOFF}），其中第二段报完成 {x['second']}/{x['handoff']}" + (f" = {x['rate']:.1%}" if x["handoff"] else "") + f"（要 ≥ {hd.GATE_SECOND:.0%}）")
+          for c, x in g.items())]), *hs.report(rows), *EXTRA_HEAD, *hx.report(rows, hx.identity(main.values())), *cost(main)]
     lines += [f"Claude 预测 1（两条链交接后第二段完成都 ≥ 90%）：{'成立' if all(x['handoff'] and x['rate'] >= 0.9 for x in g.values()) else '不成立'}。"]
-    return write("baseline", {"problems": bad0, "repeats": {"episodes": n1, "steps": steps1, "different": bad1}, "gate": g, "gate_passed": ok, "rows": rows}, lines, ok)
+    return write("baseline", {"problems": bad0, "repeats": {"episodes": n1, "steps": steps1, "different": bad1}, "starts": st, "gate": g, "gate_passed": ok, "rows": rows}, lines, ok, out)
 
 
 def cost(main):
@@ -316,18 +345,50 @@ def cost(main):
 
 
 def verify_formal():
-    """顺序是写死的：齐全 → 公共前缀 → 读结果。前两步不过就停，不输出成败。"""
-    regions = load_json(REGIONS_PATH)["instructions"]
-    recs, bad = complete("formal", regions)
-    noise, bad_n = complete("noise", regions) if (BASE / "noise" / "plan.json").exists() else ({}, [])
-    if bad or bad_n:
-        raise SystemExit(f"不齐全或不自洽，先不读结果：{(bad + bad_n)[:10]}")
-    n, steps, diff = arm_prefixes(recs, "formal")
-    if diff:
-        raise SystemExit(f"三支的公共前缀有 {len(diff)} 对不同，先不读结果：{diff[:5]}")
-    lines, comp = hs.formal_report([hs.row_of(r) for r in recs.values()], [hs.row_of(r) for r in noise.values()] or None)
-    head = ["# 正式批", "", f"{len(recs)} 个记录齐全；三支公共前缀 {n} 对、{steps} 步逐位相同。" + (f"噪声诊断 {len(noise)} 个记录。" if noise else "噪声诊断还没有。"), ""]
-    return write("formal", {"comparisons": comp, "rows": [hs.row_of(r) for r in recs.values()]}, head + lines, True)
+    """顺序是写死的：两批齐全与自洽 → 四条逐位核对 → 读结果。有一条不过就停，不输出成败，也不写报表。"""
+    regions, recs, bad = load_json(REGIONS_PATH)["instructions"], {}, []
+    for b in ("formal", "noise"):
+        if not (BASE / b / "plan.json").exists():
+            raise SystemExit(f"{hd.BATCHES[b]['name']}还没有跑：两批都齐全之后才出表")
+        recs[b], x = complete(b, regions)
+        bad += [f"{b}/{y}" for y in x]
+    commits = {load_json(BASE / b / "plan.json")["commit"] for b in recs}
+    bad += [f"两批不是同一个提交：{sorted(commits)}"] if len(commits) != 1 else []
+    total = {b: sum(r["meta"]["steps"] for r in v.values()) for b, v in recs.items()}
+    items = [("5. 两批齐全与自洽", not bad, "，".join(f"{hd.BATCHES[b]['name']} {len(v)} 个记录、{total[b]} 步" for b, v in recs.items()) + f"，问题 {len(bad)}")]
+    if bad:
+        return refuse(items, {"5": bad})
+    F, N = list(recs["formal"].values()), list(recs["noise"].values())
+    n6, s6, bad6 = arm_prefixes(recs["formal"], "formal")
+    n7, s7, bad7 = hx.same_step(F)
+    n8, s8, bad8, handed, changed = hx.noise_prefix(F, N)
+    st = hx.starts(F + N, v21_starts)
+    items += [("6. 三支两两的公共前缀逐位相同", not bad6, f"{n6} 对、{s6} 步，不同 {len(bad6)}"),
+              ("7. 两支同一步交接的，整条轨迹逐位相同", not bad7, f"{n7} 对、{s7} 步，不同 {len(bad7)}"),
+              ("8. 噪声诊断到移位结束与正式批的十步逐位相同", not bad8, f"{n8} 回合、{s8} 步，不同 {len(bad8)}；交接了的 {handed} 个里，之后的轨迹确实变了的 {changed} 个"),
+              ("9. " + start_item(st)[0], *start_item(st)[1:])]
+    if set(st["starts"].values()) != {hd.STARTS}:
+        st["bad"].append(["起点没有核满", st["starts"]])
+        items[-1] = (items[-1][0], False, items[-1][2])
+    if not all(ok for _, ok, _ in items):
+        return refuse(items, {"6": bad6, "7": bad7, "8": bad8, "9": st["bad"]})
+    rows, noise = [hx.row_of(r) for r in F], [hx.row_of(r) for r in N]
+    lines, comp = hs.formal_report(rows, noise)
+    flips, same = hs.flips(rows, noise), hx.identity(F)
+    lines = ["# 正式批与噪声诊断", "", *item_table(items), *lines, *EXTRA_HEAD, *hx.report(rows, same), *hx.pair_report(rows, comp, flips)]
+    res = {"checks": [[a, bool(b), c] for a, b, c in items], "commit": commits.pop(), "comparisons": comp, "flips": flips, "predictions": hs.predictions(rows),
+           "arrive_pairs": hx.arrive_pairs(rows), "same_time_pairs": hx.same_time_pairs(rows), "identity": same, "rows": rows, "noise_rows": noise}
+    return write("formal", res, lines, True)
+
+
+def refuse(items, bad):
+    """核对没过：只说哪一条、哪些回合，不碰成败。"""
+    print("\n".join(item_table(items)))
+    for k, v in bad.items():
+        for x in v:
+            print(f"第 {k} 条：{x}")
+    print("核对没有全过，先不读结果，没有写任何报表")
+    return False
 
 
 def main():
@@ -342,7 +403,9 @@ def main():
         else:
             p.add_argument("--jobs", type=int, default=8)
         p.add_argument("--jingqi_approved", action="store_true")     # 正式批和噪声诊断要 Jingqi 另行批准
-    sub.add_parser("verify").add_argument("batch", choices=("check", "baseline", "formal"))
+    p = sub.add_parser("verify")
+    p.add_argument("batch", choices=("check", "baseline", "formal"))
+    p.add_argument("--out", help="只对 baseline：报表写到这个新目录")
     a = ap.parse_args()
     os.chdir(ROOT)
     if a.cmd == "run":
@@ -350,7 +413,9 @@ def main():
     elif a.cmd == "worker":
         worker(a.batch, a.i, a.n, a.jingqi_approved)
     else:
-        sys.exit(0 if {"check": verify_check, "baseline": verify_baseline, "formal": verify_formal}[a.batch]() else 1)
+        if a.out and a.batch != "baseline":
+            ap.error("--out 只对 verify baseline 有用")
+        sys.exit(0 if {"check": verify_check, "baseline": lambda: verify_baseline(a.out), "formal": verify_formal}[a.batch]() else 1)
 
 
 if __name__ == "__main__":
