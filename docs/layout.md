@@ -102,6 +102,11 @@ cerebel/
 │   │   ├── stopgo.py        # 接线：run_pickwait、run_pause 外面套上 Pausable，照抄那两个函数，不改它们
 │   │   ├── stopgo_synth.py  # 合成检查：四种执行器每一步都停一次，手的四种状态，撞上谁先谁后，每种规矩故意弄错一次：python -m cerebel.evaluation.stopgo_synth
 │   │   ├── stopgo_fix_synth.py # 补一、补二的合成检查：重复取消、放到哪儿、整句撞上地方名、会做的清单、手的状态（逐格和随机）、别的线程、连说两次换，每条规矩故意弄错一次
+│   │   ├── stopgo_b_design.py # 停、继续、换、取消 · 乙：上限、种子、停点、分母、各批清单（设计见 gen2/stop_go.md 第 9～16 节）
+│   │   ├── stopgo_b_table.json # 乙的停点随机表：基本指令 11 × 100、整串 3 × 100
+│   │   ├── stopgo_b.py      # 乙的接线：只数没停的步的脚本上层 LiveClock、整串 run_chain
+│   │   ├── stopgo_b_stats.py # 乙的核对（整串照剧情一步步另推）、配对差、判据、预测、报表（只用 numpy，不导入中间层）
+│   │   ├── stopgo_b_synth.py # 乙的合成检查、假记录，每条规矩故意弄错一次：python -m cerebel.evaluation.stopgo_b_synth
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
@@ -138,6 +143,8 @@ cerebel/
 │   ├── gen2_refuse.py       # 听不懂的话不动手上的活：synth / run、verify memory（「教一次」抽过的 25 回合，与旧记录逐位比）；流程那 105 回合用 gen2_adopt.py --out
 │   ├── gen2_pause.py        # 随时停、随时续的主实验：synth / run、verify old / run a / stops / run bcd / verify main；前一步没过、之后改过代码、四支不在同一个提交上都拒绝
 │   ├── gen2_stopgo.py       # 停、继续、换、取消 · 甲、补一、补二的核对：synth / verify flow / run、verify memory、wrap、same、swap / twin 和以前那次逐位比，--out 换输出目录；只核对不对，不报成功率；没有乙的入口
+│   ├── gen2_stopgo_b.py     # 停、继续、换、取消 · 乙：synth / run a → alive basic → run cd → run flow → alive chain → run flow_c → run drop → verify；核对没全过不出表
+│   ├── gen2_stopgo_b_recount.py # 乙：另写的一份重算，不导入 cerebel，从原始记录重算报表里的每一个数
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示
@@ -187,6 +194,7 @@ cerebel/
 │   ├── test_refuse.py               # 听不懂的话不动手上的活：设计原文不变、合成检查、“每一项都不变”漏不掉、25 回合的比法（故意弄错一处）、拒绝运行
 │   ├── test_pause.py                # 随时停、随时续的主实验：随机表、清单、停点、合成检查（故意弄错一处）、与旧记录的核对、报表在假批次上走完和该停就停、拒绝运行、预测的边界
 │   ├── test_stopgo.py               # 停、继续、换、取消 · 甲、补一、补二：设计原文不变、两份合成检查（含故意弄错）、每一步都试到了、清单、逐位比查得出每一种不同、拒绝运行、没有装进别处
+│   ├── test_stopgo_b.py             # 停、继续、换、取消 · 乙：清单、合成检查、假批次从头走完、弄错一处就停、次序不对就拒绝、重算脚本不导入 cerebel
 │   ├── test_demogen.py              # 示教生成 v2：窗口长度、偏移轨迹、事件与过渡窗口、P1 统计；真实数据上的 β 与 P3 计数
 │   ├── test_mix_sampler.py          # G3b 第 1 关：采样器的合成小例（回退不对称、B 关、丢尾跨 epoch、长度与变体数不等；手写键、闭式期望、Bernstein 模拟）
 │   ├── test_config.py               # config.ROOT：默认是项目根目录，CEREBEL_ROOT 可以覆盖
