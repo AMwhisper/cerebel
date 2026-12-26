@@ -26,6 +26,8 @@
   cerebel.evaluation.memory_design / memory_expect / memory_stats  教一次，留得住：只用 numpy 与标准库；推算停点的 memory_expect 不载入执行器、中间层和上层
   cerebel.evaluation.memory_run / memory_synth  同 handoff：不载入 LIBERO、训练数据；memory_run 导入时不载入执行器（脚本那一路不经过它）
   cerebel.evaluation.redirect_design / redirect_stats  提起碗后换去向：只用 numpy 与标准库；redirect / redirect_synth  同 handoff
+  cerebel.runtime.pickwait  停住的中间层和照带空位的卡片做的执行器：同 cerebel.runtime；cerebel.upper.waiting  按时刻回话的脚本上层：同 upper.scripted
+  cerebel.evaluation.pickwait_design / pickwait_stats / pickwait_report  拿起、停住、等我说放哪儿：只用 numpy 与标准库，离线推算不载入中间层和上层；pickwait / pickwait_synth  同 handoff
   cerebel.envs.libero.substeps / steplog  子步接触记录器、逐步记录器：不载入 LIBERO、torch、训练数据
   cerebel.demogen.design / stats / labels / pause  示教生成的冻结设计、P1 统计、标签、P4b 的暂停式推进：只用 numpy；demogen.replay 导入时不载入 LIBERO
   cerebel.demogen.exposure / sampler  理论期望暴露、G3b 的抽签规则：只用 numpy；cerebel.data.demogen_mix 同 data.libero_goal；policies.schedule 不依赖数据
@@ -83,6 +85,13 @@ RULES = {
     "cerebel.evaluation.redirect_stats": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),
     "cerebel.evaluation.redirect": SIM + ("h5py", "rclpy", "cerebel.data"),
     "cerebel.evaluation.redirect_synth": SIM + ("h5py", "rclpy", "cerebel.data"),
+    "cerebel.runtime.pickwait": ENV_AND_DATA + ("cerebel.upper", "cerebel.evaluation"),
+    "cerebel.upper.waiting": ENV_AND_DATA + ("torch", "openai", "cv2", "cerebel.runtime"),
+    "cerebel.evaluation.pickwait_design": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),
+    "cerebel.evaluation.pickwait_stats": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),      # 离线推算：看不到中间层
+    "cerebel.evaluation.pickwait_report": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),
+    "cerebel.evaluation.pickwait": SIM + ("h5py", "rclpy", "cerebel.data"),
+    "cerebel.evaluation.pickwait_synth": SIM + ("h5py", "rclpy", "cerebel.data"),
     "cerebel.evaluation.batch": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),
     # 子步记录器只读 sim.data（由场景传入），自己不载入 LIBERO；示教生成的设计与统计只用 numpy
     "cerebel.envs.libero.substeps": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),

@@ -16,6 +16,13 @@
   tried       试过的范围；连同当时自己和所引用卡片的内容摘要一起记，内容变了就作废
 版本：改内容（回答问题写回）加一；记"试过的范围"不改版本。名字后面写 @版本 的，与文件里的版本不同就拒绝。
 引用：卡片里可以引用别的卡片，用到时才去读，所以换掉被引用的卡片，外层跟着变。绕圈引用拒绝；有引用时，内外的顺序都必须是 must（别的组合没有定义，执行前报错）。
+
+格式 2：带空位的卡片（设计见 docs/gen2/pick_wait.md 第 3 节），slot_form 写、resolve_slots 读，由 pickwait.SlotMiddle 执行。先后固定，不能引用，也不能被引用：
+  steps       拿起并停住 {hold, as} → 问一句 {ask, options {人说的话: 原子指令}, as} → 放到你说的地方 {put: answer, as} → 之后要做的 {do, as} …，都带 source
+  carrier     拿起时给策略的那句话（value）和它念出来的话（as）
+  on_unsure   stop（没把握拿稳、超时：停下，告诉你）
+  on_unknown  ask_again（说了不在里面的地方：不动，再问一次）
+格式 1 的执行器拿到这种卡片，报 bad_card。
 """
 import hashlib
 import json
@@ -24,7 +31,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-FORMAT = 1
+FORMAT, SLOT_FORMAT = 1, 2
 TEACHER, GENERAL, TRIED, UNKNOWN = SOURCES = ("老师说的", "通用规则", "做过才知道", "未知")
 ACHIEVE, REDO = "achieve", "redo"
 MUST, ANY, ASK = "must", "any", "unknown"
@@ -39,6 +46,8 @@ ALLOWED = {
     "hand": {(None, UNKNOWN)},
 }
 FIELDS = ("format", "name", "version", "steps", *ALLOWED, "tried")
+SLOT_FIELDS = ("format", "name", "version", "steps", "carrier", "on_unsure", "on_unknown")
+SLOT_RULES = {"on_unsure": ("stop", "没把握拿稳、超时：停下，告诉你"), "on_unknown": ("ask_again", "说了不在里面的地方：不动，再问一次")}
 
 
 class CardError(Exception):
@@ -66,6 +75,19 @@ class Plan:
     cards: dict = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class SlotPlan:
+    """带空位的卡片，可以直接执行的内容。options：{人说的话: 原子指令}；then：放好之后依次做的原子指令。"""
+    name: str
+    version: int
+    hold: str
+    question: str
+    options: dict
+    then: tuple
+    carrier: str
+    cards: dict = field(default_factory=dict)
+
+
 # ======================================================================
 # 写和核
 # ======================================================================
@@ -83,12 +105,54 @@ def from_form(name, steps, order=None, if_done=None, version=1):
             "tried": {"value": None, "source": TRIED, "with": {}}}
 
 
+def slot_form(name, hold, ask, put, then, carrier, version=1):
+    """填表教一张带空位的卡片。hold：(拿起的那句, 念出来的话)；ask：(问句, {人说的话: 原子指令})；put：念出来的话；then：[(原子指令, 念出来的话)]；carrier：(给策略的那句话, 念出来的话)。"""
+    q, options = ask
+    rows = [{"hold": hold[0], "as": hold[1]}, {"ask": q, "options": dict(options), "as": f"问：{q}（{'、'.join(options)}）"}, {"put": "answer", "as": put}, *({"do": d, "as": a} for d, a in then)]
+    return {"format": SLOT_FORMAT, "name": name, "version": version, "steps": [{**r, "source": TEACHER} for r in rows], "carrier": {"value": carrier[0], "as": carrier[1], "source": GENERAL},
+            **{k: {"value": v, "source": GENERAL} for k, (v, _) in SLOT_RULES.items()}}
+
+
+def _validate_slots(card, name, bad):
+    if set(card) != set(SLOT_FIELDS):
+        bad(f"缺项 {[k for k in SLOT_FIELDS if k not in card]}，多出 {sorted(set(card) - set(SLOT_FIELDS))}")
+    if not isinstance(card["name"], str) or not NAME.fullmatch(card["name"]) or (name is not None and card["name"] != name):
+        bad(f"名字 {card['name']!r} 与文件名不同，或者写法不对")
+    if type(card["version"]) is not int or card["version"] < 1:
+        bad(f"版本 {card['version']!r}")
+    word = lambda v: isinstance(v, str) and bool(v)
+    steps = card["steps"]
+    if not isinstance(steps, list) or len(steps) < 3 or not all(isinstance(s, dict) for s in steps):
+        bad("要有拿起、问、放三件")
+    for i, (s, keys) in enumerate(zip(steps, ({"hold"}, {"ask", "options"}, {"put"}, *[{"do"}] * (len(steps) - 3))), 1):
+        if set(s) != keys | {"as", "source"} or not all(word(v) for k, v in s.items() if k != "options"):
+            bad(f"第 {i} 件缺项、多项、有空项，或者先后不对")
+        if s["source"] != TEACHER:
+            bad(f"第 {i} 件的来源 {s['source']!r}，应为“{TEACHER}”")
+    o = steps[1]["options"]
+    if not isinstance(o, dict) or not o or not all(word(v) for kv in o.items() for v in kv) or len(set(o.values())) != len(o):
+        bad("能选的地方写得不对")
+    if steps[2]["put"] != "answer":
+        bad(f"第 3 件要放到 {steps[2]['put']!r}，应为 'answer'")
+    if len({s["do"] for s in steps[3:]} | set(o.values())) != len(o) + len(steps) - 3:
+        bad("同一件事出现了两次")
+    c = card["carrier"]
+    if not isinstance(c, dict) or set(c) != {"value", "as", "source"} or not all(map(word, c.values())) or c["source"] not in (GENERAL, TEACHER):
+        bad("拿起碗的办法写得不对")
+    for k, (v, _) in SLOT_RULES.items():
+        if not isinstance(card[k], dict) or card[k] not in ({"value": v, "source": GENERAL}, {"value": v, "source": TEACHER}):
+            bad(f"{k} 的取值或来源不对")
+    return card
+
+
 def validate(card, name=None):
     """内容不对就抛 CardError("bad_card")，说清是哪一项。"""
     def bad(text):
         raise CardError("bad_card", f"卡片 {name or '?'}：{text}")
     if not isinstance(card, dict):
         bad("不是一张卡片")
+    if type(card.get("format")) is int and card["format"] == SLOT_FORMAT:
+        return _validate_slots(card, name, bad)
     miss, more = [k for k in FIELDS if k not in card], sorted(set(card) - set(FIELDS))
     if miss or more:
         bad(f"缺项 {miss}，多出 {more}")
@@ -184,6 +248,8 @@ class CardStore:
             if trail and e.kind == "unknown_skill":
                 raise CardError("missing_skill", f"{trail[-1]} 要用的“{name}”没有") from None
             raise
+        if card["format"] == SLOT_FORMAT:
+            raise CardError("bad_card", f"卡片 {name} 带空位：不能这样执行，也不能被引用")
         cards[name] = (card["version"], sha)
         out = []
         for s in card["steps"]:
@@ -205,6 +271,17 @@ class CardStore:
         if len({s.do for s in steps}) != len(steps):
             raise CardError("bad_card", f"卡片 {card['name']}：同一件事出现了两次")
         return Plan(card["name"], card["version"], tuple(steps), card["order"]["value"], cards)
+
+    def resolve_slots(self, ref, atoms):
+        """带空位的卡片 → SlotPlan。atoms：会做的原子指令。"""
+        card, sha = self.get(ref)
+        if card["format"] != SLOT_FORMAT:
+            raise CardError("bad_card", f"卡片 {card['name']} 不带空位：不能这样执行")
+        hold, ask, _, *then = card["steps"]
+        lack = [d for d in (*ask["options"].values(), *(s["do"] for s in then)) if d not in atoms]
+        if lack:
+            raise CardError("missing_skill", f"{card['name']} 要用的“{lack[0]}”不会做")
+        return SlotPlan(card["name"], card["version"], hold["hold"], ask["ask"], dict(ask["options"]), tuple(s["do"] for s in then), card["carrier"]["value"], {card["name"]: (card["version"], sha)})
 
     # ---------------- 写回 ----------------
     def answer(self, name, order):
@@ -231,8 +308,17 @@ class CardStore:
         return t["value"] if t["value"] is not None and t["with"] == self._contents(name) else None
 
     # ---------------- 念出来 ----------------
+    def _say_slots(self, card):
+        rows = [(f"{i} {s['as']}", s["source"]) for i, s in enumerate(card["steps"], 1)]
+        rows += [(f"{card['steps'][0]['hold']}的办法：借“{card['carrier']['as']}”那句的前半段", card["carrier"]["source"]), *((text, card[k]["source"]) for k, (_, text) in SLOT_RULES.items())]
+        wide = lambda s: sum(2 if ord(c) > 0x2E80 else 1 for c in s)
+        w = max(wide(a) for a, _ in rows) + 4
+        return "\n".join([f"记下了：{card['name']}，第 {card['version']} 版", *(f"  {a}{' ' * (w - wide(a))}{b}" for a, b in rows)])
+
     def say(self, name):
         card, _ = self.get(name)
+        if card["format"] == SLOT_FORMAT:
+            return self._say_slots(card)
         n = range(1, len(card["steps"]) + 1)
         first = "两件都没做时" if len(card["steps"]) == 2 else "都没做时"
         order = {MUST: f"顺序：{first}，必须先 " + " 后 ".join(map(str, n)), ANY: "顺序：先做哪件都行", ASK: "顺序：未知"}[card["order"]["value"]]
