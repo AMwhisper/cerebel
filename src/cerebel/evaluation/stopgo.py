@@ -1,7 +1,7 @@
 """停、继续、换、取消 · 甲和补一的接线（设计见 docs/gen2/stop_go.md）：执行器外面套上 runtime/pause.py 的 Pausable。场景由调用方给，本模块不载入 LIBERO。
 
     run_flow(scene, kit, task, init, log, memory, lift_off)          # 「拿起、停住」的整串，照抄 evaluation/pickwait.py 的 run_pickwait，只多套一层；task 里有 to 的，放到一半停下来换成 to
-    run_basic(scene, kit, task, text, goals, init, fixtures, log)    # 一条基本指令，照抄 evaluation/pause.py 的 run_pause；停点到了喊停，停满 80 步那一刻说继续
+    run_basic(scene, kit, task, text, goals, init, fixtures, log)    # 一条基本指令，照抄 evaluation/pause.py 的 run_pause；停点到了喊停，停满 80 步那一刻说继续。乙的 A、D 也走它：A 不喊停，D 只把里面剩下的动作清掉
     first_chunk(kit, rec, step, text, seed)                          # 从逐步记录重算：第 step 步做完以后，照 text 那句、用这个随机流，策略给的那一段动作
 那两个原来的函数不改。套上以后，逐步记录里"发动作之前的样子"由这一层给（now_of）：这里自己发停住命令的那些步，里面的 act 没有被叫到，它留的 now 是旧的。
 """
@@ -54,16 +54,17 @@ class SwapLog(StopLog):
         self._add(hand=np.int8(HANDS.index(self.inner.hand)))
 
 
-def run_flow(scene, kit, task, init, log=None, memory=None, lift_off=None):
+def run_flow(scene, kit, task, init, log=None, memory=None, lift_off=None, upper=None, press=None):
     """照抄 run_pickwait（evaluation/pickwait.py），执行器外面套 Pausable。结果另带 layer：这一层报过的事。
-    task 里有 to：放的第 at 个动作做完喊停，停满 hold 步那一刻喊换成 to（明说的说整句，照卡片的说地方名），都是直接叫。"""
+    task 里有 to：放的第 at 个动作做完喊停，停满 hold 步那一刻喊换成 to（明说的说整句，照卡片的说地方名），都是直接叫。
+    upper：换一个上层（乙用，见 stopgo_b.py），每步告诉它这一步是不是停着（went）。press(mid)：每步结清、记完以后叫一次，从外面喊停、继续、取消。"""
     state = scene.reset(init, seed=task["seed"])
     spec, ctl, k = scene.state_spec, scene.control_spec, task["target"]
     most = dict(max_pos=ctl.pos_scale * ctl.limit, max_rot=ctl.rot_scale * ctl.limit)
     inner = Recorded(kit.policy, kit.cfg, kit.encode, lambda t: scene.check(kit.goals[t]), name_emb=kit.name_emb, stall=StallDetector(), device=kit.device, start_regions=kit.regions, repositioner=Repositioner(), done_hold=DONE_HOLD,
                      pick=PICK, carrier=CARRIERS[task["carrier"]], i_obj=spec.objects.index(BOWL), places=TEXT.values(), **most, lift_off=lift_off)
     if memory is None:
-        ex, planner = inner, WaitPlanner(PICK, [(task["wait"], TEXT[k])], then=task["then"], tail=task["tail"])
+        ex, planner = inner, upper or WaitPlanner(PICK, [(task["wait"], TEXT[k])], then=task["then"], tail=task["tail"])
     else:
         from cerebel.runtime.cards import CardStore
         from cerebel.upper.phrases import PhraseBook
@@ -79,6 +80,8 @@ def run_flow(scene, kit, task, init, log=None, memory=None, lift_off=None):
 
     def env_step(cmd):
         mid.sent(cmd)
+        if upper is not None:
+            upper.went(mid.now["mode"] == PAUSED)
         if log is not None:
             log.before_layer(mid, inner, now["action"], cmd)
         now["state"] = scene.step(cmd)
@@ -93,6 +96,8 @@ def run_flow(scene, kit, task, init, log=None, memory=None, lift_off=None):
         elif left == ["swap"] and mid.mode == PAUSED and mid.held == task["hold"]:
             left.clear()
             mid.switch((TEXT if memory is None else NAMES)[task["to"]])
+        if press is not None:
+            press(mid)
 
     left = ["stop", "swap"] if "to" in task else []
     if log is not None:
@@ -155,6 +160,7 @@ class UntilDone:
 
 def run_basic(scene, kit, task, text, goals, init, fixtures=None, log=None, wrap=Pausable):
     """照抄 run_pause（evaluation/pause.py）的"停后重算"，中间层换成原来的 Cerebel 外面套 Pausable：第 task["t"] 个任务步做完喊停，停满 HOLD 步那一刻说继续，都是直接叫。
+    支 C 就是这样；支 A 从头到尾不喊；支 D 不喊停，第 t 个任务步做完只把里面剩下的动作清掉。
     结果和那边同名的项同一口径；事件和 layer 只有这边有。wrap：合成检查用来换成故意写错的。"""
     k, state = task["instr"], scene.reset(init, seed=task["seed"], fixtures=fixtures)
     ctl, seen, now, got = scene.control_spec, {}, {}, {"first": None, "end_pred": None, "left": None, "count": 0}
@@ -186,11 +192,11 @@ def run_basic(scene, kit, task, text, goals, init, fixtures=None, log=None, wrap
             look()
         if log is not None:
             log.after_step(now["state"], pace(), inner.instr_step, inner.done_count)
-        if mid.mode != PAUSED and got["left"] is None and inner.instr_step == task["t"]:
+        if task["arm"] != "A" and mid.mode != PAUSED and got["left"] is None and inner.instr_step == task["t"]:
             if got["first"] is not None:
                 raise RuntimeError(f"第 {task['t']} 步要停，可是第 {got['first']} 步已经成立过：停点或前缀不对")
             got["left"] = len(inner.queue)
-            mid.pause()
+            inner.queue.clear() if task["arm"] == "D" else mid.pause()
         elif mid.mode == PAUSED and mid.held == HOLD:
             got["end_pred"] = bool(inner.is_done(text))             # 停末只读一次，不进任何计数
             mid.unpause()
