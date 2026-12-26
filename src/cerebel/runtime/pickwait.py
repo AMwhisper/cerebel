@@ -18,6 +18,11 @@ HoldMiddle 不改 Cerebel 的任何判断（完成、超时、移位、停滞）
   报完成之后       张开爪停住，held 清掉。places 里的（放下的那些）要停满 rest 步才接下一件：停满报 ready；没停满就来的下一句先记着，停满那一步自己开始
   超时、没拿起来   当步停住，合着爪（说不准手里有没有），报 handback（why = timeout / not_picked）
   随机流           第 n 个动作阶段（从 0 数）开始时重设为回合种子 + n × SEED_STEP；问答和卡片名不算阶段
+  放完先抬手       可选（lift_off，默认 None = 关，关着时和没有它完全一样；由来见 docs/gen2/retreat.md）。范围、抬多高都写在传进来的 LiftOff 里，这里只比对指令的文字，不认物体
+                     什么时候  刚报完成的那句在 after 里，接着开始的这句在 before 里，而且查过起始区域要移位。"刚报完成的那句"在下一句开始时就清掉；拿起不算，也不会触发
+                     抬        作废刚启动的移位，改成停住：参照 = 此刻实测的位姿，高度加 up，爪张着，走 steps 步。不采样，不问完成谓词，不算进这句的步数；随机流在这句开始时已经重设好
+                     抬完      净升高 = 实测手心高度的差。≥ least：用此刻的位姿重新启动移位器（不重启，它会按抬之前的高度平移，等于没抬），不再查起始区域。不到：停住，爪张着，交还（why = not_clear），不移位
+                     又来一句  抬的途中先记着，抬完按那一句重新查要不要移位，不再抬第二次；没退开照样交还，记着的那句不做（事件里带 dropped）
 环境真正收到的命令由接线告诉它：env_step 里先 mid.sent(cmd) 再 scene.step(cmd)。
 控制器的一个性质：转动命令恰好全 0 时，它沿用上一次的朝向目标（robosuite osc.py）。停住的第一步 R 就是 R₀，会碰上；和"提起碗后换去向"的手写保持一样，照旧。
 
@@ -29,6 +34,8 @@ SlotMiddle：收到原子指令或 pick 原样转交；收到技能名，查卡�
   放好 → 停满 → 自己接下一件，不再问上层。最后一件报完成 → done；任何一件交还 → 整件交还
   没有在等空位、但手里有碗时收到技能名，同样 refused（hand_full）
 """
+from dataclasses import dataclass
+
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -47,9 +54,28 @@ def limited(v, most):
     return v if n <= most else v * most / n
 
 
+@dataclass(frozen=True)
+class LiftOff:
+    """放完先抬手的配置。没有默认值：抬多高、对哪几句生效，都由流程配置写明。"""
+    after: frozenset                                                # 刚做完的是这几句里的一句
+    before: frozenset                                               # 接着做的是这几句里的一句
+    up: float                                                       # 抬多高（米）
+    least: float                                                    # 至少净升多少才算退开（米）
+    steps: int                                                      # 走几步
+
+    def __post_init__(self):
+        if isinstance(self.after, str) or isinstance(self.before, str):
+            raise ValueError("after、before 要给一组指令，不是一句")
+        object.__setattr__(self, "after", frozenset(self.after))
+        object.__setattr__(self, "before", frozenset(self.before))
+        if not (0 < self.least <= self.up and self.steps >= 1):
+            raise ValueError(f"要 0 < least ≤ up，steps ≥ 1：{self}")
+
+
 class HoldMiddle(Cerebel):
-    def __init__(self, *args, pick, carrier, i_obj, places, max_pos, max_rot, limits=LIMITS, rest=REST, **kw):
+    def __init__(self, *args, pick, carrier, i_obj, places, max_pos, max_rot, limits=LIMITS, rest=REST, lift_off=None, **kw):
         super().__init__(*args, **kw)
+        self.lift_off = lift_off
         self.pick, self.carrier, self.i_obj, self.places, self.max_pos, self.max_rot, self.limits, self.rest_steps = pick, carrier, i_obj, frozenset(places), max_pos, max_rot, limits, rest
         self._ask, self.is_done = self.is_done, lambda t: False if self.picking else self._ask(t)
 
@@ -60,6 +86,8 @@ class HoldMiddle(Cerebel):
         self.picking = self.waiting = self.held = False             # 正在拿；拿起后停着等；手里有碗
         self.f = self.z0 = self.pending = self._report = self.cmd = None
         self.ok, self.bad, self.rest = [], 0, 0
+        self.last_done = self.lifting = None                        # 刚报完成、下一句还没开始的那句；放完先抬手：正在抬时已经走了几步
+        self.lifts = []                                             # 每次抬的起点那步、当时的手心高度、净升高（米）
 
     @property
     def idle(self):
@@ -79,14 +107,15 @@ class HoldMiddle(Cerebel):
         self._report = None
         if mode != "new":
             raise ValueError(f"只能以 new 下达，收到 {mode}")
-        if self.rest:
-            self.pending = text                                     # 还没停满：停满那一步再开始
+        if self.rest or self.lifting is not None:
+            self.pending = text                                     # 还没停满、还没抬完：到那一步再开始
         elif self.waiting and not (self.held and len(self.ok) >= WINDOW and all(self.ok[-WINDOW:])):
             self._report = self._unsure("last" if self.held else "first")
         else:
             self._begin(text)
 
     def _begin(self, text):
+        last, self.last_done = self.last_done, None
         self.n += 1
         self.text, self.picking = text, text == self.pick
         say = self.carrier if self.picking else text
@@ -100,6 +129,12 @@ class HoldMiddle(Cerebel):
         self.hold, self.waiting = None, False
         if self.picking:
             self.f, self.z0, self.ok, self.bad = None, float(self.state["obj_pos"][self.i_obj][2]), [], 0
+        x = self.lift_off
+        if x is not None and self.repositioning and not self.picking and last in x.after and text in x.before:
+            p = self.state["eef_pos"]
+            self.repositioning, self.lifting = False, 0
+            self.hold = (p + np.array([0.0, 0.0, x.up]), self.state["eef_quat"].copy(), OPEN)
+            self.lifts.append({"step": self.step, "z": float(p[2]), "rise": None})
 
     # ---------------- 发动作 ----------------
     def act(self):
@@ -123,7 +158,7 @@ class HoldMiddle(Cerebel):
             self.hist.push(state)
             self.state = state
             self.step += 1
-            return self._waited(state) if self.waiting else self._rested() if self.rest else None
+            return self._waited(state) if self.waiting else self._rested() if self.rest else self._lifted() if self.lifting is not None else None
         ev = super().observe(state)
         if self.picking:
             if self.cmd[-1] > 0 and float(state["obj_pos"][self.i_obj][2]) - self.z0 > LIFT:
@@ -140,6 +175,7 @@ class HoldMiddle(Cerebel):
         elif ev is not None and ev.kind == "done":
             self._stop(OPEN)
             self.held, self.rest = False, self.rest_steps if self.text in self.places else 0
+            self.last_done = self.text
         return ev
 
     def _waited(self, state):
@@ -166,6 +202,23 @@ class HoldMiddle(Cerebel):
         if nxt is not None:
             self._begin(nxt)
         return ev
+
+    def _lifted(self):
+        self.lifting += 1
+        if self.lifting < self.lift_off.steps:
+            return None
+        x, self.lifting = self.lifts[-1], None
+        nxt, self.pending = self.pending, None
+        x["rise"] = float(self.state["eef_pos"][2]) - x["z"]
+        if x["rise"] < self.lift_off.least:
+            self._stop(OPEN)
+            return self._event("handback", why="not_clear", rise=x["rise"], **({} if nxt is None else {"dropped": nxt}))
+        if nxt is not None:
+            self._begin(nxt)
+            return None
+        self.hold, r = None, self.start_regions[self.instruction]
+        self.repositioning = self.repositioner.start(self.state, r["pos_mean"], r["quat_mean_xyzw"])
+        return None
 
     def _event(self, kind, **info):
         return Event(kind, self.text, self.step, self.instr_step, 0, info)
