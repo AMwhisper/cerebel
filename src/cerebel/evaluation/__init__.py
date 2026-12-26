@@ -16,6 +16,7 @@
     handoff.py      小闭环的接线：分两段的中间层 StageMiddle、整链逐步记录 ChainLog、run_chain（直接用 cerebel.runtime 的循环）
     handoff_stats.py 小闭环的逐位比较、每回合的机制计数、整簇重抽与整簇符号翻转、各张报表
     handoff_extra.py 小闭环在基线批之后补的报表和核对（只作诊断）：失败分类、移位没到位、同一时点几何；同一步交接、噪声诊断前缀、起点
+    jam_stats.py    移位卡住的诊断：清单、肘部几何、接触归类、与正式批的核对、时序与末段、各张表（设计见 docs/gen2/reposition_jam.md）
     handoff_synth.py 小闭环的合成核对：在线的三个判断与离线首报逐回合相同
 评估层可以依赖训练数据和环境的对象表；中间层和上层不依赖它。
 """

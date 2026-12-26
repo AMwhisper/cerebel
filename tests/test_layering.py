@@ -64,11 +64,13 @@ RULES = {
     "cerebel.evaluation.handoff_design": ENV_AND_DATA + ("torch", "scipy", "cerebel.evaluation.place_labels", "cerebel.evaluation.confirm_score"),
     "cerebel.evaluation.handoff_stats": ENV_AND_DATA + ("torch", "scipy"),
     "cerebel.evaluation.handoff_extra": ENV_AND_DATA + ("torch", "scipy"),
+    "cerebel.evaluation.jam_stats": ENV_AND_DATA + ("torch", "scipy", "robosuite"),
     "cerebel.evaluation.handoff": SIM + ("h5py", "rclpy", "cerebel.data"),           # 小闭环的接线：场景由调用方给
     "cerebel.evaluation.handoff_synth": SIM + ("h5py", "rclpy", "cerebel.data"),
     # 子步记录器只读 sim.data（由场景传入），自己不载入 LIBERO；示教生成的设计与统计只用 numpy
     "cerebel.envs.libero.substeps": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),
     "cerebel.envs.libero.steplog": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),
+    "cerebel.envs.libero.armlog": SIM + ("h5py", "rclpy", "cerebel.data", "torch"),
     "cerebel.demogen.design": ENV_AND_DATA + ("torch", "scipy"),
     "cerebel.demogen.stats": ENV_AND_DATA + ("torch", "scipy"),
     "cerebel.demogen.labels": ENV_AND_DATA + ("torch", "scipy"),
