@@ -79,6 +79,11 @@ cerebel/
 │   │   ├── cap.py           # 移位器的子类 CapRepositioner（封顶 3 度 / 松开）、一条链的接线 run_chain、轻的手臂记录 LightArm、末步力矩拆分
 │   │   ├── cap_stats.py     # 从 State 重算移位每一步、逐位比较、选谁、两条判据、报表（只用 numpy，不导入移位器）
 │   │   ├── cap_synth.py     # 合成检查、假批次：python -m cerebel.evaluation.cap_synth
+│   │   ├── retreat_design.py # 放完先抬手，再移位：写死的数、各批清单（设计见 gen2/retreat.md）
+│   │   ├── retreat.py       # 中间层的子类 RetreatMiddle（退开 / 多等）、逐步记录 RetreatLog、run_retreat、离线算手指离碗沿多高 Clearance
+│   │   ├── retreat_stats.py # 从 State 重算插的步和移位、逐位比较、每个回合一行、配对差、两条判据、预测（只用 numpy，不导入中间层）
+│   │   ├── retreat_report.py # 各张表和按设计怎么读（只用 numpy）
+│   │   ├── retreat_synth.py # 合成检查、假批次：python -m cerebel.evaluation.retreat_synth
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
@@ -110,6 +115,7 @@ cerebel/
 │   ├── gen2_redirect.py     # 提起碗后换去向：map / run、verify b0 / run、verify b1 / run、verify b2；正式批 b2 默认拒绝运行，要加批准参数
 │   ├── gen2_pickwait.py     # 拿起、停住、等我说放哪儿：text / gate1 / teach / run、verify b2、memory、wait、card；前一步没过就拒绝
 │   ├── gen2_cap.py          # 移位封顶：synth / run、verify same、probe、first、formal；前一步没过、首批没选出来、换了提交都拒绝
+│   ├── gen2_retreat.py      # 放完先抬手：synth / run、verify old、main；前一步没过、之后改过代码都拒绝
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示
@@ -153,6 +159,7 @@ cerebel/
 │   ├── test_redirect.py             # 提起碗后换去向：设计原文不变、清单、合成边界例子、自洽和前缀核对（故意弄错一处）、正式批拒绝、报表在假批次上走完和该停就停
 │   ├── test_pickwait.py             # 拿起、停住、等我说放哪儿：设计原文不变、第一关、念出来与设计相同、评分和门槛的边界、自洽和比较（故意弄错一处）、报表在假批次上走完和该停就停
 │   ├── test_cap.py                  # 移位封顶：设计原文不变、清单、合成检查、核对（故意弄错一处）、预测的边界、正式批报表在假批次上走完和该停就停、拒绝运行
+│   ├── test_retreat.py              # 放完先抬手：设计原文不变、清单、合成检查、核对（故意弄错一处）、丢在移位和判据的边界、报表在假批次上走完和该停就停、拒绝运行
 │   ├── test_demogen.py              # 示教生成 v2：窗口长度、偏移轨迹、事件与过渡窗口、P1 统计；真实数据上的 β 与 P3 计数
 │   ├── test_mix_sampler.py          # G3b 第 1 关：采样器的合成小例（回退不对称、B 关、丢尾跨 epoch、长度与变体数不等；手写键、闭式期望、Bernstein 模拟）
 │   ├── test_config.py               # config.ROOT：默认是项目根目录，CEREBEL_ROOT 可以覆盖
