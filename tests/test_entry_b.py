@@ -6,6 +6,7 @@ import importlib.util
 import json
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -84,25 +85,45 @@ def test_synthetic_checks():
 
 
 def test_only_the_registered_differences_are_allowed():
-    """按在一半和按在结清以后，回话许不同的只有写死的几样，各自只在自己的情形里算数：多一句、少一句、换到别的步、换成别的话，都要报。"""
+    """按在一半和按在结清以后，回话许不同的只有写死的几样，各自只在自己的情形里算数：多一句、少一句、换到别的步、换成别的话，都要报。停还没有回音又说停，两边现在说的一样。"""
     root = syn.fake_root()
     pair = lambda way, k, word: [syn.Mid(root, way, k, word, how, until=5) for how in ("half", "late")]
     told = lambda t: sorted(x["text"] for x in t.told)
     seen = {}
-    for name, way, k, word in (("停撞上拿稳了", "备餐", 30, "停"), ("取消撞上拿稳了", "备餐", 30, "取消"), ("刚说出去的那句", "备餐", 37, "取消"), ("撞上做完", "备餐", 183, "取消"), ("停还没有回音又说停", "先停过再继续", 13, "停"), ("撞上换成", "换过地方", 64, "取消"), ("没有撞上什么", "备餐", 20, "取消")):
+    for name, way, k, word in (("停撞上拿稳了", "备餐", 30, "停"), ("取消撞上拿稳了", "备餐", 30, "取消"), ("刚说出去的那句", "备餐", 37, "取消"), ("撞上做完", "备餐", 183, "取消"), ("停还没有回音又说停，没有不同", "先停过再继续", 13, "停"), ("撞上换成", "换过地方", 64, "取消"), ("没有撞上什么，没有不同", "备餐", 20, "取消")):
         a, b = pair(way, k, word)
-        assert syn.unlike(a, b, word) == [] and (told(a) != told(b)) == (name != "没有撞上什么"), name
+        assert syn.unlike(a, b, word) == [] and (told(a) == told(b)) == ("没有不同" in name), name
         for t in (a, b):
             keep = list(t.told)
             t.told += [{"text": syn.WHERE, "step": k, "word": None, "kind": "ask"}] * 2      # 多问了两句（取消撞上拿稳了，按在一半的那边多问一句正好和另一边一样，要靠直接断言查）
             assert syn.unlike(a, b, word), name
             t.told[:] = keep
         a.k = b.k = k - 1                                           # 不在那一步，就不许
-        assert bool(syn.unlike(a, b, word)) == (name != "没有撞上什么"), name
+        assert bool(syn.unlike(a, b, word)) == ("没有不同" not in name), name
         a.k = b.k = k
         seen[name] = (a, b)
-    for one, other in (("停撞上拿稳了", "取消"), ("取消撞上拿稳了", "停"), ("撞上做完", "停"), ("停还没有回音又说停", "取消"), ("撞上换成", "停"), ("刚说出去的那句", "停")):      # 停的不许用在取消上，反过来也不许
+    for one, other in (("停撞上拿稳了", "取消"), ("取消撞上拿稳了", "停"), ("撞上做完", "停"), ("撞上换成", "停"), ("刚说出去的那句", "停")):      # 停的不许用在取消上，反过来也不许
         assert syn.unlike(*seen[one], other), one
+    a, b = seen["刚说出去的那句"]                                    # 另一侧要是没有回过那句"好"，或者回了两次、不在那一步，都要报
+    i = next(i for i, x in enumerate(b.told) if x["kind"] == "ok" and x["step"] == 37)
+    assert b.told[i]["word"] == next(x["word"] for x in a.told if x["text"] == syn.GONE)
+    keep = list(b.told)
+    for change in (lambda: b.told.pop(i), lambda: b.told.append(b.told[i]), lambda: b.told.__setitem__(i, dict(b.told[i], step=38)), lambda: b.told.__setitem__(i, dict(b.told[i], word=0))):
+        change()
+        assert syn.unlike(a, b, "取消"), "刚说出去的那句，另一侧的“好”不对"
+        b.told[:] = keep
+    assert not syn.unlike(a, b, "取消")
+
+
+def test_presses_in_a_row_are_the_registered_ones():
+    """连着按的清单：几串、每种都在；挑出来给故意弄错用的那些里，两批、三批、撞在同一步、补报、反例都有。"""
+    n = lambda few: Counter(j[0].__name__ for j in syn.burst_jobs(few))
+    assert n(False) == {"named": 4, "together": 4, "bursts": 28224 + 4320, "rechecked": 672} and set(n(True)) == set(n(False))
+    plans = [p for f, _, p in (j for j in syn.burst_jobs() if j[0] is syn.bursts)]
+    keys = lambda x: tuple(y for y in x if y in ("停", "取消"))
+    assert len(syn.KEYS) == len(set(syn.KEYS)) == 14 and {(keys(p[0][1]), keys(p[1][1]), p[1][0] - p[0][0]) for p in plans if len(p) == 2} == {(a, b, g) for a in syn.KEYS for b in syn.KEYS for g in (1, 2)}
+    assert all([k - p[0][0] for k, _ in p] == [0, 1, 2] for p in plans if len(p) == 3) and len({tuple(keys(x) for _, x in p) for p in plans if len(p) == 3}) == 6 ** 3
+    assert set(syn.REAL) <= {name for name, _ in syn.FAULTS}
 
 
 def test_fake_batch_and_deliberate_errors(script, tmp_path):

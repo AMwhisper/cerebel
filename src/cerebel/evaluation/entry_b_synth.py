@@ -1,4 +1,4 @@
-"""新入口 · 乙的合成检查和假批次（docs/gen2/new_entry.md 第 11 节第 3 条、补充第 5 节、"要补的一处漏洞"），不开仿真。
+"""新入口 · 乙的合成检查和假批次（docs/gen2/new_entry.md 第 11 节第 3 条、补充第 5 节、"要补的一处漏洞""要补的第二处漏洞"），不开仿真。
 
     python -m cerebel.evaluation.entry_b_synth
 真的装配（entry_rig）、真的传话（upper/relay）、真的执行器和运行循环；场景和策略是假的（Play）：正在做哪句，就照哪句做得成。
@@ -18,6 +18,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import cache
+from itertools import product
 from multiprocessing import Pool
 from pathlib import Path
 from unittest import mock
@@ -851,6 +852,11 @@ ASKING = {"取消": {"单说盘子、旧票、继续": ((), {3: ["盘子"], 8: [
           "停": {"继续，拿新票答": ((), {5: ["盘子"], 25: ["继续"], 45: None}), "换成盘子": ((), {25: ["换成盘子"]})}}
 
 
+def received(t):
+    """报过的事，另加 got：传话那边在第几步收到。停、继续、取消是在两步之间办的，下一步才报。"""
+    return [dict(e, got=e["step"] + (e["kind"] in ("paused", "unpaused") or e["kind"] == "cancelled" and not e["info"]["secure"])) for e in t.out["events"]]
+
+
 class Mid(Talk):
     """走到第 k 步按 word。how = half：在那一步的 env_step 里面、observe 以前按；late：那一步结清以后按。k 以后原来排的话都不说了，只说 then。"""
 
@@ -867,8 +873,7 @@ class Mid(Talk):
             if fresh is not None and i == k + fresh - 1 and self.issued:      # 下一步轮到它
                 r.answer("盘子", self.issued[-1][1])
         super().__init__(root, first, when, relay=r, until=k + until, on_step=look, **{how: {k: [word, *more]}})
-
-        self.events = [dict(e, got=e["step"] + (e["kind"] in ("paused", "unpaused") or e["kind"] == "cancelled" and not e["info"]["secure"])) for e in self.out["events"]]      # got：传话那边在第几步收到。停、继续、取消是在两步之间办的，下一步才报
+        self.events = received(self)
 
     def after(self, kind):
         """按下以后收到的这一种事。"""
@@ -890,11 +895,10 @@ def unlike(a, b, word):
         rules += [([], [WHERE])] if cancel else [([LATER], [WHERE])] if now(a, LATER) else []
     gone = next((t["word"] for t in a.told if t["text"] == GONE), None)
     if cancel and gone is not None and any(c["step"] == k - 1 for c in a.out["commands"] if c["kind"] == "instruct"):      # 刚说出去的那句
-        rules.append(([GONE], [t["text"] for t in b.told if t["word"] == gone and t["kind"] == "ok" and t["step"] == k]))
+        oks = [t["text"] for t in b.told if t["word"] == gone and t["kind"] == "ok" and t["step"] == k]
+        rules += [([GONE], oks)] if len(oks) == 1 else []           # 另一侧：同一句，当步恰好回过一次"好"
     if cancel and b.at("done"):
         rules.append((["做完了：备餐"], ["备餐做完了"]))
-    if not cancel and b.at("paused"):                               # 上一次停还没有回音，又说停
-        rules.append((["已经在停了"], ["好，这就停", "已经停着"]))
     if cancel and switched and switched[0] in rg.PLACES:
         rules.append(([f"换成“放到{switched[0]}”了"], [f"换成放到{switched[0]}了，之后接着做备餐"]))
     for p, q in rules:
@@ -1003,8 +1007,146 @@ def midstep(root, part=None, few=False):
     return bad
 
 
-CHECKS = (("听得懂哪些话", hearing), ("答放哪儿", answering), ("两个地方名都对得上", twins), ("没问就先说", early), ("被拒等于没说过", refusing), ("票", tickets), ("停、取消、继续、换", stopping), ("停着的时候说", paused), ("手上没有活", nothing), ("锁住以后", locking), ("重来、退出", again), ("放超时以后", overtime), ("Ctrl+C", interrupting), ("不启动", wont_start), ("别的线程", shouting), ("重放和插话", replays), ("照剧本打字", typing), ("记录改坏", spoiled), ("按在一步算到一半的时候", midstep))
-PARTS = {"按在一步算到一半的时候": 28}                                # 太长的一条，拆成几份一起跑
+# ======================================================================
+# 连着按：前一批刚被中间层处理、回音还没到，后一批就按下了（一次贴进好几行，或者以后由程序来说）
+# ======================================================================
+KEYS = tuple(p for n in (1, 2, 3) for p in product(("停", "取消"), repeat=n))      # 一批按什么：停、取消的任意 1～3 次，14 种
+TAILS = ((), ("打开上层抽屉",), ("放到盘子",), ("盘子",), ("继续",), ("换成盘子",))      # 最后一批后面跟着说的
+SPOTS = {"备餐": (3, 19, 28, 29, 33, 40, 49, 62, 125), "明说拿起碗": (28, 29, 37)}      # 头一批在第几步结清以后按
+SPOTS3 = {"备餐": (3, 28, 33, 49)}                                  # 三批的
+CLEAR = "取消了。做完的：没有；没做的：拿起碗、放到你说的地方、打开炉子"
+
+
+class Burst(Talk):
+    """plan：[(第几步, [话…]), …]，每批一项。头一批在那一步结清以后说；后面的，how = half：在那一步的 env_step 里面、observe 以前说；late：那一步结清以后说。头一批以后，原来排的话都不说了。"""
+
+    def __init__(self, root, way, plan, how, until=45):
+        first, when = WAYS[way]
+        self.plan, self.issued, self.modes = plan, [], []           # 发过的票：(第几步, 票)，每发一张叫一次慢上层；每步结清以后停没停
+        w = Play()
+        r = eb.Timed(rg.assemble(kit_of(w), w, root, lambda t: False).words, {}, on_ask=lambda n, where: self.issued.append((r._step, n)))
+        rest = dict(plan[1:])
+        super().__init__(root, first, {t: x for t, x in when.items() if t <= plan[0][0]}, relay=r, until=plan[-1][0] + until, on_step=lambda k, t: self.modes.append(t.rig.mid.mode),
+                         late={**dict(plan[:1]), **(rest if how == "late" else {})}, half=rest if how == "half" else {})
+        self.events = received(self)
+
+    def halts(self, step):
+        """在第几步收到的"停住了""取消了"。查完手补报的不算。"""
+        return [e for e in self.events if e["got"] == step and (e["kind"] == "paused" or e["kind"] == "cancelled" and not e["info"]["secure"])]
+
+
+SAME = {"下达的命令": lambda t: t.out["commands"], "动作": lambda t: t.cmds.tobytes(), "停没停": lambda t: t.modes, "发的票、叫慢上层的次数": lambda t: (t.issued, t.r._no), "拒的": lambda t: [(x["step"], x["text"]) for x in t.told if x["kind"] in ("no", "whole", "stale", "locked", "hint")],
+        "没有回话的": lambda t: [h["text"] for h in t.r.heard if not any(x["word"] == h["i"] for x in t.told)]}
+
+
+def bursts(root, way, plan):
+    """一串：后面的批次按在一半和按在结清以后，各走一遍，互相比；再各自直接断言。→ 问题。"""
+    bad, runs = [], {name: Burst(root, way, plan, how) for name, how in (("按在一半", "half"), ("按在结清以后", "late"))}
+    a, b = runs.values()
+    tag = f"{way}，" + "；".join(f"第 {k} 步“{'、'.join(x)}”" for k, x in plan)
+    for what, f in SAME.items():
+        say(bad, f"{tag}：")(f(a) == f(b), f"两种按法，{what}不同" + ("" if what == "动作" else f"：{f(a)}，{f(b)}"))
+    # 人听见的话也逐句相同（先后、步号不比）。只有一种不同：早就停着，取消撞上拿稳了，结清以后按的那边已经说过一句"继续以后再问"
+    x, y = (Counter(t["text"] for t in r.told) for r in (a, b))
+    hit = [k for k, x_ in plan[1:] if "取消" in x_ and any(e["got"] == k and e["kind"] in ("ask", "picked") for e in b.events)]
+    may = Counter([LATER] if any(t["text"] == LATER and t["step"] in hit for t in b.told) else [])
+    say(bad, f"{tag}：")(not x - y and y - x == may, f"两种按法，回话不同：{dict(x - y)}，{dict(y - x)}")
+    for name, t in runs.items():
+        _obeyed(say(bad, f"{tag}（{name}）："), t)
+    return bad
+
+
+def _obeyed(ok, t):
+    """每一批都真的送到了，下一步就生效；停着的时候手里没有票；最后一批只有停的，一定停住，后面的普通话都不接，继续、换要停满才动；最后一批有取消的，不会变成停着。"""
+    for k, x in t.plan:
+        want = "cancelled" if "取消" in x else "paused"             # 同一批里取消算数
+        ok([e["kind"] for e in t.halts(k + 1)] == [want], f"第 {k} 步按的，第 {k + 1} 步收到的是 {[e['kind'] for e in t.halts(k + 1)]}，应为 {want}")
+    ok(not t.live and not [s for s, _ in t.issued if t.modes[s - 1] == "paused"], f"停着的时候手里有票：{t.live}，{t.issued}")
+    ok(not SAME["没有回话的"](t), f"没有回话：{SAME['没有回话的'](t)}")
+    (k, x), n = t.plan[-1], len(t.modes)
+    after = t.modes[k:]                                             # 第 k + 1 步起
+    if "取消" in x:
+        ok("paused" not in after, "取消了，却停在暂停")
+        return
+    tail = [y for y in x if y != "停"]
+    left = next((k + 1 + i for i, m in enumerate(after) if m != "paused"), None)      # 第几步不再停着
+    since = next(s for s in range(k + 1, 0, -1) if t.modes[s - 2] != "paused" or s == 1)      # 从第几步停着的
+    held = t.cmds[since - 1: (left or n + 1) - 1]
+    ok(not np.abs(held[:, :6]).any() and (held[:, 6] >= 0).all(), "停着的时候手动了，或者张了爪")
+    moves = {e["got"]: e["info"] for e in t.events if e["kind"] == "unpaused" and e["got"] > k}
+    if tail and tail[0] in ("继续", "换成盘子"):
+        work = not any("取消" in y for _, y in t.plan)
+        if tail[0] == "继续":
+            ok((left is not None) == work, f"{'手上有活' if work else '手上没有活'}，说继续，第 {left} 步动了")
+        ok(left is None and not moves or left is not None and left - since >= 20 and moves.get(left, {}).get("steps", 0) >= 20, f"没有停满 20 步就动了：从第 {since} 步停，第 {left} 步动，{moves}")
+        ok(left is not None or any(y["kind"] in ("hint", "locked", "no") and y["step"] >= since + 20 for y in t.told), "没有动，也没有说为什么")
+    else:
+        ok(left is None and not moves and not [d for d in t.did if d[0] > k], f"喊了停，没有停住：第 {left} 步动了，下达 {t.did}")
+        ok(not tail or t.back(tail[0], -1) == ["no"] and t.said("在暂停", "no") == [k + 1], f"喊停以后说的“{''.join(tail)}”：回 {t.back(tail[0], -1) if tail else ''}")
+
+
+def together(root, way, how):
+    """"拿稳了"和"停住了"同一步送到，先来拿稳了：停着的时候一张票都不发，一次都不叫慢上层；继续以后恰好问一次，拿新票能答。停按在前一步算到一半、前一步结清以后。"""
+    bad = []
+    t = Mid(root, way, ASK - 1, "停", how, (), {25: ["继续"], 45: None})
+    ok = say(bad, f"{way}，第 {ASK - 1} 步停（{how}），第 {ASK} 步拿稳了：")
+    ok([e["kind"] for e in t.events if e["got"] == ASK] == ["ask" if way == "备餐" else "picked", "paused"], f"没有撞到：第 {ASK} 步收到 {[e['kind'] for e in t.events if e['got'] == ASK]}")
+    ok(not t.live and not [x for x in t.issued if x[0] < ASK + 25] and t.said(LATER) == [ASK], f"停着的时候发了票：{t.issued}，手里有票的步 {t.live[:3]}")
+    ok([s for s, _ in t.issued] == [ASK + 25] == t.said(WHERE) and t.r._no == 1 and t.did[-1][0] == ASK + 44 and t.back("盘子", -1) == ["ok"] and t.w.made == [PLATE], f"继续以后应当恰好问一次，拿新票能答：{t.issued}，问在 {t.said(WHERE)}，{t.did}，做成 {t.w.made}")
+    return bad
+
+
+def rechecked(root, k, d, how, keys, tail):
+    """第 k 步取消（手里拿着碗），过 10 步补报"碗还拿得稳"；第 k + d 步又按停、取消：新按的不许被那句补报吞掉。"""
+    bad = []
+    t = Burst(root, "备餐", [(k, ["取消"]), (k + d, [*keys, *tail])], how, until=30)
+    ok = say(bad, f"第 {k} 步取消，过 {d} 步按“{'、'.join((*keys, *tail))}”（{how}）：")
+    sure = [e["got"] for e in t.events if e["kind"] == "cancelled" and e["info"]["secure"]]
+    ok(sure == [k + 10] == t.said("碗还拿得稳"), f"补报在第 {sure} 步")
+    _obeyed(ok, t)
+    stop = "取消" not in keys
+    ok(t.said("停住了" if stop else "早就取消了") == [k + d + 1] and (not tail or tail == ("打开上层抽屉",) or stop or t.back("放到盘子") == (["ok"] if d + 1 >= 10 else ["no"])), f"新按的没有算数，或者后面的话接得不对：{[(x['step'], x['text']) for x in t.told[-5:]]}")
+    return bad
+
+
+NAMED = (                                                           # 审出来的两个反例：(两批, 每步人听见的话, 下达的, 每步停没停)。第二批的第几步写 0：按在一半的时候，传话那边记的还是上一步
+    ([(3, ["停", "取消"]), (4, ["停", "打开上层抽屉"])], [(1, "好，备餐：先拿起碗"), (3, "好，这就停"), (3, "好，这就取消"), (0, "好，这就停"), (4, CLEAR), (5, "停住了"), (5, f"不接“打开上层抽屉”：{rl.PAUSED_TEXT}")], [(0, pd.SKILL)], ["run"] * 3 + ["still"] + ["paused"] * 45),
+    ([(3, ["取消"]), (4, ["停", "取消", "打开上层抽屉"])], [(1, "好，备餐：先拿起碗"), (3, "好，这就取消"), (0, "好，这就停"), (0, "好，这就取消"), (4, CLEAR), (5, "早就取消了"), (6, "好，打开上层抽屉"), (22, "到位了，开始：打开上层抽屉"), (46, "做完了：打开上层抽屉")], [(0, pd.SKILL), (5, DRAWER)], ["run"] * 3 + ["still"] + ["run"] * 45))
+
+
+def named(root, i, how):
+    """审出来的两个反例，单独点名：逐步查下达的命令、动作、人听见的话，和第几步才接新话。"""
+    bad = []
+    plan, heard, did, modes = NAMED[i]
+    t = Burst(root, "备餐", plan, how)
+    ok = say(bad, f"反例{'一二'[i]}（{how}）：")
+    got, want = [(x["step"], x["text"]) for x in t.told], [(s or (3 if how == "half" else 4), x) for s, x in heard]
+    ok(sorted(got) == sorted(want), f"人听见的 {got}，应为 {want}")
+    ok(t.did == did and t.modes == modes, f"下达 {t.did}，停没停 {t.modes[:8]}")
+    ok(t.still(3) if modes[-1] == "paused" else t.still(3, 5) and t.w.made == [DRAWER], f"停住以后手动了，或者接的那句没有做：{t.w.made}")
+    return bad
+
+
+def burst_jobs(few=False):
+    """→ [(哪个检查, 参数…)]。few：每条规矩弄错的时候用，挑几种。"""
+    two = [(bursts, way, [(k, list(a)), (k + g, [*b, *x])]) for way, ks in SPOTS.items() for k in ks for a in KEYS for g in (1, 2) for b in KEYS for x in TAILS]
+    small = [p for p in KEYS if len(p) < 3]
+    three = [(bursts, way, [(k, list(a)), (k + 1, list(b)), (k + 2, [*c, *x])]) for way, ks in SPOTS3.items() for k in ks for a in small for b in small for c in small for x in TAILS[:5]]
+    hit = [(together, way, how) for way in ("备餐", "明说拿起碗") for how in ("half", "late")]
+    sure = [(rechecked, k, d, how, keys, tail) for k in (33, 40) for d in range(1, 15) for how in ("half", "late") for keys in (("停",), ("取消",), ("取消", "停"), ("停", "停")) for tail in ((), ("打开上层抽屉",), ("放到盘子",))]
+    if few:
+        two, three, sure = two[::197], three[::107], sure[::13]
+    return [*((named, i, how) for i in range(2) for how in ("half", "late")), *hit, *two, *three, *sure]
+
+
+def burst(root, part=None, few=False):
+    """两批、三批停和取消连着按，后面跟一句话或者不跟：按在一步算到一半和按在结清以后，命令、动作、停没停、票、拒的、回话都相同；每一批都真的送到；最后喊的是停就一定停住；拿稳了和停住了撞在同一步不发票；补报碗还拿得稳不吞新按的。"""
+    i, n = part or (0, 1)
+    return [x for f, *a in burst_jobs(few)[i::n] for x in f(root, *a)]
+
+
+CHECKS = (("听得懂哪些话", hearing), ("答放哪儿", answering), ("两个地方名都对得上", twins), ("没问就先说", early), ("被拒等于没说过", refusing), ("票", tickets), ("停、取消、继续、换", stopping), ("停着的时候说", paused), ("手上没有活", nothing), ("锁住以后", locking), ("重来、退出", again), ("放超时以后", overtime), ("Ctrl+C", interrupting), ("不启动", wont_start), ("别的线程", shouting), ("重放和插话", replays), ("照剧本打字", typing), ("记录改坏", spoiled), ("按在一步算到一半的时候", midstep), ("连着按", burst))
+PARTS = {"按在一步算到一半的时候": 28, "连着按": 84}                  # 太长的，拆成几份一起跑
 
 
 # ======================================================================
@@ -1074,8 +1216,9 @@ def _no_wait(real):
 def _lost_wait(real):
     """收到 paused 就算取消也有回音了。"""
     def paused(self, ev, info):
-        self._pend.clear()
-        return real(self, ev, info)
+        out = real(self, ev, info)
+        self._pend.clear()                                          # 要在换成"还没处理的那几样"以后再清
+        return out
     return paused
 
 
@@ -1376,6 +1519,43 @@ def _clears_line(real):
     return cancelled
 
 
+class Deaf:
+    """按了也不往下送。"""
+    step = 0
+    pause = cancel = lambda self: None
+
+
+def _press_once(real):
+    """上一次按的还没有回音，就不再真的按。"""
+    def press(self, i, kind):
+        keep = self.mid
+        if self._open and kind in self._pend:
+            self.mid = Deaf()
+        try:
+            return real(self, i, kind)
+        finally:
+            self.mid = keep
+    return press
+
+
+def _cross_off(*kinds):
+    """收到回音，自己一样样划掉，不去看中间层还有没有没处理的。"""
+    def make(real):
+        def got(self, ev, info):
+            keep = set(self._pend)
+            out = real(self, ev, info)
+            if not info.get("secure"):
+                self._pend = keep - set(kinds) - ({"stop"} if "pause" in info.get("voided", ()) else set())
+            return out
+        return got
+    return make
+
+
+def _asks_only():
+    """不留记号，全靠现问中间层。"""
+    return mock.patch.object(Relay, "_pend", property(lambda self: self.mid.pressed() if self._open and self.mid is not None else set(), lambda self, v: None), create=True)
+
+
 def _old_words(real):
     def handback(self, ev, info):
         n = len(self.told)
@@ -1396,6 +1576,7 @@ FAULTS = (                                                          # (弄错的
     ("装的时候不查开关和去向", (_skip_check("check_flow"),)), ("装的时候不查卡片", (_skip_check("check_cards"),)), ("空着就结束", (_swap(rg.Waiting, "idle", _idle),)), ("没有开手里有碗不乱接话", (_swap(Pausable, "_unfit", lambda real: lambda self, text: None),)), ("没有开放完一律退开", (_swap(HoldMiddle, "_rested", lambda real: lambda self: _plain(self, real)),)),
     ("打字的人听到没做成也不重来", (_swap(es.Human, "see", _deaf),)), ("重来以后接着往下打", (_swap(es.Human, "next", _carries_on),)), ("同一轮打第四次", (lambda: mock.patch.object(es.Human.__init__, "__defaults__", (es.SCRIPT, 4, es.QUIET)),)), ("卡住了也一直等", (_swap(es.Human, "stuck", lambda real: lambda self, now: False),)),
     ("取消以后送来的拿稳了照样记", (relay("_ask", _records_ask),)), ("收到取消了不再清一次", (relay("_on_cancelled", _keeps_state),)), ("上面两处都没有", (relay("_ask", _records_ask), relay("_on_cancelled", _keeps_state))), ("停也当成取消，不记要问", (relay("_ask", _stop_is_cancel),)), ("取消时把排着的新话也清掉", (relay("_on_cancelled", _clears_line),)),
+    ("上一次按的没有回音就不再按", (relay("_press", _press_once),)), ("收到回音一样样划掉", (relay("_on_paused", _cross_off("stop")), relay("_on_cancelled", _cross_off("cancel")))), ("全靠现问中间层，不留记号", (_asks_only,)), ("不再按，又一样样划掉（原来的写法）", (relay("_press", _press_once), relay("_on_paused", _cross_off("stop")), relay("_on_cancelled", _cross_off("cancel")))),
     ("放超时的回话漏了再说一次", (relay("_on_handback", _old_words),)), ("Ctrl+C 一按就硬断", (lambda: mock.patch.object(rg, "quit_first", lambda r: signal.default_int_handler),)),
     ("时刻表晚一步说", (lambda: mock.patch.object(bd, "times", _late(bd.times)),)), ("停的那句先按再说", (lambda: mock.patch.object(eb, "drive", _press_first(eb.drive)),)))
 
@@ -1419,6 +1600,9 @@ def _press_first(real):
     return drive
 
 
+REAL = ("收到停住了，就当取消也有回音", "上一次按的没有回音就不再按", "收到回音一样样划掉", "全靠现问中间层，不留记号", "不再按，又一样样划掉（原来的写法）")      # 这几种要靠结果对不上查出来，跑到报错的不算
+
+
 @contextmanager
 def _all(*patches):
     with patches[0]():
@@ -1438,8 +1622,10 @@ def caught(job):
             if f is spoiled:                                        # 查的是核对的程序，和规矩弄没弄错无关
                 continue
             try:
-                bad = f(root, 2) if f is replays else f(root, 40) if f is shouting else f(root, few=True) if f is midstep else f(root)
-            except Exception as e:                                  # 弄错以后跑到报错，也是查出来了
+                bad = f(root, 2) if f is replays else f(root, 40) if f is shouting else f(root, few=True) if f in (midstep, burst) else f(root)
+            except Exception as e:                                  # 弄错以后跑到报错，也是查出来了（REAL 里的不算）
+                if FAULTS[i][0] in REAL:
+                    continue
                 bad = [f"报错 {type(e).__name__}：{e}"]
             if bad:
                 out[name] = (len(bad), str(bad[0])[:300])

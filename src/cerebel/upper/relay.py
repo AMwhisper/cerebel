@@ -1,7 +1,7 @@
-"""传话的上层（设计见 docs/gen2/new_entry.md 第 9、10 节和"乙"那一节的补充）：把人说的话变成命令。只管传话，不猜意思；以后由大模型替换它。只依赖 protocols。
+"""传话的上层（设计见 docs/gen2/new_entry.md 第 9、10 节和"乙"的补充、两处漏洞）：把人说的话变成命令。只管传话，不猜意思；以后由大模型替换它。只依赖 protocols。
 
     relay = Relay(words, out=打印)          # words：听得懂哪些话（Words），启动时由装配算好（evaluation/entry_rig.py）
-    relay.mid = 中间层                       # 只用它的 pause()、cancel()、step
+    relay.mid = 中间层                       # 只用它的 pause()、cancel()、step，和 pressed()：收下了、还没处理的停、取消有哪几种（entry_rig.Waiting）
     relay.say("停")                          # 人说的，哪条线程都能叫
     relay.answer("盘子", 票)                 # 慢上层的口：只收带票的地方名，别的都不收
     run_skill_episode(relay, mid, ...)       # tick_every = 1：一步只处理一句
@@ -10,6 +10,7 @@
   停、取消    不排队，当场按（runtime/pause.py 的那两个按钮，别的线程可以按）。它们以前说的、还没轮到的话，先记着的早答，没用掉的票，都作废，逐句回一声。
               之后说的话要等收到 paused、cancelled 才处理。一轮没开始、正在重来的时候说：只回一句，不带进下一轮
               按的时候可能一步正算到一半，这一步的消息还在后面：取消以后才送到的"拿稳了"不算在问；收到"取消了"时再清一次，别的消息写回来的也不留
+              每次都真的按，不因为上一次的还没有回音就省掉：上一次的可能已经处理完了。按下就记着（_pend），一直留到收到回音；收到时整个换成中间层还没处理的那几样，不自己一样样划掉
   别的话      排队，一步处理一句，按说的先后。停着的时候说的普通的话不接，也不留着
   停着的时候说的"盘子""放到盘子""只放到盘子"也不接、不记；继续以后拿稳了照样问。先说的规矩只管没停着的时候
   地方名      它问了才算回答。正在拿、还没问就先说的（"放到盘子""只放到盘子"也一样）先记着，拿稳了自动答，说了几次算最后一次。别的时候单说地方名不算
@@ -91,7 +92,7 @@ class Relay:
     def _clear(self):
         """新的一轮。排着的话留着：上一轮说了"重来"以后又说的，下一轮做。"""
         self._s, self._snap = State(), None
-        self._pend = set()                                          # 按了、还没收到回音的停、取消
+        self._pend = set()                                          # 按了、还没收到回音的停、取消。只问中间层不行："拿稳了"和"停住了"同一步送到时，那边已经处理完，这边还没收到
         self._paused = self._locked = self._placed = False          # 停着；锁住了；"放好了"已经说过，还没退开
         self._word = self._note = None                              # 刚说出去、还不知道接没接的那句；接了以后说什么
         self._used, self._step = -1, 0
@@ -145,7 +146,7 @@ class Relay:
             self._snap = replace(self._snap, early=None, ticket=None)
 
     def _press(self, i, kind):
-        """停、取消：当场按。"""
+        """停、取消：当场按，每次都真的按。上一次按的可能刚处理完、回音还没到，不能拿它顶这一次；早就停了、取消了的，中间层自己会回一句。"""
         self._void()
         if not self._open:
             self._tell("nothing", "这会儿没有在做的，不用" + ("停" if kind == "stop" else "取消"), i)
@@ -157,9 +158,6 @@ class Relay:
             self._s = State()
             self._snap = None if self._snap is None else State()
             self._note = None
-        if kind in self._pend:                                      # 上一次按的还没有回音：它一定会生效，不再按一次
-            self._tell("pressed", "已经在" + ("停" if kind == "stop" else "取消") + "了", i)
-            return
         self._pend.add(kind)
         self._tell("pressed", "好，这就" + ("停" if kind == "stop" else "取消"), i)
         self.mid.pause() if kind == "stop" else self.mid.cancel()
@@ -289,9 +287,9 @@ class Relay:
         return self._tell("no", f"不接：{text}", i)
 
     def _on_paused(self, ev, info):
-        self._pend.discard("stop")
         self._paused = True
         self._tell("paused", "已经停着" if info.get("already") else "停住了")
+        self._pend = self.mid.pressed()
 
     def _on_unpaused(self, ev, info):
         self._paused, to = False, info.get("switched")
@@ -312,15 +310,11 @@ class Relay:
         if info.get("secure"):                                      # 取消以后又查了一窗：手里还拿着碗
             return self._tell("secure", "碗还拿得稳。接下来只能说放到哪儿")
         self._s, self._snap = State(), None                         # 按下以后，那一步的消息可能又写回来一些：再清一次。排着的新话（_line）不动
-        self._pend.discard("cancel")
-        if "pause" in info.get("voided", ()):
-            self._pend.discard("stop")
         self._paused, self._locked = False, self._locked or bool(info.get("locked"))
         self._placed = False
-        if info.get("already"):
-            return self._tell("cancelled", "早就取消了" + (f"。{LOCKED}" if self._locked else ""))
         say = lambda xs: "、".join(self.words.short(x) for x in xs) or "没有"
-        return self._tell("cancelled", f"取消了。做完的：{say(info.get('finished', ()))}；没做的：{say(info.get('undone', ()))}" + (f"。{LOCKED}" if self._locked else ""))
+        self._tell("cancelled", ("早就取消了" if info.get("already") else f"取消了。做完的：{say(info.get('finished', ()))}；没做的：{say(info.get('undone', ()))}") + (f"。{LOCKED}" if self._locked else ""))
+        self._pend = self.mid.pressed()
 
     def _on_done(self, ev, info):
         if self._s.card is not None and info.get("why") != "complete":
@@ -363,13 +357,18 @@ if __name__ == "__main__":
         step = 0
 
         def __init__(self):
-            self.log = []
+            self.log, self.new = [], set()
 
         def pause(self):
             self.log.append("pause")
+            self.new.add("stop")
 
         def cancel(self):
             self.log.append("cancel")
+            self.new.add("cancel")
+
+        def pressed(self):
+            return set(self.new)
     W = Words(places={"炉子": "S", "盘子": "P"}, say={"放到盘子": "P", "打开炉子": "F", "拿起碗": "拿"}, only={"只放到盘子": "P"}, phrases={"备餐": "rule-2"}, pick="拿", answers={"rule-2": {"P": "盘子"}})
     assert [W.parse(x) for x in ("  停。", "换成 盘子！", "“备餐”", "开饭", "换成备餐")] == [("stop", "停"), ("swap", "盘子"), ("phrase", "备餐"), ("?", "开饭"), ("?", "换成备餐")]
     r = Relay(W)
@@ -392,8 +391,19 @@ if __name__ == "__main__":
     r.say("拿起碗")
     assert r.on_tick(1).instruction == "拿" and r.on_tick(2).kind == "continue"
     r.say("取消")
+    m.new.clear()                                                   # 中间层处理了，回音还没到
     r.on_event(Event("picked", "拿", 30, 30, 0, {}))
     r.on_event(Event("cancelled", "拿", 30, 0, 0, {"secure": None}))
     r.say("盘子")
     assert r.on_tick(31).kind == "continue" and r.told[-1]["kind"] == "whole" and r._s == State() and not any(t["kind"] in ("ask", "ask_later") for t in r.told if t["round"] == 2)
+    m.log.clear()
+    r.say("取消")
+    m.new.clear()                                                   # 又处理了，回音还没到，这时又说停：照样真的按，等到它自己的回音才处理后面的话
+    r.say("停")
+    r.say("打开炉子")
+    r.on_event(Event("cancelled", "拿", 32, 0, 0, {"secure": None, "already": True, "voided": ["pause"]}))
+    assert m.log == ["cancel", "pause"] and r._pend == {"stop"} and r.on_tick(33).kind == "continue" and r.told[-1]["text"] == "早就取消了"
+    m.new.clear()
+    r.on_event(Event("paused", "拿", 33, 0, 0, {}))
+    assert not r._pend and r.on_tick(34).kind == "continue" and r.told[-1]["text"].startswith("不接“打开炉子”")
     print("传话的上层自检通过")

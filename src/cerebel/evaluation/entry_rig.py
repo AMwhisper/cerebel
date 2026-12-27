@@ -40,8 +40,13 @@ class WontStart(ValueError):
 
 
 class Waiting(Pausable):
-    """只多一样：永远不算空着。没有活的时候由外面这层停在原地（Pausable 本来就会），循环接着走，等人说话。"""
+    """只多两样，规矩不变。一，永远不算空着：没有活的时候由外面这层停在原地（Pausable 本来就会），循环接着走，等人说话。二，看得到还没处理的停、取消（pressed）。"""
     idle = False
+
+    def pressed(self):
+        """收下了、还没处理的停、取消有哪几种（stop、cancel）。只看，不改；哪条线程都能叫。"""
+        with self._key:
+            return {{"pause": "stop", "cancel": "cancel"}[k] for k, _ in self._asked if k in ("pause", "cancel")}
 
 
 @dataclass

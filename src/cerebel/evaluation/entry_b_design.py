@@ -8,7 +8,7 @@
   cut   run 那 30 个，手里拿着碗的时候插一句不该接的，和新跑的 run 比
 时刻表（times）从旧记录推：换成打的字，步数照旧。
 """
-OUT = "runs/gen2_entry_b_fix2"                                      # 第一遍在 runs/gen2_entry_b：打字没有走完；第二遍在 runs/gen2_entry_b_fix：审出取消按在一步算到一半时的漏洞。每次补了都换目录全部重跑
+OUT = "runs/gen2_entry_b_fix3"                                      # 第一遍在 runs/gen2_entry_b：打字没有走完；第二遍在 runs/gen2_entry_b_fix：审出取消按在一步算到一半时的漏洞；第三遍在 runs/gen2_entry_b_fix2：审出停、取消连着说时停会被吞。每次补了都换目录全部重跑
 GROUPS = ("run", "stop", "drop", "swap", "card")
 BATCHES = ("replay", "cut")                                         # 跑两批：重放（上面五样一起）、插话
 OLD_B, OLD_FIX = "runs/gen2_stopgo_b", "runs/gen2_stopgo_fix3"
