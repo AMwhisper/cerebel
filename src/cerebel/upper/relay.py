@@ -346,7 +346,9 @@ class Relay:
         which = (info.get("which") or [ev.instruction])[0]          # 照卡片做的，instruction 写的是卡片名
         if why == "timeout" and which not in self.words.places.values():
             return self._tell("handback", f"超时，没做成：{self.words.short(which)}。可以说别的", i)
-        what = {"not_picked": "没拿起来", "timeout": f"超时，没做成：{self.words.short(which)}", "not_clear": "手没有退开"}.get(why, "没拿稳")
+        if why == "timeout":                                        # 放超时：没张过爪、碗还拿稳着的，规矩准许再说一次放到哪儿
+            return self._tell("handback", f"超时，没做成：{self.words.short(which)}。碗还拿稳着的话，可以再说一次放到哪儿；不然就取消，或者重来", i)
+        what = {"not_picked": "没拿起来", "not_clear": "手没有退开"}.get(why, "没拿稳")
         return self._tell("handback", f"{what}。" + (LOCKED if self._locked else "可以取消，或者重来"), i)
 
 

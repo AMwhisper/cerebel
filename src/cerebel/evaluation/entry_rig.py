@@ -26,7 +26,7 @@ from cerebel.runtime.cards import CardStore
 from cerebel.runtime.pause import Pausable
 from cerebel.runtime.pickwait import HoldMiddle, SlotMiddle
 from cerebel.runtime.skills import run_skill_episode
-from cerebel.upper.relay import Words
+from cerebel.upper.relay import QUIT, Words
 
 PLACES = {NAMES[k]: TEXT[k] for k in SOURCES}                       # 炉子、柜顶、盘子
 SAY = {"拿起碗": PICK, **{f"放到{k}": v for k, v in PLACES.items()}, "打开炉子": STOVE, "打开中层抽屉": OTHERS[0], "打开上层抽屉": OTHERS[3], "把碗放进上层抽屉": OTHERS[4], "把酒瓶放到柜顶": OTHERS[2], "把酒瓶放到酒架": OTHERS[10], "把盘子推到炉子前": OTHERS[6], "把奶酪放进碗里": OTHERS[7]}
@@ -75,6 +75,18 @@ def teach(root):
     from cerebel.evaluation.pickwait_synth import teach as old
     old(Path(root))
     return Path(root)
+
+
+def quit_first(relay):
+    """Ctrl+C 怎么办：第一次和关输入走同一条路，当作说了"退出"，这一轮存好再走；再按一次才硬断。→ 给 signal.signal 用的函数。"""
+    hit = []
+
+    def handler(signum, frame):
+        if hit:
+            raise KeyboardInterrupt
+        hit.append(signum)
+        relay.say(QUIT)
+    return handler
 
 
 def check_flow(flow):

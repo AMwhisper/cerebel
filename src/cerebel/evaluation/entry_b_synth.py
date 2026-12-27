@@ -10,6 +10,7 @@ import copy
 import json
 import os
 import shutil
+import signal
 import tempfile
 import threading
 import time
@@ -261,9 +262,6 @@ def early(root):
         ok(t.back("盘子") == ["early", "void"] and len(t.did) == 1 and (word == "取消" or t.said("放到哪儿？") != []), f"先记着，又说{word}：{t.did}，{t.kinds}")
     t = Talk(root, "备餐", {5: ["盘子"]}, until=340, edit=lambda rig: setattr(rig.core, "limits", {**rig.core.limits, "pick": 18}))
     ok(t.back("盘子") == ["early", "void"] and t.said("没拿起来") == [18] and len(t.did) == 1, f"没拿起来：{t.kinds}")
-    for never, text in ((FIRE, "超时，没做成：打开炉子。可以说别的"), (TOP, "超时，没做成：放到柜顶。可以取消，或者重来")):
-        t = Talk(root, "备餐", {33: ["柜顶"]}, until=560, never=(never,), edit=lambda rig: setattr(rig.core, "limits", {"pick": 300, "place": 60, "other": 60}))
-        ok(len(t.said(text)) == 1 and t.r._s == State(), f"超时怎么说：{[x['text'] for x in t.told][-3:]}")
     # 早答只管这一次拿起
     t = Talk(root, "备餐", {5: ["盘子"], 8: ["取消"], 30: ["备餐"]}, until=120)
     ok(t.did == [(0, pd.SKILL), (30, pd.SKILL)] and t.kinds.count("ask") == 1 and t.r._s.ticket == 1 and "放到你说的地方" in next(x["text"] for x in t.told if x["kind"] == "cancelled"), f"取消以后再拿一次：{t.did}，{t.kinds}")
@@ -667,46 +665,121 @@ def replays(root, n=8):
     return bad
 
 
+FLOPS = {1: {"never": (PLATE,)}, 3: {"never": (STOVE_AT,)}, 5: {"never": (PLATE,)}}      # 第几次走的假场景里，哪儿放不成：三轮都是头一次没做成、第二次走完
+
+
 def typing(root):
-    """照剧本打字的人（和正式走一遍是同一份剧本、同一个人），假场景里三轮从头走完：每句话都有该有的回话，停和取消最多隔一步，没有丢的、重的。"""
-    bad = bs.typed_check(*fake_session(root), es.WANT)[1]
+    """照剧本打字的人（和正式走一遍是同一份剧本、同一个人），假场景里从头走。都做得成：三轮一次走完。每轮头一次没做成：说重来，第二次走完，没走完的也核。三次都没走完、90 秒什么都没等到：说退出，算没过。开抽屉没做成，本来就算走到。"""
+    bad = []
+    S, R, h = fake_session(root)
+    rows, tries, b = bs.typed_check(S, R)
+    say(bad, "都做得成：")(not b and [x[:3] for x in tries] == [(1, 1, True), (2, 1, True), (3, 1, True)] and len(rows) == 28 and h.over and not h.lost, f"{b[:3]}，{tries}")
+    S, R, h = fake_session(root, FLOPS)
+    rows, tries, b = bs.typed_check(S, R)
+    ok = say(bad, "每轮头一次没做成：")
+    ok(not b and [x[:3] for x in tries] == [(p, n, n == 2) for p in (1, 2, 3) for n in (1, 2)] and all("没做成" in x[3] for x in tries if not x[2]) and h.log == [(a, c, d, e) for a, c, d, e in tries], f"{b[:3]}，{tries}，{h.log}")
+    ok([[x["text"] for x in s["heard"]][-1] for s in S] == ["重来"] * 5 + ["退出"] and [s["seed"] for s in S] == [1000 * i for i in range(6)] and [x["word"] for x in rows if x["part"] == 1 and x["try"] == 1] == ["开饭", "备餐", "放到柜顶", "停", "换成盘子", "重来"], f"说的话 {[[x['text'] for x in s['heard']] for s in S]}")
+    S, R, h = fake_session(root, {n: {"never": (PLATE,)} for n in range(1, 9)})
+    ok = say(bad, "三次都没走完：")
+    ok(h.lost and h.over and len(S) == 3 and [s["finish"] for s in S] == ["重来", "重来", "退出"] and [x[:3] for x in h.log] == [(1, 1, False), (1, 2, False), (1, 3, False)] and bs.typed_check(S, R)[2], f"{h.log}，{[s['finish'] for s in S]}，{bs.typed_check(S, R)[2][:2]}")
+    S, R, h = fake_session(root, deaf="手也退开了")                 # 该听到的那句没有出现，也没有没做成
+    ok = say(bad, "90 秒什么都没等到：")
+    ok(not h.over and len(S) == 1 and S[0]["finish"] == "退出" and S[0]["heard"][-1]["text"] == "退出" and bs.typed_check(S, R)[2] and S[0]["steps"] / 20 - S[0]["heard"][-2]["step"] / 20 > 90, f"{[s['finish'] for s in S]}，{[x['text'] for s in S for x in s['heard']]}")
+    S, R, h = fake_session(root, {1: {"pick": 18}})
+    rows, tries, b = bs.typed_check(S, R)
+    say(bad, "没拿起来：")(not b and tries[0][:3] == (1, 1, False) and "没拿起来" in tries[0][3] and [x["word"] for x in rows][:3] == ["开饭", "备餐", "重来"], f"{b[:3]}，{tries}")
+    S, R, h = fake_session(root, {1: {"never": (DRAWER,)}})
+    rows, tries, b = bs.typed_check(S, R)
+    say(bad, "开抽屉没做成：")(not b and [x[:3] for x in tries] == [(1, 1, True), (2, 1, True), (3, 1, True)], f"本来就算走到：{b[:3]}，{tries}")
     return bad
 
 
-def fake_session(root):
-    """→ (每轮一行, 每轮逐步的)。人看到的就是脚本会打印的那些字。"""
-    human, lines, session, rounds, relay, marks, n = es.Human(), [], [], [], None, (0, 0), 0
-    clock = lambda: total[0] / 20                                   # 20 步/秒
-    total = [0]
+def overtime(root):
+    """放超时以后再说放哪儿：没张过爪、碗还拿稳着的，接，只做这一句；张过爪的、没拿稳的，不接。回话把这条路说清楚。别的活超时，说可以说别的。"""
+    bad, text = [], "超时，没做成：放到柜顶。碗还拿稳着的话，可以再说一次放到哪儿；不然就取消，或者重来"
+    short = lambda rig: setattr(rig.core, "limits", {"pick": 300, "place": 60, "other": 60})
+    for name, kw, want, why in (("没张过爪，还拿稳", {"place": (999, 999)}, "ok", ""), ("张过爪", {"place": (12, 999)}, "no", "手可能还在碗里"), ("没张过爪，这一步不稳", {"place": (999, 999), "shaky": (105,)}, "no", "还没拿稳")):
+        w = Play(**kw)
 
-    def out(r):
-        lines.append(r["text"])
-        human.see(clock(), r["text"])
+        def on_step(k, t, w=w):
+            if k == 100:
+                w.place = (12, 15)                                  # 再说一次，这回放得成
+        t = Talk(root, "备餐", {33: ["柜顶"], 101: ["盘子"], 105: ["放到盘子"]}, until=330, world=w, edit=short, on_step=on_step)
+        ok = say(bad, f"放超时，{name}：")
+        ok(t.said(text) == [93] and t.back("盘子") == ["whole"] and t.back("放到盘子") == [want] and (want == "ok" or t.said(why) == [105]), f"{[(x['step'], x['text']) for x in t.told][-5:]}")
+        ok(t.w.made == ([PLATE] if want == "ok" else []) and not t.w.fell and not t.core.locked, f"做成 {t.w.made}")
+    t = Talk(root, "备餐", {33: ["柜顶"], 260: ["打开上层抽屉"]}, until=330, never=(FIRE,), edit=short)
+    say(bad)(len(t.said("超时，没做成：打开炉子。可以说别的")) == 1 and t.made(TOP, DRAWER) and t.r._s == State(), f"开炉子超时，再说别的：{[x['text'] for x in t.told][-4:]}，{t.w.made}")
+    return bad
+
+
+def interrupting(root):
+    """Ctrl+C：第一次当作说了"退出"，这一轮照常结束、存得下来；正在复位的时候按，下一轮一开始就退出；再按一次才硬断。"""
+    bad, was = [], signal.getsignal(signal.SIGINT)
+    ok = say(bad)
+    words = rg.assemble(kit_of(Play()), Play(), root, lambda t: False).words
+    try:
+        r = eb.Timed(words, {})
+        signal.signal(signal.SIGINT, rg.quit_first(r))
+        t = Talk(root, "备餐", {41: ["盘子"]}, relay=r, until=200, on_step=lambda k, t: os.kill(os.getpid(), signal.SIGINT) if k == 40 else None)
+        ok(t.out["finish"] == "退出" and t.out["steps"] == 41 and [h["text"] for h in r.heard] == ["备餐", "退出", "盘子"] and t.back("盘子") == ["void"], f"按一次：{t.out['finish']}，{t.out['steps']}，{t.kinds}")
+        hard = False
+        try:
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(0.01)
+        except KeyboardInterrupt:
+            hard = True
+        ok(hard, "再按一次，没有硬断")
+        r = eb.Timed(words, {})
+        signal.signal(signal.SIGINT, rg.quit_first(r))
+        os.kill(os.getpid(), signal.SIGINT)                         # 还没开始（正在复位）
+        time.sleep(0.01)
+        t = Talk(root, None, relay=r, until=50)
+        ok(t.out["finish"] == "退出" and t.out["steps"] == 0, f"正在复位的时候按：{t.out['finish']}，{t.out['steps']} 步")
+    except KeyboardInterrupt:
+        bad.append("按一次就硬断了")
+    finally:
+        signal.signal(signal.SIGINT, was)
+    return bad
+
+
+def fake_session(root, worlds=None, deaf=None, human=None):
+    """→ (每次一行, 每次逐步的, 打字的人)。人看到的就是脚本会打印的那些字。worlds：{第几次走: 假场景哪儿做不成}。deaf：有这几个字的那一行不给他看。"""
+    human, session, rounds, relay, marks, n, total = human or es.Human(), [], [], None, (0, 0), 0, [0]
+    clock = lambda: total[0] / 20                                   # 20 步/秒
+
+    def see(line):
+        if deaf is None or deaf not in line:
+            human.see(clock(), line)
     while True:
         n += 1
-        w = Play(place=(60, 65), need=90)                                    # 放得慢一点，像真的：过 1 秒喊停的时候碗还在手里
+        kw = dict((worlds or {}).get(n, {}))
+        pick = kw.pop("pick", None)
+        w = Play(**{"place": (60, 65), "need": 90, **kw})           # 放得慢一点，像真的：过 1 秒喊停的时候碗还在手里
         kit, seed = kit_of(w), 1000 * (n - 1)
         state = w.reset(seed=seed)
         rig = rg.assemble(kit, w, root, lambda t: w.check(kit.goals[t]))
         w.core = rig.core
+        if pick is not None:
+            rig.core.limits = {**rig.core.limits, "pick": pick}
         if relay is None:
-            relay = Relay(rig.words, out=out)
+            relay = Relay(rig.words, out=lambda r: see(r["text"]))
         steps = rg.Steps(rig, state)
-        human.see(clock(), f"——第 {n} 轮。说吧——")
+        see(f"——第 {n} 轮。说吧——")
 
         def on_step(k, now):
             steps.add(now)
             total[0] += 1
-            x = human.next(clock())
+            x = human.next(clock()) or (es.QUIT if human.stuck(clock()) and relay.heard[-1]["text"] != es.QUIT else None)
             if x is not None:
                 time.sleep(0.0005)                                  # 真的时刻要分得出先后
                 relay.say(x)
-        r = rg.drive(rig, relay, w, state, seed, on_step=on_step, max_steps=3000)
+        r = rg.drive(rig, relay, w, state, seed, on_step=on_step, max_steps=5000)
         (i, j), marks = marks, (len(relay.heard), len(relay.told))
-        session.append(json.loads(json.dumps({"round": n, "seed": seed, "heard": relay.heard[i:], "told": relay.told[j:], **{k: r[k] for k in ("commands", "events", "layer", "steps", "finish")}})))
+        session.append(json.loads(json.dumps({"round": n, "seed": seed, "heard": relay.heard[i: marks[0]], "told": relay.told[j: marks[1]], **{k: r[k] for k in ("commands", "events", "layer", "steps", "finish")}})))
         rounds.append({k: np.array(v) for k, v in steps.rows.items()})
         if r["finish"] != "重来":
-            return session, rounds
+            return session, rounds, human
 
 
 def spoiled(root):
@@ -745,8 +818,8 @@ def spoiled(root):
         f(r)
         bad += [] if sy.caught_by(lambda r=r: c(r)) else [f"插话改坏（{name}），没有查出来"]
     # 打字
-    S, R = fake_session(root)
-    go = lambda s, r: bs.typed_check(s, r, es.WANT)[1]
+    S, R, _ = fake_session(root)
+    go = lambda s, r: bs.typed_check(s, r)[2]
     stop = next(h["step"] for h in S[0]["heard"] if h["text"] == "停")
     for name, f in {"丢了一句": lambda s, r: s[0]["heard"].pop(3), "两句换了次序": lambda s, r: s[0]["heard"].reverse(), "有一句没有回话": lambda s, r: s[1].update(told=[x for x in s[1]["told"] if x["kind"] != "early"]), "回的意思不对": lambda s, r: next(x for x in s[0]["told"] if x["kind"] == "hint").update(text="没有停着的活"), "停晚了两步": lambda s, r: next(e for e in s[0]["events"] if e["kind"] == "paused").update(step=stop + 2),
                     "停着时动了": lambda s, r: r[0]["cmd"].__setitem__((stop + 5, 0), 0.1), "停着时爪子动了": lambda s, r: r[0]["cmd"].__setitem__((stop + 5, 6), -1.0), "停着时记成没停": lambda s, r: r[0]["mode"].__setitem__(stop + 5, "run"), "一句做了两遍": lambda s, r: s[2]["commands"].append({"step": 3, "kind": "instruct", "instruction": PICK}), "少一轮": lambda s, r: (s.pop(), r.pop()), "种子没有加": lambda s, r: s[1].update(seed=0), "最后不是说退出": lambda s, r: s[2].update(finish="idle"),
@@ -754,10 +827,20 @@ def spoiled(root):
         s, r = copy.deepcopy(S), copy.deepcopy(R)
         f(s, r)
         bad += [] if sy.caught_by(lambda s=s, r=r: go(s, r)) else [f"打字改坏（{name}），没有查出来"]
+    # 有没走完的几次
+    S, R, _ = fake_session(root, FLOPS)
+    stop = next(h["step"] for h in S[0]["heard"] if h["text"] == "停")
+    fail = lambda s: next(t for t in s["told"] if t["kind"] == "handback")
+    bad += [f"有没走完的，没改坏的却报了 {go(S, R)[:3]}"] if go(S, R) else []
+    for name, f in {"没走完的那次，没做成说成别的": lambda s, r: fail(s[0]).update(text="放好了"), "没走完的那次，停着时动了": lambda s, r: r[0]["cmd"].__setitem__((stop + 5, 0), 0.1), "没走完的那次，丢了一句": lambda s, r: s[2]["heard"].pop(1), "没走完的那次，有一句没有回话": lambda s, r: s[2].update(told=[t for t in s[2]["told"] if t["kind"] != "early"]), "没有没做成就重来": lambda s, r: s[4]["told"].remove(fail(s[4])),
+                    "少留了没走完的一次": lambda s, r: (s.pop(2), r.pop(2)), "走完的那次没有了": lambda s, r: (s.pop(1), r.pop(1)), "重来以后不是从头打": lambda s, r: s[1]["heard"].pop(0), "没走完的那次，接都没接": lambda s, r: s[0].update(told=[t for t in s[0]["told"] if t["kind"] != "sent"])}.items():
+        s, r = copy.deepcopy(S), copy.deepcopy(R)
+        f(s, r)
+        bad += [] if sy.caught_by(lambda s=s, r=r: go(s, r)) else [f"打字改坏（{name}），没有查出来"]
     return bad
 
 
-CHECKS = (("听得懂哪些话", hearing), ("答放哪儿", answering), ("两个地方名都对得上", twins), ("没问就先说", early), ("被拒等于没说过", refusing), ("票", tickets), ("停、取消、继续、换", stopping), ("停着的时候说", paused), ("手上没有活", nothing), ("锁住以后", locking), ("重来、退出", again), ("不启动", wont_start), ("别的线程", shouting), ("重放和插话", replays), ("照剧本打字", typing), ("记录改坏", spoiled))
+CHECKS = (("听得懂哪些话", hearing), ("答放哪儿", answering), ("两个地方名都对得上", twins), ("没问就先说", early), ("被拒等于没说过", refusing), ("票", tickets), ("停、取消、继续、换", stopping), ("停着的时候说", paused), ("手上没有活", nothing), ("锁住以后", locking), ("重来、退出", again), ("放超时以后", overtime), ("Ctrl+C", interrupting), ("不启动", wont_start), ("别的线程", shouting), ("重放和插话", replays), ("照剧本打字", typing), ("记录改坏", spoiled))
 
 
 # ======================================================================
@@ -1075,6 +1158,37 @@ def _idle(real):
     return property(lambda self: Pausable.idle.fget(self))
 
 
+def _deaf(real):
+    """听到没做成，不当回事。"""
+    def see(self, now, line):
+        after = None if self.over else self.script[self.part][self.i][0]
+        if any(x in line for x in es.FAILS) and not (isinstance(after, tuple) and any(x in line for x in after)):
+            return None
+        return real(self, now, line)
+    return see
+
+
+def _carries_on(real):
+    """说了重来，不从头打，接着往下。"""
+    def next_(self, now):
+        i = self.i
+        x = real(self, now)
+        if x == es.AGAIN and self.i == 0 and self.n > 1:
+            self.i = i
+        return x
+    return next_
+
+
+def _old_words(real):
+    def handback(self, ev, info):
+        n = len(self.told)
+        out = real(self, ev, info)
+        for t in self.told[n:]:
+            t["text"] = t["text"].replace("碗还拿稳着的话，可以再说一次放到哪儿；不然就取消，或者重来", "可以取消，或者重来")
+        return out
+    return handback
+
+
 relay = lambda name, make: _swap(Relay, name, make)
 FAULTS = (                                                          # (弄错的规矩, 怎么弄错)
     ("停、取消也排队", (relay("_press", _queue_stop), relay("_do", _do_queued))), ("停以前说的不作废", (relay("_void", _keep_line),)), ("作废了不回一声", (relay("_void", _silent_void),)), ("说了停、取消不等真的停下", (relay("on_tick", _no_wait),)), ("收到停住了，就当取消也有回音", (relay("_on_paused", _lost_wait),)), ("一步处理好几句", (relay("on_tick", _all_at_once),)),
@@ -1083,6 +1197,8 @@ FAULTS = (                                                          # (弄错的
     ("停着时说地方先记着", (relay("_do", _remembers_while_paused),)), ("闲着单说地方名也放", (relay("_do", _place_alone),)), ("问着时说放到盘子，卡片没了", (relay("_do", _as_whole),)), ("只放到盘子，卡片接着做", (relay("_do", _only_continues),)), ("对得上两个也猜一个", (lambda: mock.patch.object(rg, "check_cards", _guesses(rg.check_cards)),)),
     ("没停着说继续也叫人取消", (relay("_on_refused", _hints_always),)), ("锁住了还叫人取消", (relay("_on_refused", _hint_when_locked),)), ("复位时说的停带进下一轮", (relay("start", _carries_over),)), ("还没开始就说停，报错", (relay("_press", _press_when_closed),)), ("重来时后面说的话丢了", (relay("start", _drops_line),)), ("早答下一次还认", (relay("on_tick", _early_keeps),)), ("早答算第一次", (relay("_do", _first_early),)), ("照卡片时没说放好了", (relay("_on_clear", _placed_twice),)),
     ("装的时候不查开关和去向", (_skip_check("check_flow"),)), ("装的时候不查卡片", (_skip_check("check_cards"),)), ("空着就结束", (_swap(rg.Waiting, "idle", _idle),)), ("没有开手里有碗不乱接话", (_swap(Pausable, "_unfit", lambda real: lambda self, text: None),)), ("没有开放完一律退开", (_swap(HoldMiddle, "_rested", lambda real: lambda self: _plain(self, real)),)),
+    ("打字的人听到没做成也不重来", (_swap(es.Human, "see", _deaf),)), ("重来以后接着往下打", (_swap(es.Human, "next", _carries_on),)), ("同一轮打第四次", (lambda: mock.patch.object(es.Human.__init__, "__defaults__", (es.SCRIPT, 4, es.QUIET)),)), ("卡住了也一直等", (_swap(es.Human, "stuck", lambda real: lambda self, now: False),)),
+    ("放超时的回话漏了再说一次", (relay("_on_handback", _old_words),)), ("Ctrl+C 一按就硬断", (lambda: mock.patch.object(rg, "quit_first", lambda r: signal.default_int_handler),)),
     ("时刻表晚一步说", (lambda: mock.patch.object(bd, "times", _late(bd.times)),)), ("停的那句先按再说", (lambda: mock.patch.object(eb, "drive", _press_first(eb.drive)),)))
 
 

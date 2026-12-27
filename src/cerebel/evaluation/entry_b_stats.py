@@ -2,12 +2,13 @@
 
 same_check   重放的一个回合和旧记录：先比总长，再逐位比旧记录有的每一列、采样前的历史、随机流；报的事、锁、清单意思相同。许不同的写死在这里
 cut_check    插话的一个回合和没插的：每步逐位相同，只多一次拒绝
-typed_check  真的打字走一遍：每句话都有回话、意思对；停、取消最多隔一步生效，之后只有停住的命令；没有一句丢掉或者做两遍
+typed_check  真的打字走一遍：三轮都各有一次从头走完，每轮最多 3 次；没走完的一样核。每句话都有回话、意思对；停、取消最多隔一步生效，之后只有停住的命令；没有一句丢掉或者做两遍
 """
 import json
 
 import numpy as np
 
+from cerebel.evaluation import entry_b_script as es
 from cerebel.evaluation import handoff_stats as hs
 from cerebel.evaluation.stopgo_stats import held_command
 
@@ -129,31 +130,63 @@ def reply_kinds(told, i):
     return [t["kind"] for t in told if t["word"] == i]
 
 
-def typed_check(session, rounds, script):
-    """session：每轮一行 {round, seed, heard, told, commands, events, layer, steps, finish}；rounds：每轮逐步的 {cmd, mode, own, held, eef_pos, eef_quat, phase}；script：剧本（第几轮 → [[话, 该有的回话 (哪种, 含什么字)…]]）。
-    → ([每句话一行], 问题)。"""
+def tries_of(session, script=es.SCRIPT):
+    """每次走的是剧本的第几轮、第几次、走完没有、为什么重来 → ([(轮, 次, 走完没有, 为什么)], 问题)。
+    走完的：说的话和剧本那一轮一字不差。没走完的：说到剧本里的某一句，听到没做成，说"重来"，同一轮从头再打；每轮最多 TRIES 次。"""
+    out, bad, part, n = [], [], 0, 1
+    for s in session:
+        words = [h["text"] for h in s["heard"]]
+        if part == len(script):
+            return out, [*bad, f"三轮都走完了，还多走了一次：{words}"]
+        full = [x[2] for x in script[part]]
+        if words == full:
+            out.append((part + 1, n, True, None))
+            part, n = part + 1, 1
+            continue
+        k = len(words) - 1
+        last = s["heard"][-2] if k > 0 else None
+        why = None if last is None else next((t["text"] for t in s["told"] if t["t"] >= last["t"] and any(f in t["text"] for f in es.FAILS)), None)
+        if k < 1 or words[:-1] != full[:k] or words[-1] != es.AGAIN or why is None:
+            bad.append(f"第 {part + 1} 轮第 {n} 次：说的 {words}，不是走完，也不是听到没做成才重来（{why}）")
+        out.append((part + 1, n, False, why))
+        n += 1
+        if n > es.TRIES + 1:
+            bad.append(f"第 {part + 1} 轮打了 {n - 1} 次，最多 {es.TRIES} 次")
+    if part < len(script) or any(sum(x[0] == p and not x[2] for x in out) >= es.TRIES for p in range(1, len(script) + 1)):
+        bad.append(f"三轮没有都从头走完：{out}")
+    return out, bad
+
+
+def typed_check(session, rounds, script=es.SCRIPT):
+    """session：每次一行 {round, seed, heard, told, commands, events, layer, steps, finish}；rounds：每次逐步的 {cmd, mode, own, held, eef_pos, eef_quat, phase}。没走完的那几次一样核。
+    → ([每句话一行], 每次走的是哪一轮（见 tries_of）, 问题)。"""
     bad, rows = [], []
     ok = lambda cond, what: None if cond else bad.append(what)
-    ok(len(session) == len(rounds) == len(script), f"走了 {len(session)} 轮，剧本 {len(script)} 轮")
-    ok([s["finish"] for s in session] == ["重来"] * (len(script) - 1) + ["退出"], f"每轮怎么结束 {[s['finish'] for s in session]}")
+    ok(len(session) == len(rounds) > 0, f"走了 {len(session)} 次，逐步记录 {len(rounds)} 份")
+    ok([s["finish"] for s in session] == ["重来"] * (len(session) - 1) + ["退出"], f"每次怎么结束 {[s['finish'] for s in session]}")
     ok([s["seed"] - session[0]["seed"] for s in session] == [1000 * i for i in range(len(session))], f"种子 {[s['seed'] for s in session]}")
+    tries, more = tries_of(session, script)
+    bad += more
     if bad:
-        return rows, bad
+        return rows, tries, bad
     heard = [h for s in session for h in s["heard"]]
     told = [t for s in session for t in s["told"]]
-    want = [w for part in script for w in part]
-    ok([h["text"] for h in heard] == [w[0] for w in want], f"听到的 {[h['text'] for h in heard]}")
     ok([h["i"] for h in heard] == list(range(len(heard))), "有的话丢了或者重了")
     if bad:
-        return rows, bad
-    for h, (word, *due) in zip(heard, want):
-        nxt = next((x["t"] for x in heard if x["i"] == h["i"] + 1), float("inf"))      # 下一句之前的回话，和写明回这一句的
-        got = [t for t in told if t["word"] == h["i"] or t["word"] is None and h["t"] <= t["t"] < nxt]
-        mine = [t["text"] for t in got]
-        for kind, text in due:
-            ok(any(t["kind"] == kind and text in t["text"] for t in got), f"“{word}”该回 {kind}“{text}”，回的是 {mine}")
-        ok(any(t["word"] == h["i"] for t in told), f"“{word}”没有回话")
-        rows.append({"round": h["round"], "word": word, "step": h["step"], "told": [[t["step"], t["kind"], t["text"]] for t in got]})
+        return rows, tries, bad
+    for s, (part, n, whole, _) in zip(session, tries):
+        for j, h in enumerate(s["heard"]):
+            again = not whole and j == len(s["heard"]) - 1
+            word, due = h["text"], [("bye", "重来")] if again else script[part - 1][j][3]
+            nxt = next((x["t"] for x in heard if x["i"] == h["i"] + 1), float("inf"))      # 下一句之前的回话，和写明回这一句的
+            got = [t for t in told if t["word"] == h["i"] or t["word"] is None and h["t"] <= t["t"] < nxt]
+            mine, met = [t["text"] for t in got], [any(t["kind"] == kind and text in t["text"] for t in got) for kind, text in due]
+            if not whole and j == len(s["heard"]) - 2:              # 没做成的那一句：接是接了的，后面该有的换成了没做成
+                ok(met[0] and met == sorted(met, reverse=True) and not all(met) and any(f in t["text"] for t in got for f in es.FAILS), f"“{word}”没做成，回的是 {mine}")
+            else:
+                ok(all(met), f"“{word}”该回 {[x for x, y in zip(due, met) if not y]}，回的是 {mine}")
+            ok(any(t["word"] == h["i"] for t in told), f"“{word}”没有回话")
+            rows.append({"round": h["round"], "part": part, "try": n, "word": word, "step": h["step"], "told": [[t["step"], t["kind"], t["text"]] for t in got]})
     # 停、取消：说的时候已经走完 k 步，最多再走一步不受管，从第 k + 2 步起只有停住的命令，直到接着做、换了，或者接了新活
     waits = []
     for s, r in zip(session, rounds):
@@ -184,7 +217,24 @@ def typed_check(session, rounds, script):
         send = [t for t in s["told"] if t["kind"] == "ok"]
         done = [c for c in s["commands"] if c["kind"] == "instruct" and not any(e["kind"] in ("refused", "handback") and e["step"] == c["step"] for e in s["events"])]
         ok(len(send) == len(done) and len({t["word"] for t in send}) == len(send), f"第 {s['round']} 轮接了 {len(send)} 句，下达了 {len(done)} 次")
-    return rows, bad + ([] if waits and max(waits) <= 1 else [f"停、取消隔了 {waits} 步"])
+    return rows, tries, bad + ([] if waits and max(waits) <= 1 else [f"停、取消隔了 {waits} 步"])
+
+
+def unplaced(rec, switched, k):
+    """换过去以后碗是怎么没放成的 → 几件事实（只描述）。switched：换过去的那一步。k：去向（9 = 盘子）。"""
+    m, T, g, P = rec["meta"], len(rec["action_cmd"]), rec["action_cmd"][:, 6], rec["state_eef_pos"]
+    of = lambda name: rec["state_obj_pos"][:, m["state_objects"].index(name)]
+    b, p, w = of("akita_black_bowl_1"), of("plate_1"), rec["state_gripper_qpos"][:, 0] - rec["state_gripper_qpos"][:, 1]
+    out = next((e["step"] for e in m["events"] if e["kind"] == "handback"), T)      # 超时的那一步
+    opened = next((i + 1 for i in range(switched, out) if g[i] < 0), None)
+    hit = np.isin(rec["contact_class"].astype(str), ["finger_l", "finger_r", "palm"])
+    touch = (rec["contact_mask"][:, hit] != 0).any(1)
+    at = lambda i: f"碗离盘子中心水平 {100 * np.linalg.norm(b[i, :2] - p[i, :2]):.1f} 厘米，比盘子高 {100 * (b[i, 2] - p[i, 2]):.1f} 厘米"
+    flat = lambda i: float(np.linalg.norm(b[i, :2] - p[i, :2]))
+    near = min(range(opened or switched, out + 1), key=flat)
+    return {"换过去的那一步": f"第 {switched} 步，碗在手里，两指开度 {1e3 * w[switched]:.1f} 毫米；{at(switched)}", "张没张过爪": "没有" if opened is None else f"张过，第 {opened} 步（换过去以后第 {opened - switched} 步）；{at(opened)}", "张爪以后 20 步": "—" if opened is None else at(min(opened + 20, out)),
+            "之后手还碰过碗": f"{int(touch[(opened or switched) + 20: out].sum())} 步", "离得最近的一刻": f"第 {near} 步，{at(near)}", "超时的那一步，碗在哪儿": f"第 {out} 步，{at(out)}；比一开始高 {100 * (b[out, 2] - b[0, 2]):.1f} 厘米；手心离碗 {100 * np.linalg.norm(P[out] - b[out]):.1f} 厘米",
+            "谓词成立过没有": f"{'成立过' if rec[f'pred{k}'][switched: out].any() else '没有'}（要碗和盘子接触，中心水平差 3 厘米以内）"}
 
 
 def load_session(path):

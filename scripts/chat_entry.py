@@ -10,7 +10,7 @@
   炉子、柜顶、盘子            它问放哪儿的时候回答；没问就先说，它记着
   拿起碗；放到炉子、放到柜顶、放到盘子；只放到炉子、只放到柜顶、只放到盘子；打开炉子；打开中层抽屉；打开上层抽屉；
   把碗放进上层抽屉；把酒瓶放到柜顶；把酒瓶放到酒架；把盘子推到炉子前；把奶酪放进碗里
-停、取消不排队，马上按；别的话一步处理一句。"重来"= 场景复位，起点不变，种子加 1000。Ctrl+D = 退出。
+停、取消不排队，马上按；别的话一步处理一句。"重来"= 场景复位，起点不变，种子加 1000。Ctrl+D、Ctrl+C = 退出，这一轮存好再走；再按一次 Ctrl+C 才硬断。
 怎么听话、有什么限制见 docs/runtime.md。装配在 evaluation/entry_rig.py，传话在 upper/relay.py。
 
 记录：runs/interactive/<时间>_entry/：session.jsonl 每轮一行（听到的、回的、下达的、报的事）；round<n>.npz 逐步的命令和手的位置；videos/ 每轮一段录像；memory/ 口令和卡片。
@@ -18,6 +18,7 @@
 import argparse
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -28,7 +29,7 @@ import numpy as np
 from cerebel.envs.libero import LiberoGoalScene
 from cerebel.envs.render import VideoRecorder
 from cerebel.evaluation import batch
-from cerebel.evaluation.entry_rig import Steps, assemble, drive, teach
+from cerebel.evaluation.entry_rig import Steps, assemble, drive, quit_first, teach
 from cerebel.evaluation.pickwait_design import SCENE
 from cerebel.upper.relay import AGAIN, QUIT, Relay
 
@@ -115,6 +116,7 @@ def main():
             rig = assemble(kit, scene, root, lambda s: scene.check(kit.goals[s]))
             if relay is None:                                       # 传话的只有一个，一直用到退出：票号不重，没轮到的话不丢
                 relay = Relay(rig.words, out=show)
+                signal.signal(signal.SIGINT, quit_first(relay))
                 threading.Thread(target=reader, args=(relay,), daemon=True).start()
             steps, rec, due = Steps(rig, state), None if a.no_video else VideoRecorder(scene, cameras=CAMS), [time.monotonic()]
             print(f"\n——第 {n} 轮：初始状态 {a.init % len(scene.init_states)}，种子 {seed}。说吧（比如“备餐”）——", flush=True)
@@ -140,7 +142,7 @@ def main():
             if r["finish"] != AGAIN:
                 break
     except KeyboardInterrupt:
-        print("\n中断了，这一轮没有存", flush=True)
+        print("\n硬断了，这一轮没有存", flush=True)
     viewer.close()
     scene.close()
     print(f"结束，记录在 {out}", flush=True)

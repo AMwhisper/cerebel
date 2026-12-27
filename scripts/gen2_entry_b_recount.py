@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
+FULL = ["开饭 备餐 放到柜顶 停 换成盘子 停 继续 停 继续 取消 打开上层抽屉 重来", "备餐 盘子 停 继续 停 继续 打开炉子 只放到炉子 取消 打开上层抽屉 停 继续 重来", "拿起碗 放到盘子 退出"]
 CUTS = ["打开炉子", "打开上层抽屉", "拿起碗", "把盘子推到炉子前"]
 
 
@@ -80,7 +81,10 @@ def main():
                 stops += 1
                 want = "paused" if h["text"] == "停" else "still"
                 late = max(late, int(np.flatnonzero(mode[h["step"]:] == want)[0]))      # 说的时候走完了 step 步：下一行就停住 = 隔 0 步
-    out |= {"打字 轮": len(S), "打字 句": words, "打字 步": sum(s["steps"] for s in S), "停和取消": stops, "最多隔几步": late, "停住的步": still, "没有回话的": lone}
+    whole = [FULL.index(x) for x in (" ".join(h["text"] for h in s["heard"]) for s in S) if x in FULL]
+    if whole != [0, 1, 2]:
+        raise SystemExit(f"三轮没有按次序各从头走完一次：{whole}")
+    out |= {"打字 次": len(S), "打字 走完的": len(whole), "打字 没走完的": len(S) - len(whole), "打字 句": words, "打字 步": sum(s["steps"] for s in S), "停和取消": stops, "最多隔几步": late, "停住的步": still, "没有回话的": lone}
     print(json.dumps(out, ensure_ascii=False))
 
 

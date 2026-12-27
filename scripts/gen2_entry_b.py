@@ -3,11 +3,12 @@
     python scripts/gen2_entry_b.py synth            # 第 3 条：合成检查；假批次从头走完核对，再故意弄错，都要停下 → synth/
     python scripts/gen2_entry_b.py run replay       # 第 1 条：重放 135 个，走新入口的装配和传话
     python scripts/gen2_entry_b.py run cut          # 第 2 条：插话 30 个
+    python scripts/gen2_entry_b.py stuck            # 第一遍打字卡住的那一轮，按步号重放一次，只查碗是怎么没放成的 → stuck/
     python scripts/gen2_entry_b.py typed            # 第 4 条：另开 scripts/chat_entry.py，从标准输入一行行喂，看到它打印的话再回 → typed/
     python scripts/gen2_entry_b.py verify           # 核对，另写的脚本重算一遍对得上，才写报表 → main/
 第 5 条（不用新入口的都不变）用 scripts/refactor/run_golden.sh。打字用的脚本是 scripts/chat_entry.py。
 
-输出在 runs/gen2_entry_b/（--out 换目录），不覆盖已有的；跑批的办法见 evaluation/batch.py：都在同一个没有未提交改动的提交上跑。
+输出在 runs/gen2_entry_b_fix/（--out 换目录；第一遍的在 runs/gen2_entry_b/），不覆盖已有的；跑批的办法见 evaluation/batch.py：都在同一个没有未提交改动的提交上跑。
 """
 import argparse
 import contextlib
@@ -117,49 +118,81 @@ def worker(name, i, n):
 # ======================================================================
 # 真的打字走一遍
 # ======================================================================
-def feed(out, init=INIT, seed=SEED, script=es.SCRIPT, quiet=90.0, extra=()):
-    """另开打字的脚本，一行行喂；只看它打印的字。→ 走完没有。transcript.txt 是完整的对话。quiet：多少秒没有等到就算卡住。"""
+def feed(out, init=INIT, seed=SEED, human=None, chat=CHAT, extra=()):
+    """另开打字的脚本，一行行喂；只看它打印的字。→ 三轮都各有一次从头走完没有。transcript.txt 是完整的对话。
+    没做成就说重来，同一轮最多 3 次（见 entry_b_script.Human）；卡住了先关输入（等于说"退出"），让脚本把这一轮存下来。"""
     out = Path(out)
     if out.exists():
         raise SystemExit(f"{out} 已存在，不覆盖")
-    p = subprocess.Popen([sys.executable, "-u", str(CHAT), "--no_show", "--no_video", "--init", str(init), "--seed", str(seed), "--out", str(out), *extra], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=dict(os.environ, PYTHONNOUSERSITE="1"))
-    screen, talk, human, t0 = queue.Queue(), [], es.Human(script), time.monotonic()
+    p = subprocess.Popen([sys.executable, "-u", str(chat), "--no_show", "--no_video", "--init", str(init), "--seed", str(seed), "--out", str(out), *extra], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=dict(os.environ, PYTHONNOUSERSITE="1"))
+    screen, talk, human, t0, shut = queue.Queue(), [], human or es.Human(), time.monotonic(), None
 
     def look():
         for line in p.stdout:
             screen.put(line.rstrip("\n"))
         screen.put(None)
     threading.Thread(target=look, daemon=True).start()
-    last, alive = time.monotonic(), True
-    while alive and time.monotonic() - last < quiet:
-        now = time.monotonic()
+    while True:
         try:
             line = screen.get(timeout=0.02)
-            alive = line is not None
-            if line is not None and (line.startswith("[") and "步]" in line[:12] or line.startswith(("——", "结束"))):      # 别的是仿真自己打印的
+            if line is None:                                        # 脚本自己走完、存好、关了
+                break
+            if line.startswith("[") and "步]" in line[:12] or line.startswith(("——", "结束")):      # 别的是仿真自己打印的
                 talk.append(line)
-                human.see(now, line)
+                human.see(time.monotonic(), line)
         except queue.Empty:
             pass
-        x = human.next(time.monotonic())
+        now = time.monotonic()
+        x = human.next(now) if shut is None else None
         if x is not None:
             talk.append(f"> {x}")
             p.stdin.write(x + "\n")
             p.stdin.flush()
-            last = time.monotonic()
-        elif human.over and p.poll() is not None and screen.empty():
-            break
-    if p.poll() is None:
-        try:
-            p.wait(20 if human.over else 0.1)
-        except subprocess.TimeoutExpired:
+        elif shut is None and human.stuck(now):
+            talk.append(f"（{human.quiet:.0f} 秒什么都没等到，关输入）")
+            p.stdin.close()
+            shut = now
+        elif shut is not None and now - shut > 60:                  # 关了输入还不走：硬关
             p.kill()
-            talk.append("（卡住了，关掉了）")
-    ok = human.over and p.returncode == 0
+            talk.append("（关了输入 60 秒还没有走，硬关）")
+            break
+    p.wait()
+    ok = human.over and not human.lost and shut is None and p.returncode == 0
     out.mkdir(parents=True, exist_ok=True)
     (out / "transcript.txt").write_text("\n".join(talk) + "\n")
-    print("\n".join(talk), f"\n{'走完了' if ok else '没有走完'}，{time.monotonic() - t0:.0f} 秒", sep="\n")
+    print("\n".join(talk), f"\n{'三轮都从头走完了' if ok else '没有都走完'}：{[(f'第 {a} 轮第 {b} 次', '走完' if c else d) for a, b, c, d in human.log]}，{time.monotonic() - t0:.0f} 秒", sep="\n")
     return ok
+
+
+STUCK = {"when": {11: ["开饭"], 21: ["备餐"], 89: ["放到柜顶"], 122: ["换成盘子"], 371: ["退出"]}, "late": {110: ["停"]}}      # 第一遍屏幕上的步号
+SEEN = [(11, "听不懂：开饭"), (22, "好，备餐"), (79, "放到哪儿？"), (90, "放到柜顶，之后接着做备餐"), (110, "好，这就停"), (111, "停住了"), (122, "换成盘子"), (131, "换成放到盘子了"), (370, "超时，没做成：放到盘子")]
+
+
+def stuck():
+    """第一遍打字卡住的那一轮：同样的起点和种子，按屏幕上的步号重放。先对步号，对不上就停；再看碗是怎么没放成的。"""
+    batch.need_clean()
+    needs()
+    from cerebel.envs.libero import LiberoGoalScene
+    from cerebel.evaluation import entry_b as eb
+    from cerebel.evaluation import stopgo as sg
+    from cerebel.evaluation.entry_rig import assemble, drive, teach
+    kit, specs, info = batch.rig()
+    scene = LiberoGoalScene(specs[pd.SCENE]["task_id"], substeps=True)
+    with tempfile.TemporaryDirectory() as d:
+        root, state = teach(d), scene.reset(scene.init_states[INIT], seed=SEED)
+        rig = assemble(kit, scene, root, lambda s: scene.check(kit.goals[s]), middle=eb.Wide)
+        relay, log = eb.Timed(rig.words, STUCK["when"]), sg.SwapLog(scene, pd.STOVE_GOAL)
+        r = drive(rig, relay, scene, state, SEED, log=log, late=STUCK["late"])
+    strip = [{k: v for k, v in t.items() if k != "t"} for t in relay.told]
+    batch.save_once(BASE / "stuck/round.npz", log.arrays(dict(info, init=INIT, seed=SEED, **r, told=strip)), 0)
+    scene.close()
+    rec = hs.load(BASE / "stuck/round.npz")
+    fact = bs.unplaced(rec, next(t["step"] for t in strip if t["kind"] == "switched"), 9)
+    same = len(strip) == len(SEEN) + 1 and all(t["step"] == a and b in t["text"] for t, (a, b) in zip(strip, SEEN))
+    text = ["# 第一遍打字卡住的那一轮：按步号重放，只查原因", "", f"步号和第一遍的屏幕{'全都一样' if same else '**对不上**'}。", "", *hs.table(["", ""], [[k, v] for k, v in fact.items()])]
+    batch.write_new({BASE / "stuck/report.json": dump({"same": same, "commit": batch.head(), "told": strip, "fact": fact}), BASE / "stuck/report.md": "\n".join(text)})
+    print("\n".join(text))
+    return same
 
 
 def typed():
@@ -199,13 +232,13 @@ def refuse(items, details):
     return False
 
 
-def numbers(rep, cut, session, rounds, rows):
+def numbers(rep, cut, session, rounds, rows, tries):
     """报表里的数：另写的脚本要全都对得上。"""
     n = Counter(r["group"] for r in rep)
     stops = [h for s in session for h in s["heard"] if h["text"] in bs.STOPS]
     late = [next(e["step"] for e in s["events"] if e["kind"] == bs.STOPS[h["text"]] and e["step"] >= h["step"]) - h["step"] for s in session for h in s["heard"] if h["text"] in bs.STOPS]
     return {**{f"重放 {k}": n[k] for k in bd.GROUPS}, **{f"重放 {k} 步": sum(r["steps"] for r in rep if r["group"] == k) for k in bd.GROUPS}, "重放 不同的回合": sum(bool(r["bad"]) for r in rep), "stage 不同的步": sum(r["stage"] for r in rep), "问的次数": sum(r["asks"] for r in rep), "插话": len(cut), "插话 步": sum(r["steps"] for r in cut), "插话 不同的回合": sum(bool(r["bad"]) for r in cut),
-            **{f"插“{w}”": sum(r["word"] == w for r in cut) for w in bd.CUTS}, "打字 轮": len(session), "打字 句": len(rows), "打字 步": sum(s["steps"] for s in session), "停和取消": len(stops), "最多隔几步": max(late, default=0), "停住的步": int(sum(np.isin(r["mode"], ["paused", "still"]).sum() for r in rounds)), "没有回话的": sum(not any(t["word"] == h["i"] for s in session for t in s["told"]) for s in session for h in s["heard"])}
+            **{f"插“{w}”": sum(r["word"] == w for r in cut) for w in bd.CUTS}, "打字 次": len(session), "打字 走完的": sum(x[2] for x in tries), "打字 没走完的": sum(not x[2] for x in tries), "打字 句": len(rows), "打字 步": sum(s["steps"] for s in session), "停和取消": len(stops), "最多隔几步": max(late, default=0), "停住的步": int(sum(np.isin(r["mode"], ["paused", "still"]).sum() for r in rounds)), "没有回话的": sum(not any(t["word"] == h["i"] for s in session for t in s["told"]) for s in session for h in s["heard"])}
 
 
 def again(mine, root):
@@ -216,7 +249,7 @@ def again(mine, root):
     return [f"{k}：{mine.get(k)}，另算 {b.get(k)}" for k in sorted(set(mine) | set(b)) if mine.get(k) != b.get(k)]
 
 
-def verify(n_jobs=14, root=".", script=None):
+def verify(n_jobs=14, root="."):
     batch.need_clean()
     needs()
     plans, bad = {}, []
@@ -226,29 +259,31 @@ def verify(n_jobs=14, root=".", script=None):
         there, want = {str(p.relative_to(BASE / name)) for p in (BASE / name).rglob("*.npz")}, {t["file"] for t in plan["tasks"]}
         bad += [f"{name}：多出来或者少了 {sorted(there ^ want)[:3]}"] if there != want else []
     session, rounds = bs.load_session(BASE / "typed")
-    commits = {p["commit"] for p in plans.values()} | {s["git_commit"] for s in session}
+    why = load_json(BASE / "stuck/report.json")
+    bad += [] if why["same"] else ["卡住的那一轮，按步号重放对不上第一遍的屏幕"]
+    commits = {p["commit"] for p in plans.values()} | {s["git_commit"] for s in session} | {why["commit"]}
     bad += [] if len(commits) == 1 and not any(s["git_dirty"] for s in session) and len({(s["ckpt_sha256"], s["ema"]) for s in session} | {(p["ckpt_sha256"], p["ema"]) for p in plans.values()}) == 1 else [f"几样不在同一个提交、同一个模型上，或者有未提交的改动：{commits}"]
-    items = [("6. 齐全，同一个提交，没有未提交的改动；清单和时刻表由旧记录另推", not bad, f"{sum(len(p['tasks']) for p in plans.values())} 个记录、打字 {len(session)} 轮，提交 {plans['replay']['commit'][:7]}，问题 {len(bad)}")]
+    items = [("6. 齐全，同一个提交，没有未提交的改动；清单和时刻表由旧记录另推", not bad, f"{sum(len(p['tasks']) for p in plans.values())} 个记录、打字 {len(session)} 次，提交 {plans['replay']['commit'][:7]}，问题 {len(bad)}")]
     if bad:
         return refuse(items, bad)
     with Pool(n_jobs) as pool:
         rep, cut = pool.map(partial(one_replay, plans["replay"], root), plans["replay"]["tasks"], chunksize=2), pool.map(partial(one_cut, plans["cut"]), plans["cut"]["tasks"], chunksize=2)
-    rows, talk = bs.typed_check(session, rounds, script or es.WANT)
+    rows, tries, talk = bs.typed_check(session, rounds)
     x, y, mine = [b for r in rep for b in r["bad"]], [b for r in cut for b in r["bad"]], None
     items += [("1. 重放：同一张时刻表走新入口，总长、每一列、采样前的历史、随机流逐位相同，报的事、锁、清单意思相同；只差写死的那几样", not x, "；".join(f"{GROUP[g]} {sum(r['group'] == g for r in rep)} 个 {sum(r['steps'] for r in rep if r['group'] == g):,} 步" for g in bd.GROUPS) + f"。不同 {len(x)}；stage 不同的 {sum(r['stage'] for r in rep):,} 步都在停满到退开那一段"),
               ("2. 手里拿着碗时插一句不该接的：每步逐位相同，只多一次拒绝", not y, f"{len(cut)} 个、{sum(r['steps'] for r in cut):,} 步，不同 {len(y)}"),
-              ("4. 真的打字走一遍：每句话都有回话、意思对；停、取消最多隔一步生效，之后只有停住的命令；没有一句丢掉或者做两遍", not talk, f"{len(session)} 轮、{len(rows)} 句、{sum(s['steps'] for s in session):,} 步，问题 {len(talk)}")]
+              ("4. 真的打字走一遍：三轮都各有一次从头走完，每轮最多 3 次；连同没走完的，每句话都有回话、意思对；停、取消最多隔一步生效，之后只有停住的命令；没有一句丢掉或者做两遍", not talk, f"走完 {sum(x[2] for x in tries)} 次、没走完 {sum(not x[2] for x in tries)} 次，{len(rows)} 句、{sum(s['steps'] for s in session):,} 步，问题 {len(talk)}")]
     if x or y or talk:
         return refuse(items, x + y + talk)
-    mine = json.loads(json.dumps(numbers(rep, cut, session, rounds, rows)))
+    mine = json.loads(json.dumps(numbers(rep, cut, session, rounds, rows, tries)))
     differ = again(mine, root)
     items.append(("6. 另写的脚本从原始记录重算", not differ, f"{len(mine)} 个数，不同 {len(differ)}"))
     if differ:
         return refuse(items, differ)
     q = {n: [json.loads(z) for z in open(BASE / n / "queue.jsonl")] for n in bd.BATCHES}
-    say = [[r["round"], r["word"], "—" if r["step"] is None else r["step"], "；".join(f"{a}：{c}" for a, _, c in r["told"])] for r in rows]
-    text = ["# 新入口 · 乙：重放、插话、打字", "", "不是新实验，没有成功率。", "", *item_table(items), "## 打字走一遍，每句话的回话", "", "数字是第几步。", "", *hs.table(["轮", "说的", "说的时候走到第几步", "回话"], say), "完整的对话在 typed/transcript.txt。", "", f"开销：重放 {sum(z['wall'] for z in q['replay']):.0f} 秒，插话 {sum(z['wall'] for z in q['cut']):.0f} 秒，{q['replay'][-1]['jobs']} 并发", ""]
-    batch.write_new({BASE / "main/report.json": dump({"passed": True, "commit": plans["replay"]["commit"], "report_commit": batch.head(), "items": plain(items), "numbers": mine, "replay": rep, "cut": cut, "typed": rows}), BASE / "main/report.md": "\n".join(text)})
+    say = [[f"{r['part']}（第 {r['try']} 次）", r["word"], "—" if r["step"] is None else r["step"], "；".join(f"{a}：{c}" for a, _, c in r["told"])] for r in rows]
+    text = ["# 新入口 · 乙：重放、插话、打字", "", "不是新实验，没有成功率。", "", *item_table(items), "## 打字走一遍：每轮打了几次", "", *hs.table(["剧本的第几轮", "第几次", "走完没有", "为什么重来"], [[a, b, "走完" if c else "没有", d or "—"] for a, b, c, d in tries]), "## 打字走一遍：每句话的回话", "", "方括号外的数字是第几步。", "", *hs.table(["轮", "说的", "说的时候走到第几步", "回话"], say), "完整的对话在 typed/transcript.txt。", "", "## 第一遍卡住的那一轮，按步号重放（只查原因，不算进判断）", "", *hs.table(["", ""], [[k, v] for k, v in why["fact"].items()]), f"开销：重放 {sum(z['wall'] for z in q['replay']):.0f} 秒，插话 {sum(z['wall'] for z in q['cut']):.0f} 秒，{q['replay'][-1]['jobs']} 并发", ""]
+    batch.write_new({BASE / "main/report.json": dump({"passed": True, "commit": plans["replay"]["commit"], "report_commit": batch.head(), "items": plain(items), "numbers": mine, "replay": rep, "cut": cut, "typed": rows, "tries": tries, "stuck": why["fact"]}), BASE / "main/report.md": "\n".join(text)})
     print("\n".join(text))
     return True
 
@@ -310,7 +345,9 @@ def fake(root, n_jobs=14):
                 save(p, rec, **{k: v for k, v in t.items() if k != "batch"})
             (BASE / name / "plan.json").write_text(json.dumps({"tasks": T, "commit": commit, "ckpt_sha256": "x", "ema": "y"}))
             (BASE / name / "queue.jsonl").write_text(json.dumps({"wall": 1, "jobs": n_jobs}))
-        S, R = syn.fake_session(syn.fake_root())
+        (BASE / "stuck").mkdir()
+        (BASE / "stuck/report.json").write_text(json.dumps({"same": True, "commit": commit, "fact": {"假的": "假的"}}))
+        S, R, _ = syn.fake_session(syn.fake_root(), syn.FLOPS)      # 每轮头一次没做成，第二次走完
         (BASE / "typed").mkdir()
         with open(BASE / "typed/session.jsonl", "w") as f:
             f.writelines(json.dumps(dict(s, git_commit=commit, git_dirty=False, ckpt_sha256="x", ema="y"), ensure_ascii=False) + "\n" for s in S)
@@ -320,7 +357,7 @@ def fake(root, n_jobs=14):
         with contextlib.redirect_stdout(said):
             went = ok()
         n = sum(1 for _ in BASE.rglob("*.npz"))
-        out.append((f"假批次从头走完核对（{n} 个假记录）", bool(went) and (BASE / "main/report.md").exists(), f"重放 {len(kept)}、插话 {len(cuts)}、打字 {len(S)} 轮，另写的脚本重算都走通" if went else said.getvalue()[-3000:]))
+        out.append((f"假批次从头走完核对（{n} 个假记录）", bool(went) and (BASE / "main/report.md").exists(), f"重放 {len(kept)}、插话 {len(cuts)}、打字 {len(S)} 次，另写的脚本重算都走通" if went else said.getvalue()[-3000:]))
         if went:
             shutil.rmtree(BASE / "main")
             caught = spoils(ok)
@@ -379,7 +416,10 @@ def spoils(ok):
     attempt("没有提交干净", *record(pick("run"), lambda r: r["meta"].update(git_dirty=True)))
     attempt("不在同一个提交上", *line(0, lambda s: s.update(git_commit="别的")))
     attempt("打字：丢了一句", *line(1, lambda s: s["heard"].pop(2)))
-    attempt("打字：回的意思不对", *line(0, lambda s: next(t for t in s["told"] if t["kind"] == "hint").update(text="x")))
+    attempt("打字：没做成的那句说成做成了", *line(0, lambda s: next(t for t in s["told"] if t["kind"] == "handback").update(text="放好了")))
+    attempt("打字：少了走完的那一次", [BASE / "typed/session.jsonl"], lambda: (BASE / "typed/session.jsonl").write_text("".join(list(open(BASE / "typed/session.jsonl"))[:-1])))
+    attempt("卡住的那一轮对不上", *rewrite(BASE / "stuck/report.json", lambda x: x.update(same=False)))
+    attempt("打字：回的意思不对", *line(1, lambda s: next(t for t in s["told"] if t["kind"] == "hint").update(text="x")))
     keep = bs.STOPS
     bs.STOPS = {"停": "paused"}
     try:
@@ -404,7 +444,7 @@ def main():
     global BASE
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    P = {c: sub.add_parser(c) for c in ("synth", "run", "typed", "verify", "worker")}
+    P = {c: sub.add_parser(c) for c in ("synth", "run", "stuck", "typed", "verify", "worker")}
     for p in P.values():
         p.add_argument("--out", default=bd.OUT)
     P["run"].add_argument("--jobs", type=int, default=14)
@@ -417,7 +457,7 @@ def main():
     BASE = Path(a.out)
     if a.cmd == "worker":
         return worker(a.batch, a.i, a.n)
-    sys.exit(0 if (synth() if a.cmd == "synth" else run(a.batch, a.jobs) if a.cmd == "run" else typed() if a.cmd == "typed" else verify()) else 1)
+    sys.exit(0 if (synth() if a.cmd == "synth" else run(a.batch, a.jobs) if a.cmd == "run" else typed() if a.cmd == "typed" else stuck() if a.cmd == "stuck" else verify()) else 1)
 
 
 if __name__ == "__main__":

@@ -58,6 +58,25 @@ def test_the_typing_script_is_the_registered_one():
     assert es.SCRIPT[0][3][1] == 1.0                                # 过 1 秒说停
 
 
+STUB = """import argparse, json, pathlib, sys, time
+ap = argparse.ArgumentParser(); [ap.add_argument(x) for x in ("--init", "--seed", "--out")]; [ap.add_argument(x, action="store_true") for x in ("--no_show", "--no_video")]
+a = ap.parse_args(); said = []
+print("仿真自己打印的：没做成", flush=True); print("——第 1 轮。说吧——", flush=True)
+for line in sys.stdin: said.append(line.strip())
+pathlib.Path(a.out).mkdir(parents=True); (pathlib.Path(a.out) / "session.jsonl").write_text(json.dumps(said))
+print("结束，记录在那儿", flush=True)
+"""
+
+
+def test_a_stuck_run_is_closed_and_kept(script, tmp_path, capsys):
+    """打字的脚本一直不回话：过了规定的时间，先关输入，让它把这一轮存下来，再算没过。"""
+    (tmp_path / "stub.py").write_text(STUB)
+    assert not script.feed(tmp_path / "out", human=es.Human(quiet=1.0), chat=tmp_path / "stub.py")
+    text = (tmp_path / "out/transcript.txt").read_text()
+    assert json.loads((tmp_path / "out/session.jsonl").read_text()) == ["开饭"] and "什么都没等到，关输入" in text and "硬关" not in text and text.rstrip().endswith("结束，记录在那儿") and "仿真自己打印的" not in text and "没有都走完" in capsys.readouterr().out
+    assert (es.QUIET, es.TRIES, es.SOON) == (90.0, 3, 0.5) and es.FAILS == ("没做成", "没拿起来", "没拿稳", "没有退开")
+
+
 def test_synthetic_checks():
     with tempfile.TemporaryDirectory() as d:
         res = syn.items(d)
