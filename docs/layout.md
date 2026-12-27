@@ -116,8 +116,9 @@ cerebel/
 │   │   ├── entry_b_design.py # 新入口 · 乙：重放 135 个、插话 30 个的清单，从旧记录推时刻表
 │   │   ├── entry_b.py       # 新入口 · 乙：同一张时刻表走新入口的装配和传话
 │   │   ├── entry_b_script.py # 新入口 · 乙：真的打字走一遍的剧本，和照着剧本打字的人
-│   │   ├── entry_b_stats.py # 新入口 · 乙：重放、插话逐位比，打字那一遍怎么核（只用 numpy，不导入中间层）
+│   │   ├── entry_b_stats.py # 新入口 · 乙：重放、插话逐位比，打字那一遍、真的按 Ctrl+C 那三次怎么核（只用 numpy，不导入中间层）
 │   │   ├── entry_b_synth.py # 新入口 · 乙的合成检查、假批次，每条规矩故意弄错一次：python -m cerebel.evaluation.entry_b_synth
+│   │   ├── entry_b_quit.py  # 新入口 · 乙：按 Ctrl+C 怎么退的合成检查，一步里每一处都能按、能说；真信号的几样单独开进程、限时；由 entry_b_synth 叫
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
@@ -159,7 +160,7 @@ cerebel/
 │   ├── gen2_entry.py        # 新入口 · 甲：synth / run same → verify same → run top、side → verify main；核对没全过不出表
 │   ├── gen2_entry_recount.py # 新入口 · 甲：另写的一份重算，不导入 cerebel，从原始记录重算报表里的每一个数
 │   ├── chat_entry.py        # 新入口：在终端打字，手在动的时候也能说停、取消；不联网，不调用大模型（用法见 runtime.md）
-│   ├── gen2_entry_b.py      # 新入口 · 乙：synth / run replay、cut → typed（另开 chat_entry.py 喂字）→ verify；核对没全过不出表
+│   ├── gen2_entry_b.py      # 新入口 · 乙：synth / run replay、cut → typed（另开 chat_entry.py 喂字）→ strike（真的给它发 Ctrl+C）→ verify；核对没全过不出表
 │   ├── gen2_entry_b_recount.py # 新入口 · 乙：另写的一份重算，不导入 cerebel
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
