@@ -1,9 +1,11 @@
-"""传话的上层（设计见 docs/gen2/new_entry.md 第 9、10 节和"乙"的补充、两处漏洞）：把人说的话变成命令。只管传话，不猜意思；以后由大模型替换它。只依赖 protocols。
+"""传话的上层（设计见 docs/gen2/new_entry.md 第 9、10 节和"乙"的补充、两处漏洞、按 Ctrl+C 退出）：把人说的话变成命令。只管传话，不猜意思；以后由大模型替换它。只依赖 protocols。
 
     relay = Relay(words, out=打印)          # words：听得懂哪些话（Words），启动时由装配算好（evaluation/entry_rig.py）
     relay.mid = 中间层                       # 只用它的 pause()、cancel()、step，和 pressed()：收下了、还没处理的停、取消有哪几种（entry_rig.Waiting）
     relay.say("停")                          # 人说的，哪条线程都能叫
     relay.answer("盘子", 票)                 # 慢上层的口：只收带票的地方名，别的都不收
+    relay.leave()                            # 要退出了（第一次 Ctrl+C）：只立一个标志，信号处理函数里可以叫
+    relay.so_far()                           # (听到几句, 回了几句)：存盘时照这两个数截，不会截在半句话上
     run_skill_episode(relay, mid, ...)       # tick_every = 1：一步只处理一句
 
 一句话怎么走
@@ -18,7 +20,10 @@
 被拒的话等于没说过：说之前的样子先存一份（_snap），被拒就退回去。回话要等确定没被拒，下一步再说（_settle）
 票            每问一次发一张一次性的票。有人答了、换了地方、换了别的活、停、取消、报做完、交还、重来，没用掉的都作废；被拒的换不动票。号一直往上加，重来也不重号。
               停还没处理完、停着的时候不发票；继续以后重新问，才发新票。票在轮到它的那一刻验
-排队、作废、票、一轮开没开始，都在同一把锁里，锁里只改这几样，不跑策略。
+退出        打"退出"的排队，轮到才走。leave() 的不排队：say、answer、start、on_tick 一进来先看标志，立了就登记成听到一句"退出"（_bye），后来的话都排在它后面，停、取消、重来都不能把它作废。
+              收口（_shut）以后一句都不接，停、取消也不再按，当场回一声。收口以前受理的停、取消，等到它自己的回音再走。不管谁一直喊停，3 步以内一定走
+              这一步刚自动发出过早答，又没有停、取消在等：先不收口，等下一步，这会儿说停还来得及按
+排队、作废、票、一轮开没开始，都在同一把锁里，锁里只改这几样，不跑策略。标志不用锁：信号处理函数在主线程里插进来，拿锁会和读字的线程互等，动队列会和正在逐句作废的那一段撞上。
 
 回话都在 told 里：{"n": 第几条, "step": 第几步, "kind": 哪种, "text": 念给人听的, "word": 回的是第几句话（没有为空）, "t": 什么时候, "round": 第几轮}；听到的在 heard 里
 """
@@ -87,6 +92,7 @@ class Relay:
         self.told, self.heard, self.trace = [], [], []
         self._line, self._no, self._round = deque(), 0, 0           # 排着的话；发到第几号票；第几轮（从 1 数）
         self._open = False                                          # 一轮正在走
+        self._away, self._bye, self._shut = False, None, False      # 要退出的标志（只有 leave 立）；登记成了第几句；收口了，后来的话不接
         self._clear()
 
     def _clear(self):
@@ -105,10 +111,33 @@ class Relay:
             self.out(r)
         return CONTINUE
 
+    def so_far(self):
+        """→ (听到几句, 回了几句)。同一把锁里一起取：听到了、当场要回的那一句，不会只数到一半。"""
+        with self._key:
+            return len(self.heard), len(self.told)
+
     # ---------------- 听 ----------------
+    def leave(self):
+        """要退出了。给信号处理函数用：只立标志，不拿锁、不打印、不碰队列。"""
+        self._away = True
+
+    def _heed(self):
+        """拿着锁。立了标志、还没登记的，先记成听到一句"退出"。已经在退出的并进去，不再登记。"""
+        if self._away and self._bye is None and not self._shut:
+            self._bye = self._hear_down(QUIT, "人")
+
+    def _too_late(self, text, who):
+        """收口以后说的：不接，当场回一声。"""
+        i = self._hear_down(text, who)
+        self._tell("closed", "已经在退出，不接了", i)
+        return i
+
     def say(self, text):
         """人说的一句话 → 第几句。哪条线程都能叫。"""
         with self._key:
+            self._heed()
+            if self._shut:
+                return self._too_late(text, "人")
             kind, x = self.words.parse(text)
             i = self._hear_down(text, "人")
             if kind in ("stop", "cancel"):
@@ -120,6 +149,9 @@ class Relay:
     def answer(self, place, ticket):
         """慢上层的口：拿着票答一个地方。没带票的、不是地方名的不收；带了的排队，轮到它时再验。"""
         with self._key:
+            self._heed()
+            if self._shut:
+                return self._too_late(str(place), "慢上层")
             i = self._hear_down(str(place), "慢上层")
             if place not in self.words.places:
                 self._tell("slow_only_places", f"这个口只收地方名：{place}", i)
@@ -189,6 +221,7 @@ class Relay:
         if kind in ("again", "quit"):
             self._void(words=kind == "quit")                        # 说了重来以后又说的，留给下一轮
             self._open, self._s, self._snap = False, State(), None
+            self._shut = kind == "quit"                             # 走了以后再说的，当场回一声；说了重来的，留给下一轮
             self._pend.clear()
             self._tell("bye", "好，重来" if kind == "again" else "好，退出", i)
             return Command("finish", reason=AGAIN if kind == "again" else QUIT)
@@ -221,19 +254,30 @@ class Relay:
     # ---------------- 协议 ----------------
     def start(self, task):
         with self._key:
+            self._heed()
             self._clear()
-            self._open, self._round = True, self._round + 1
+            self._open, self._round, self._shut = True, self._round + 1, False
+            if self._bye is not None:                               # 一步不走
+                return self._go()
             return self._do(self._line.popleft()) if self._line else CONTINUE
 
     def on_tick(self, step):
         with self._key:
+            self._heed()
             self._step = step
             self._settle(step)
+            if self._bye is not None and self._open:
+                return CONTINUE if self._used == step and not self._pend else self._go()
             if not self._open or self._pend or self._used == step:  # 停、取消还没有回音；或者这一步已经说过一句
                 return CONTINUE
             if self._s.early is not None and self._s.asked and not self._paused:
                 return self._auto()
             return self._do(self._line.popleft()) if self._line else CONTINUE
+
+    def _go(self):
+        """收口；受理过的停、取消还没有回音就先等，都有了就走。"""
+        self._shut = True
+        return CONTINUE if self._pend else self._do((self._bye, "quit", QUIT, None))
 
     def on_event(self, ev):
         with self._key:
@@ -406,4 +450,17 @@ if __name__ == "__main__":
     m.new.clear()
     r.on_event(Event("paused", "拿", 33, 0, 0, {}))
     assert not r._pend and r.on_tick(34).kind == "continue" and r.told[-1]["text"].startswith("不接“打开炉子”")
+    r.start("t")                                                    # 第一次 Ctrl+C：只立标志；以后说的排在"退出"后面，停照样真的按，等到它的回音再走，走了以后不接
+    r.say("备餐")
+    r.leave()
+    assert [h["text"] for h in r.heard][-1] == "备餐" and r._line
+    m.log.clear()
+    r.say("停")
+    assert r.on_tick(1).kind == "continue" and m.log == ["pause"] and [h["text"] for h in r.heard][-3:] == ["备餐", QUIT, "停"]
+    r.say("取消")
+    m.new.clear()
+    r.on_event(Event("paused", "拿", 1, 0, 0, {}))
+    assert m.log == ["pause"] and r.told[-2]["kind"] == "closed" and r.on_tick(2).reason == QUIT and r.told[-1]["text"] == "好，退出"
+    r.answer("盘子", 1)
+    assert r.told[-1]["kind"] == "closed" and r.so_far() == (len(r.heard), len(r.told)) and all(any(t["word"] == h["i"] for t in r.told) for h in r.heard[-5:])
     print("传话的上层自检通过")

@@ -108,6 +108,6 @@ def test_refuses_before_the_synthetic_checks(script, tmp_path, monkeypatch):
 
 def test_not_installed_anywhere():
     """默认不装：除了这一份核对自己的接线，src 和 scripts 里没有别的地方用到它。"""
-    mine = {"src/cerebel/runtime/pause.py", "src/cerebel/evaluation/stopgo.py", "src/cerebel/evaluation/stopgo_synth.py", "src/cerebel/evaluation/stopgo_fix_synth.py", "src/cerebel/evaluation/stopgo_b.py", "src/cerebel/evaluation/stopgo_b_synth.py", "src/cerebel/evaluation/entry_synth.py", "src/cerebel/evaluation/entry_rig.py", "src/cerebel/evaluation/entry_b_synth.py"}      # entry_rig：新入口的装配，只有打字的脚本和核对用它
+    mine = {"src/cerebel/runtime/pause.py", "src/cerebel/evaluation/stopgo.py", "src/cerebel/evaluation/stopgo_synth.py", "src/cerebel/evaluation/stopgo_fix_synth.py", "src/cerebel/evaluation/stopgo_b.py", "src/cerebel/evaluation/stopgo_b_synth.py", "src/cerebel/evaluation/entry_synth.py", "src/cerebel/evaluation/entry_rig.py", "src/cerebel/evaluation/entry_b_synth.py", "src/cerebel/evaluation/entry_b_quit.py"}      # entry_rig：新入口的装配，只有打字的脚本和核对用它
     used = {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if "runtime.pause" in (t := p.read_text()).replace("runtime/pause", "") or "import pause" in t and "runtime import" in t and "Pausable" in t}
     assert used <= mine and "src/cerebel/evaluation/stopgo.py" in used

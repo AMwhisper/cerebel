@@ -1,7 +1,7 @@
 """新入口 · 乙：另写的一份重算（docs/gen2/new_entry.md "乙"那一节第 6 条）。只用 numpy 和标准库，不导入 cerebel：从原始记录重数、重比，和核对用的程序各写各的。
 
     python scripts/gen2_entry_b_recount.py runs/gen2_entry_b      # 打印一个 JSON：{名字: 数}；gen2_entry_b.py verify 会叫它，并逐项比
-重放和插话：逐列比字节，除了 stage 有一处不同就算"不同的回合"。打字：每句话有没有回话，停和取消隔了几步，停住了几步。
+重放和插话：逐列比字节，除了 stage 有一处不同就算"不同的回合"。打字：每句话有没有回话，停和取消隔了几步，停住了几步。和上一遍比：逐列比字节，记的事去掉提交号、用时、进程号再比。按 Ctrl+C 的三次：几句、几步。
 """
 import argparse
 import json
@@ -53,14 +53,25 @@ def cut(job):
     return len(a["stage"]), not ok, extra[0]
 
 
+def before(job):
+    base, old, name, f = job
+    (m, a), (o, b) = read(Path(base) / name / f), read(Path(old) / name / f)
+    for x in (m, o):
+        for k in ("git_commit", "seconds", "pid"):
+            x.pop(k, None)
+    return m != o or a.keys() != b.keys() or any(a[k].tobytes() != b[k].tobytes() for k in a)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("base")
     ap.add_argument("--root", default=".")
+    ap.add_argument("--before", default="runs/gen2_entry_b_fix3")
     a = ap.parse_args()
     plan = {n: json.loads((Path(a.base) / n / "plan.json").read_text())["tasks"] for n in ("replay", "cut")}
     with Pool(12) as pool:
         R, C = pool.map(replay, [(a.base, a.root, t) for t in plan["replay"]], 2), pool.map(cut, [(a.base, t) for t in plan["cut"]], 2)
+        B = pool.map(before, [(a.base, Path(a.root) / a.before, n, t["file"]) for n in plan for t in plan[n]], 4)
     out = {}
     for g in ("run", "stop", "drop", "swap", "card"):
         x = [r for r in R if r[0] == g]
@@ -85,6 +96,9 @@ def main():
     if whole != [0, 1, 2]:
         raise SystemExit(f"三轮没有按次序各从头走完一次：{whole}")
     out |= {"打字 次": len(S), "打字 走完的": len(whole), "打字 没走完的": len(S) - len(whole), "打字 句": words, "打字 步": sum(s["steps"] for s in S), "停和取消": stops, "最多隔几步": late, "停住的步": still, "没有回话的": lone}
+    hits = [r["dir"] for r in json.loads((Path(a.base) / "strike/report.json").read_text())["rows"] if r["met"]]
+    logs = [[json.loads(x) for x in open(Path(a.base) / "strike" / d / "session.jsonl")] for d in hits]
+    out |= {"和上一遍不同的记录": sum(B), "按 Ctrl+C 次": len(hits), "按 Ctrl+C 句": sum(len(s["heard"]) for x in logs for s in x), "按 Ctrl+C 步": sum(s["steps"] for x in logs for s in x)}
     print(json.dumps(out, ensure_ascii=False))
 
 

@@ -1,4 +1,4 @@
-"""新入口 · 乙的合成检查和假批次（docs/gen2/new_entry.md 第 11 节第 3 条、补充第 5 节、"要补的一处漏洞""要补的第二处漏洞"），不开仿真。
+"""新入口 · 乙的合成检查和假批次（docs/gen2/new_entry.md 第 11 节第 3 条、补充第 5 节、"要补的一处漏洞""要补的第二处漏洞""按第一次 Ctrl+C 要退得掉"），不开仿真。
 
     python -m cerebel.evaluation.entry_b_synth
 真的装配（entry_rig）、真的传话（upper/relay）、真的执行器和运行循环；场景和策略是假的（Play）：正在做哪句，就照哪句做得成。
@@ -776,7 +776,7 @@ def fake_session(root, worlds=None, deaf=None, human=None):
                 time.sleep(0.0005)                                  # 真的时刻要分得出先后
                 relay.say(x)
         r = rg.drive(rig, relay, w, state, seed, on_step=on_step, max_steps=5000)
-        (i, j), marks = marks, (len(relay.heard), len(relay.told))
+        (i, j), marks = marks, relay.so_far()
         session.append(json.loads(json.dumps({"round": n, "seed": seed, "heard": relay.heard[i: marks[0]], "told": relay.told[j: marks[1]], **{k: r[k] for k in ("commands", "events", "layer", "steps", "finish")}})))
         rounds.append({k: np.array(v) for k, v in steps.rows.items()})
         if r["finish"] != "重来":
@@ -1145,8 +1145,14 @@ def burst(root, part=None, few=False):
     return [x for f, *a in burst_jobs(few)[i::n] for x in f(root, *a)]
 
 
-CHECKS = (("听得懂哪些话", hearing), ("答放哪儿", answering), ("两个地方名都对得上", twins), ("没问就先说", early), ("被拒等于没说过", refusing), ("票", tickets), ("停、取消、继续、换", stopping), ("停着的时候说", paused), ("手上没有活", nothing), ("锁住以后", locking), ("重来、退出", again), ("放超时以后", overtime), ("Ctrl+C", interrupting), ("不启动", wont_start), ("别的线程", shouting), ("重放和插话", replays), ("照剧本打字", typing), ("记录改坏", spoiled), ("按在一步算到一半的时候", midstep), ("连着按", burst))
-PARTS = {"按在一步算到一半的时候": 28, "连着按": 84}                  # 太长的，拆成几份一起跑
+def leaving(root, part=None, few=False):
+    """第一次 Ctrl+C 只立标志：哪一步、哪一处按都在 3 步以内退出，和打"退出"一样；前后排着什么话、谁一直喊停都拦不住；受理过的停、取消等到自己的回音；收了尾再说的当场回；逐行插、真发信号、两把锁互等，都不卡、不报错；连按两次硬断。（entry_b_quit）"""
+    from cerebel.evaluation import entry_b_quit                     # 它要用这里的假场景，所以用到时才载入
+    return entry_b_quit.check(root, part, few)
+
+
+CHECKS = (("听得懂哪些话", hearing), ("答放哪儿", answering), ("两个地方名都对得上", twins), ("没问就先说", early), ("被拒等于没说过", refusing), ("票", tickets), ("停、取消、继续、换", stopping), ("停着的时候说", paused), ("手上没有活", nothing), ("锁住以后", locking), ("重来、退出", again), ("放超时以后", overtime), ("Ctrl+C", interrupting), ("不启动", wont_start), ("别的线程", shouting), ("重放和插话", replays), ("照剧本打字", typing), ("记录改坏", spoiled), ("按在一步算到一半的时候", midstep), ("连着按", burst), ("按 Ctrl+C", leaving))
+PARTS = {"按在一步算到一半的时候": 28, "连着按": 84, "按 Ctrl+C": 42}                  # 太长的，拆成几份一起跑
 
 
 # ======================================================================
@@ -1556,6 +1562,63 @@ def _asks_only():
     return mock.patch.object(Relay, "_pend", property(lambda self: self.mid.pressed() if self._open and self.mid is not None else set(), lambda self, v: None), create=True)
 
 
+def _blind_start(real):
+    """新的一轮开始时不看标志，也不管登记过没有。"""
+    def start(self, task):
+        keep, self._away, self._bye = (self._away, self._bye), False, None
+        try:
+            return real(self, task)
+        finally:
+            self._away, self._bye = keep[0] or self._away, keep[1]
+    return start
+
+
+def _queues_up(real):
+    """登记了就排队，和打的"退出"一样。"""
+    def heed(self):
+        if self._away and self._bye is None and not self._shut and not getattr(self, "queued", False):
+            self.queued = True
+            self._line.append((self._hear_down(rl.QUIT, "人"), "quit", rl.QUIT, None))
+    return heed
+
+
+def _says_first(real):
+    """say 不先登记。"""
+    def new(self, text):
+        keep, self._away = self._away, False
+        try:
+            return real(self, text)
+        finally:
+            self._away = keep or self._away
+    return new
+
+
+def _never_shut(real):
+    """等回音的时候不收口。"""
+    def go(self):
+        out = real(self)
+        self._shut = self._shut and not self._open
+        return out
+    return go
+
+
+def _no_echo(real):
+    """受理过的停、取消还没有回音，也当步就走。"""
+    def go(self):
+        self._shut = True
+        return self._do((self._bye, "quit", rl.QUIT, None))
+    return go
+
+
+def _any_echo(real):
+    """不管是谁的回音，连补报也算，收到就当都有了。"""
+    def got(self, ev, info):
+        out = real(self, ev, info)
+        self._pend = set()
+        return out
+    return got
+
+
 def _old_words(real):
     def handback(self, ev, info):
         n = len(self.told)
@@ -1577,6 +1640,8 @@ FAULTS = (                                                          # (弄错的
     ("打字的人听到没做成也不重来", (_swap(es.Human, "see", _deaf),)), ("重来以后接着往下打", (_swap(es.Human, "next", _carries_on),)), ("同一轮打第四次", (lambda: mock.patch.object(es.Human.__init__, "__defaults__", (es.SCRIPT, 4, es.QUIET)),)), ("卡住了也一直等", (_swap(es.Human, "stuck", lambda real: lambda self, now: False),)),
     ("取消以后送来的拿稳了照样记", (relay("_ask", _records_ask),)), ("收到取消了不再清一次", (relay("_on_cancelled", _keeps_state),)), ("上面两处都没有", (relay("_ask", _records_ask), relay("_on_cancelled", _keeps_state))), ("停也当成取消，不记要问", (relay("_ask", _stop_is_cancel),)), ("取消时把排着的新话也清掉", (relay("_on_cancelled", _clears_line),)),
     ("上一次按的没有回音就不再按", (relay("_press", _press_once),)), ("收到回音一样样划掉", (relay("_on_paused", _cross_off("stop")), relay("_on_cancelled", _cross_off("cancel")))), ("全靠现问中间层，不留记号", (_asks_only,)), ("不再按，又一样样划掉（原来的写法）", (relay("_press", _press_once), relay("_on_paused", _cross_off("stop")), relay("_on_cancelled", _cross_off("cancel")))),
+    ("Ctrl+C 的处理函数里直接说退出", (relay("leave", lambda real: lambda self: self.say(rl.QUIT)),)), ("新的一轮开始时不看标志", (relay("start", _blind_start),)), ("登记了退出就排队", (relay("_heed", _queues_up),)), ("说话时不先登记退出", (relay("say", _says_first),)), ("退出时不收口", (relay("_go", _never_shut),)), ("退出时不等回音", (relay("_go", _no_echo),)), ("旧回音、补报也当成新按的回音", (relay("_on_paused", _any_echo), relay("_on_cancelled", _any_echo))),
+    ("走了以后说的话不回", (relay("_too_late", lambda real: lambda self, text, who: self._hear_down(text, who)),)), ("取两个长度不拿锁", (relay("so_far", lambda real: lambda self: (len(self.heard), len(self.told))),)),
     ("放超时的回话漏了再说一次", (relay("_on_handback", _old_words),)), ("Ctrl+C 一按就硬断", (lambda: mock.patch.object(rg, "quit_first", lambda r: signal.default_int_handler),)),
     ("时刻表晚一步说", (lambda: mock.patch.object(bd, "times", _late(bd.times)),)), ("停的那句先按再说", (lambda: mock.patch.object(eb, "drive", _press_first(eb.drive)),)))
 
@@ -1600,7 +1665,11 @@ def _press_first(real):
     return drive
 
 
-REAL = ("收到停住了，就当取消也有回音", "上一次按的没有回音就不再按", "收到回音一样样划掉", "全靠现问中间层，不留记号", "不再按，又一样样划掉（原来的写法）")      # 这几种要靠结果对不上查出来，跑到报错的不算
+REAL = ("收到停住了，就当取消也有回音", "上一次按的没有回音就不再按", "收到回音一样样划掉", "全靠现问中间层，不留记号", "不再按，又一样样划掉（原来的写法）",
+        "Ctrl+C 的处理函数里直接说退出", "新的一轮开始时不看标志", "登记了退出就排队", "说话时不先登记退出", "退出时不收口", "退出时不等回音", "旧回音、补报也当成新按的回音", "走了以后说的话不回", "取两个长度不拿锁")      # 这几种要靠结果对不上查出来，跑到报错的不算
+
+
+CRASH = "跑到报错："                                                # 检查里接住的报错都这样开头
 
 
 @contextmanager
@@ -1622,11 +1691,11 @@ def caught(job):
             if f is spoiled:                                        # 查的是核对的程序，和规矩弄没弄错无关
                 continue
             try:
-                bad = f(root, 2) if f is replays else f(root, 40) if f is shouting else f(root, few=True) if f in (midstep, burst) else f(root)
+                bad = f(root, 2) if f is replays else f(root, 40) if f is shouting else f(root, few=True) if f in (midstep, burst, leaving) else f(root)
             except Exception as e:                                  # 弄错以后跑到报错，也是查出来了（REAL 里的不算）
-                if FAULTS[i][0] in REAL:
-                    continue
-                bad = [f"报错 {type(e).__name__}：{e}"]
+                bad = [f"{CRASH}{type(e).__name__}：{e}"]
+            if FAULTS[i][0] in REAL:
+                bad = [x for x in bad if not x.startswith(CRASH)]
             if bad:
                 out[name] = (len(bad), str(bad[0])[:300])
     return out
@@ -1647,7 +1716,9 @@ def items(tmp, jobs=None):
         for name, bad in a:
             checks[name] += bad
         faults = list(b)
-    out = [(name, not checks[name], f"{(f.__doc__ or '').split(chr(10))[0].strip()}有问题的 {len(checks[name])} 个 {checks[name][:2] or ''}") for name, f in CHECKS]
+        from cerebel.evaluation.entry_b_quit import tally
+        counts = {"按 Ctrl+C": "。" + "，".join(f"{k} {v}" for k, v in pool.apply(tally, (root,)).items())}
+    out = [(name, not checks[name], f"{(f.__doc__ or '').split(chr(10))[0].strip()}有问题的 {len(checks[name])} 个 {checks[name][:2] or ''}{counts.get(name, '')}") for name, f in CHECKS]
     missed = [FAULTS[i][0] for i, x in enumerate(faults) if not x]
     out.append(("每条规矩故意弄错一次，都查得出", not missed, f"{len(FAULTS)} 种，没查出的 {len(missed)} 种 {missed or ''}。各由哪条查出：" + "；".join(f"{FAULTS[i][0]} → {'、'.join(x) or '没有'}" for i, x in enumerate(faults))))
     return out

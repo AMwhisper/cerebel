@@ -220,6 +220,71 @@ def typed_check(session, rounds, script=es.SCRIPT):
     return rows, tries, bad + ([] if waits and max(waits) <= 1 else [f"停、取消隔了 {waits} 步"])
 
 
+def twin(rec, old):
+    """和上一遍的同一个记录比：每一列逐位相同，记的事也相同，只差提交号、用时、进程号 → 问题。"""
+    a, b, skip = rec["meta"], old["meta"], ("git_commit", "seconds", "pid")
+    d = [k for k in sorted(set(rec) | set(old)) if k != "meta" and (k not in rec or k not in old or rec[k].dtype != old[k].dtype or rec[k].shape != old[k].shape or rec[k].tobytes() != old[k].tobytes())]
+    return [f"和上一遍不同的 {(d + e)[:4]}" for e in [[k for k in sorted(set(a) | set(b)) if k not in skip and a.get(k) != b.get(k)]] if d or e]
+
+
+# ======================================================================
+# 真的开脚本按 Ctrl+C
+# ======================================================================
+STRIKES = {"a": "备餐，手在动的时候按一次，录像", "b": "备餐，按一次，紧跟着说停", "c": "备餐、重来，看到“好，重来”就按"}
+
+
+def frames(path):
+    """录像读得出几帧。"""
+    import cv2
+    v, n = cv2.VideoCapture(str(path)), 0
+    while v.read()[0]:
+        n += 1
+    v.release()
+    return n
+
+
+def met(which, session):
+    """要造的那种先后撞到了没有。只有 b 要撞：先登记退出，再听到停，停住了，最后才"好，退出"。"""
+    if which != "b" or not session:
+        return True
+    s = session[-1]
+    at = lambda text: next((t["n"] for t in s["told"] if t["text"] == text), -1)
+    return [h["text"] for h in s["heard"]] == ["备餐", "退出", "停"] and 0 < at("好，这就停") < at("停住了") < at("好，退出")
+
+
+def strike_check(which, out, lines, code):
+    """一次：自己正常结束，没有硬断；每一轮恰好一行，最后一轮写的是退出；逐步记录的行数、录像的帧数等于步数；听到的每句都有回话（按全局的词号跨轮查）。→ (几件事实, 问题)。做没做成不看。"""
+    from pathlib import Path
+    out, bad = Path(out), []
+    ok = lambda cond, what: None if cond else bad.append(f"{which}：{what}")
+    ok(code == 0 and lines and lines[-1].startswith("结束，记录在"), f"没有自己正常结束：返回 {code}，{lines[-2:]}")
+    ok(not any("硬断了" in x for x in lines), "硬断了")
+    if not (out / "session.jsonl").exists():
+        return {}, [*bad, f"{which}：没有 session.jsonl"]
+    try:
+        S, R = load_session(out)
+    except (OSError, ValueError) as e:
+        return {}, [*bad, f"{which}：记录读不出来 {type(e).__name__}"]
+    want = ["重来", "退出"] if which == "c" else ["退出"]
+    ok([s["round"] for s in S] == list(range(1, len(want) + 1)) and [s["finish"] for s in S] == want, f"每一轮 {[(s['round'], s['finish']) for s in S]}")
+    for s, r in zip(S, R):
+        ok(set(map(len, r.values())) == {s["steps"]} if r else s["steps"] == 0, f"第 {s['round']} 轮逐步记录 {set(map(len, r.values()))} 行，走了 {s['steps']} 步")
+    heard, told = [h for s in S for h in s["heard"]], [t for s in S for t in s["told"]]
+    lone = [h["text"] for h in heard if not any(t["word"] == h["i"] for t in told)]
+    ok(not lone and [h["i"] for h in heard] == list(range(len(heard))) and [t["n"] for t in told] == list(range(len(told))), f"有话没有回话 {lone}，或者记录里丢了")
+    texts, said = [h["text"] for h in heard], {"a": ["备餐", "退出"], "b": ["备餐", "退出", "停"], "c": ["备餐", "重来", "退出"]}[which]
+    ok(texts == said and told[-1]["text"] == "好，退出", f"听到的 {texts}，最后回 {told[-1]['text'] if told else None}")
+    if which == "a":
+        n = frames(out / "videos/round1.mp4")
+        ok(n == S[0]["steps"], f"录像 {n} 帧，走了 {S[0]['steps']} 步")
+        ok(S[0]["steps"] > 5 and bool(np.abs(R[0]["cmd"][-5:, :6]).max() > 0) and R[0]["mode"][-1] == "run", "按的时候手没有在动")
+    if which == "b":
+        ok(met("b", S) and [e["kind"] for e in S[0]["layer"]].count("paused") == 1, f"没有撞到要造的先后：{texts}，{[t['text'] for t in told]}")
+    if which == "c":
+        ok(S[-1]["steps"] == 0, f"第二轮走了 {S[-1]['steps']} 步")
+    return {"听到": texts, "回话": [t["text"] for t in told], "每轮几步": [s["steps"] for s in S], "提交": sorted({s["git_commit"] for s in S}), "没有提交的改动": any(s["git_dirty"] for s in S)}, bad
+
+
 def unplaced(rec, switched, k):
     """换过去以后碗是怎么没放成的 → 几件事实（只描述）。switched：换过去的那一步。k：去向（9 = 盘子）。"""
     m, T, g, P = rec["meta"], len(rec["action_cmd"]), rec["action_cmd"][:, 6], rec["state_eef_pos"]

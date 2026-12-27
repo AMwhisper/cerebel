@@ -6,6 +6,7 @@ import importlib.util
 import json
 import sys
 import tempfile
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -76,6 +77,41 @@ def test_a_stuck_run_is_closed_and_kept(script, tmp_path, capsys):
     text = (tmp_path / "out/transcript.txt").read_text()
     assert json.loads((tmp_path / "out/session.jsonl").read_text()) == ["开饭"] and "什么都没等到，关输入" in text and "硬关" not in text and text.rstrip().endswith("结束，记录在那儿") and "仿真自己打印的" not in text and "没有都走完" in capsys.readouterr().out
     assert (es.QUIET, es.TRIES, es.SOON) == (90.0, 3, 0.5) and es.FAILS == ("没做成", "没拿起来", "没拿稳", "没有退开")
+
+
+DEAF = """import signal, sys, time
+signal.signal(signal.SIGINT, lambda s, f: print("听见了", flush=True))
+print("——第 1 轮。说吧——", flush=True); sys.stdin.readline(); print("[    2 步] 好，备餐：先拿起碗", flush=True)
+end = time.time() + 60
+while time.time() < end: time.sleep(0.05)
+"""
+
+
+def test_ctrl_c_is_sent_once_with_the_input_left_open(script, tmp_path):
+    """按 Ctrl+C 的入口：按了不走的，到时间关掉，算没过；脚本自己早退的，不傻等；不关输入，只发一次。"""
+    (tmp_path / "deaf.py").write_text(DEAF)
+    talk, code = script.press_once("a", tmp_path / "out", chat=tmp_path / "deaf.py", limit=5.0)
+    text = (tmp_path / "out/screen.txt").read_text()
+    assert code == -9 and text.count("听见了") == 1 and "关掉它" in talk[-1] and script.bs.strike_check("a", tmp_path / "out", text.splitlines(), code)[1]
+    (tmp_path / "dead.py").write_text("raise SystemExit(3)")
+    t0 = time.monotonic()
+    talk, code = script.press_once("b", tmp_path / "out2", chat=tmp_path / "dead.py", limit=60.0)
+    assert code == 3 and time.monotonic() - t0 < 30 and not any("Ctrl+C" in x for x in talk)
+
+
+def test_ctrl_c_checks_cover_what_was_registered():
+    """按 Ctrl+C 的清单：每一处都有，两轮之间也有，一直不停手的有在按以前就开始喊的；逐行插走到的行，传话和中间层都有；九种故意弄错都在，而且要靠结果查出来。"""
+    from cerebel.evaluation import entry_b_quit as eq
+    root = syn.fake_root()
+    J = eq.jobs(root)
+    n = Counter(j[0].__name__ for j in J)
+    assert n == {"as_typed": 10857, "mixed": 10800, "endless": 8400, "rechecked": 2, "afterwards": 36, "while_leaving": 3, "halfway": 1, "each_line": 24, "shouting": 60, "locked": 2} and set(n) == {j[0].__name__ for j in eq.jobs(root, few=True)}
+    spots = {p[2] for f, _, p in (j[:3] for j in J if j[0] is eq.as_typed)}
+    assert spots == {*eq.SEAMS, *eq.BETWEEN} and min(j[3] for j in J if j[0] is eq.endless) == -4
+    t = eq.tally(root)
+    assert t["其中传话"] > 100 and t["其中中间层"] > 100 and t["真信号的局数"] == 720
+    names = [name for name, _ in syn.FAULTS]
+    assert len(names) == len(set(names)) and len([x for x in syn.REAL if "退出" in x or "标志" in x or "长度" in x or "补报" in x or "走了以后" in x]) == 9 and set(syn.REAL) <= set(names)
 
 
 def test_synthetic_checks():

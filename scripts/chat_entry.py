@@ -10,7 +10,8 @@
   炉子、柜顶、盘子            它问放哪儿的时候回答；没问就先说，它记着
   拿起碗；放到炉子、放到柜顶、放到盘子；只放到炉子、只放到柜顶、只放到盘子；打开炉子；打开中层抽屉；打开上层抽屉；
   把碗放进上层抽屉；把酒瓶放到柜顶；把酒瓶放到酒架；把盘子推到炉子前；把奶酪放进碗里
-停、取消不排队，马上按；别的话一步处理一句。"重来"= 场景复位，起点不变，种子加 1000。Ctrl+D、Ctrl+C = 退出，这一轮存好再走；再按一次 Ctrl+C 才硬断。
+停、取消不排队，马上按；别的话一步处理一句。"重来"= 场景复位，起点不变，种子加 1000。Ctrl+D = 说"退出"，排队，轮到才走。
+Ctrl+C 不排队：前面没轮到的话作废，后来的话不接，停、取消按过的等真的停下，最多再走 3 步，这一轮存好再走；再按一次 Ctrl+C 硬断，这一轮不存。
 怎么听话、有什么限制见 docs/runtime.md。装配在 evaluation/entry_rig.py，传话在 upper/relay.py。
 
 录像的每一帧都留在内存里，两个相机一分钟约 450 MiB，到这一轮结束才写盘；玩得久就加 --no_video。
@@ -134,7 +135,7 @@ def main():
                 time.sleep(max(0.0, due[0] - time.monotonic()))
 
             r = drive(rig, relay, scene, state, seed, on_step=on_step)
-            (i, j), marks = marks, (len(relay.heard), len(relay.told))
+            (i, j), marks = marks, relay.so_far()
             row = {"round": n, "seed": seed, "init": a.init, "heard": relay.heard[i: marks[0]], "told": relay.told[j: marks[1]], **{k: r[k] for k in ("commands", "events", "layer", "issued", "steps", "finish", "lock", "lifts")}, "git_commit": info["git_commit"], "git_dirty": info["git_dirty"], "ckpt_sha256": info["ckpt_sha256"], "ema": info["ema"], "hz": a.hz}
             steps.save(out / f"round{n}.npz")
             with open(out / "session.jsonl", "a") as f:
