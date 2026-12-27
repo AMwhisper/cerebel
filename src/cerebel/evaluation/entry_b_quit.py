@@ -19,6 +19,7 @@ import numpy as np
 from cerebel.evaluation import entry_b as eb
 from cerebel.evaluation import entry_b_synth as syn
 from cerebel.evaluation import entry_rig as rg
+from cerebel.protocols import Event
 from cerebel.runtime import pause as pz
 from cerebel.runtime.pause import Pausable
 from cerebel.upper import relay as rl
@@ -30,7 +31,7 @@ SEAMS = ("取走前", "取走后", "走一步里", "事前1", "事后1", "事前
 BETWEEN = ("轮间", "复位后")                                         # 说了重来以后；下一轮复位好、还没开始
 WAYS = {**syn.WAYS, "先说了盘子": ("备餐", {11: ["盘子"]}), "拿着碗时取消": ("备餐", {33: ["取消"], 36: ["继续"], 50: ["放到盘子"]}), "停着时乱说": ("备餐", {24: ["停"], 25: ["停", "盘子"], 40: ["继续"], 62: ["柜顶"]}), "一直没说话": (None, {9: ["停"], 15: ["取消"]}), "重来过": ("备餐", {12: ["重来"]}), "拿稳了撞上停": ("备餐", {29: ["停"], 52: ["继续"], 60: ["柜顶"]})}      # 最后一条：第 30 步有两件事同一步送到
 MOST = 3                                                            # 从按下算起，最多再走几步
-CLOSED = "已经在退出，不接了"
+CLOSED, WHERE, GONE = "已经在退出，不接了", syn.WHERE, syn.GONE
 
 
 class Layer(rg.Waiting):
@@ -248,6 +249,44 @@ def rechecked(root, word, few=False):
             pressed = [s for s, x in t.took if s >= t.flag]
             hit += bool(sure and pressed and t.byes and t.byes[-1][1] >= sure[0] and pressed[0] >= sure[0])      # 补报来了，这一下还没取走
     say(bad)(hit > 0, "补报没有一次落在等回音的那一步")
+    return bad
+
+
+def slowest(root, word):
+    """最慢的一条路，正好 3 步：第 29 步记完按，第 30 步拿稳了，先记着的"盘子"照发（等一步）；第 31 步算到一半又说停、取消，等到它的回音，第 32 步退。那句早答照原规矩结清：接受了才回"好"，被取消的回一声。"""
+    bad = []
+    t = Walk(root, "先说了盘子", [(1, 29, "结清", [C]), (1, 31, "走一步里", [word])], until=60)
+    ok = say(bad, f"早答照发以后又说{word}：")
+    settled(ok, t)
+    told = [(x["step"], x["text"]) for x in t.told if x["step"] >= 30]
+    want = [(30, WHERE), (31, "好，放到盘子，之后接着做备餐"), (32, "停住了")] if word == "停" else [(30, WHERE), (30, GONE), (32, "取消了。做完的：拿起碗；没做的：放到盘子、打开炉子")]
+    ok(t.total == 32 and [(c["step"], c["instruction"]) for c in t.outs[0]["commands"] if c["kind"] == "instruct"] == [(0, syn.pd.SKILL), (30, "盘子")], f"第 {t.total} 步退，{t.outs[0]['commands']}")
+    ok([x for x in told if x[1] not in ("好，这就停", "好，这就取消", "好，退出")] == want and told[-1] == (32, "好，退出"), f"{told}")
+    return bad
+
+
+def turned_down(root):
+    """早答照发，中间层却不接：照原来回"不接"，下一步退。假场景里拿稳了就一定接，所以这里直接把事递给传话。"""
+    bad, r = [], rl.Relay(words_of(root))
+
+    class Mid:
+        step = 0
+        pause = cancel = lambda self: None
+
+        def pressed(self):
+            return set()
+    r.mid = m = Mid()
+    r.say("备餐")
+    r.start("t")
+    r.on_tick(1)
+    r.say("盘子")
+    r.on_tick(2)
+    r.leave()
+    m.step = 3
+    sent = r.on_event(Event("ask", syn.pd.SKILL, 3, 3, 0, {}))
+    r.on_event(Event("refused", "盘子", 3, 0, 0, {"asked": "instruct", "why": "hand_full", "text": "还没拿稳"}))
+    a, b = r.on_tick(3), r.on_tick(4)
+    say(bad, "早答照发，中间层不接：")((sent.kind, sent.instruction, a.kind, b.kind, b.reason) == ("instruct", "盘子", "continue", "finish", QUIT) and [t["text"] for t in r.told if t["word"] == 1] == ["先记着“盘子”，拿稳了再放", "不接：还没拿稳"] and r.told[-1]["text"] == "好，退出", f"{sent}，{a}，{b}，{[t['text'] for t in r.told]}")
     return bad
 
 
@@ -525,7 +564,8 @@ def jobs(root, few=False):
     mix = [(mixed, way, p, b, a) for way, ks in SPOTS.items() for p in places(root, way) if p[1] in ks for b in BEFORE for a in AFTER]
     mix += [(mixed, way, p, b, a) for way, p in (("备餐", (1, 0, "复位后")), *(("重来过", (2, 0, x)) for x in BETWEEN)) for b in BEFORE for a in AFTER]
     non = [(endless, way, (1, k, w), g, at, x) for way in ("备餐", "明说拿起碗") for k in (3, 28, 29, 33, 60, 141) for w in ("取走后", "走一步里", "轮到前", "轮到后", "结清") for g in (-4, -1, 0, 1) for at in AT_ONCE for x in TALK.values()]
-    end = [*((rechecked, x) for x in ("停", "取消")), *((afterwards, how, x, k) for how in (C, QUIT, AGAIN) for x in AFTERS for k in (3, 29, 60)), *((while_leaving, i) for i in (1, 2, 3)), (halfway,)]
+    non += [(endless, "先说了盘子", (1, k, w), g, at, x) for k in (28, 29, 30) for w in ("取走后", "走一步里", "轮到前", "轮到后", "结清") for g in (0, 1, 2) for at in AT_ONCE for x in TALK.values()]      # 早答正好照发，过一两步才又开始喊
+    end = [(slowest, "停"), (slowest, "取消"), (turned_down,), *((rechecked, x) for x in ("停", "取消")), *((afterwards, how, x, k) for how in (C, QUIT, AGAIN) for x in AFTERS for k in (3, 29, 60)), *((while_leaving, i) for i in (1, 2, 3)), (halfway,)]
     if few:
         return [*one[::151], *mix[::97], *non[::211], *end, *((each_line, name, 0, 1, True) for name in LINES), (shouting, 0, True), (locked,), (locked, True)]
     return [*one, *mix, *non, *end, *((each_line, name, i, 4) for name in LINES for i in range(4)), *((shouting, i) for i in range(60)), (locked,), (locked, True)]

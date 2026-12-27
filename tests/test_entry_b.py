@@ -105,7 +105,7 @@ def test_ctrl_c_checks_cover_what_was_registered():
     root = syn.fake_root()
     J = eq.jobs(root)
     n = Counter(j[0].__name__ for j in J)
-    assert n == {"as_typed": 10857, "mixed": 10800, "endless": 8400, "rechecked": 2, "afterwards": 36, "while_leaving": 3, "halfway": 1, "each_line": 24, "shouting": 60, "locked": 2} and set(n) == {j[0].__name__ for j in eq.jobs(root, few=True)}
+    assert n == {"as_typed": 10857, "mixed": 10800, "endless": 8400 + 1575, "slowest": 2, "turned_down": 1, "rechecked": 2, "afterwards": 36, "while_leaving": 3, "halfway": 1, "each_line": 24, "shouting": 60, "locked": 2} and set(n) == {j[0].__name__ for j in eq.jobs(root, few=True)}
     spots = {p[2] for f, _, p in (j[:3] for j in J if j[0] is eq.as_typed)}
     assert spots == {*eq.SEAMS, *eq.BETWEEN} and min(j[3] for j in J if j[0] is eq.endless) == -4
     t = eq.tally(root)
