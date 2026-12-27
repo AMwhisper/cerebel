@@ -119,6 +119,11 @@ cerebel/
 │   │   ├── entry_b_stats.py # 新入口 · 乙：重放、插话逐位比，打字那一遍、真的按 Ctrl+C 那三次怎么核（只用 numpy，不导入中间层）
 │   │   ├── entry_b_synth.py # 新入口 · 乙的合成检查、假批次，每条规矩故意弄错一次：python -m cerebel.evaluation.entry_b_synth
 │   │   ├── entry_b_quit.py  # 新入口 · 乙：按 Ctrl+C 怎么退的合成检查，一步里每一处都能按、能说；真信号的几样单独开进程、限时；由 entry_b_synth 叫
+│   │   ├── feel_design.py   # 继续时把手感还回去（I）：种子、停点的随机表（feel_table.json）、各批清单、判据的线
+│   │   ├── feel.py          # I 的接线：Pausable 的实验用子类 GiveBack（继续以后第一口喂停以前的手、现在的物体），默认关，没有别处用；策略外面只记东西的一层壳
+│   │   ├── feel_replay.py   # I：从逐步记录另拼每次该喂的五样，和真喂的逐位比；E 的第一口离线重算
+│   │   ├── feel_stats.py    # I 的核对、数法、判据、预测、报表（只用 numpy，不导入中间层）
+│   │   ├── feel_synth.py    # I 的合成检查、假记录，每条规矩故意弄错一次：python -m cerebel.evaluation.feel_synth
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
@@ -162,6 +167,8 @@ cerebel/
 │   ├── chat_entry.py        # 新入口：在终端打字，手在动的时候也能说停、取消；不联网，不调用大模型（用法见 runtime.md）
 │   ├── gen2_entry_b.py      # 新入口 · 乙：synth / run replay、cut → typed（另开 chat_entry.py 喂字）→ strike（真的给它发 Ctrl+C）→ verify；核对没全过不出表
 │   ├── gen2_entry_b_recount.py # 新入口 · 乙：另写的一份重算，不导入 cerebel
+│   ├── gen2_feel.py         # 继续时把手感还回去（I）：synth / run old、a → alive → run cde、zero → replay → verify；核对没全过不出表
+│   ├── gen2_feel_recount.py # I：另写的一份重算，不导入 cerebel
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示
