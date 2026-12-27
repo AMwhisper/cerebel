@@ -23,7 +23,7 @@ cerebel/
 │   │   ├── stall.py         # StallDetector 与停滞检测的默认参数
 │   │   ├── reposition.py    # Repositioner：移到起始区域的固定末端增量动作（EefDelta，米 / 弧度）
 │   │   └── loop.py          # run_episode：上层、中间层、控制适配层、环境的同步循环；循环持有环境最新返回的状态
-│   ├── upper/               # 上层（满足 Planner）：scripted.py（写死的 ScriptedPlanner：前置条件、超时后重下）、LLMPlanner、模型客户端（OpenAI / 脚本 / 回放）、eyes.py（Eyes：上层的画面）、phrases.py（口令 → 技能名，只说口令的上层；不从 __init__ 导出）、waiting.py（按规定时刻回话的脚本上层 WaitPlanner；不从 __init__ 导出）；python -m cerebel.upper 自检
+│   ├── upper/               # 上层（满足 Planner）：scripted.py（写死的 ScriptedPlanner：前置条件、超时后重下）、LLMPlanner、模型客户端（OpenAI / 脚本 / 回放）、eyes.py（Eyes：上层的画面）、phrases.py（口令 → 技能名，只说口令的上层；不从 __init__ 导出）、waiting.py（按规定时刻回话的脚本上层 WaitPlanner；不从 __init__ 导出）、relay.py（新入口的传话上层 Relay：把人打的字变成命令；不从 __init__ 导出）；python -m cerebel.upper 自检
 │   ├── obs/
 │   │   └── libero_goal.py   # 观测定义（运行时与训练数据共用）：四元数→6D、72 维 build_obs、token_specs / split_obs / token_obs、ObsHistory、元素名字、mean_quat
 │   ├── interface/           # 导出 ModalitySpec
@@ -112,6 +112,12 @@ cerebel/
 │   │   ├── entry.py         # 新入口 · 甲的接线：脚本上层 NextClock，两支同一条接线只差两个开关（run_next）；新配置接开炉子（run_same）
 │   │   ├── entry_stats.py   # 新入口 · 甲的核对（每个回合照剧情一步步另推，两支互相比）、数法、判据、预测、报表（只用 numpy，不导入中间层）
 │   │   ├── entry_synth.py   # 新入口 · 甲的合成检查、假记录，每条规矩故意弄错一次：python -m cerebel.evaluation.entry_synth
+│   │   ├── entry_rig.py     # 新入口的装配：拿起停住的执行器 + 卡片 + 停继续换取消 + 两条规矩，启动时查；词表；走一轮 drive。以后的新入口都用它
+│   │   ├── entry_b_design.py # 新入口 · 乙：重放 135 个、插话 30 个的清单，从旧记录推时刻表
+│   │   ├── entry_b.py       # 新入口 · 乙：同一张时刻表走新入口的装配和传话
+│   │   ├── entry_b_script.py # 新入口 · 乙：真的打字走一遍的剧本，和照着剧本打字的人
+│   │   ├── entry_b_stats.py # 新入口 · 乙：重放、插话逐位比，打字那一遍怎么核（只用 numpy，不导入中间层）
+│   │   ├── entry_b_synth.py # 新入口 · 乙的合成检查、假批次，每条规矩故意弄错一次：python -m cerebel.evaluation.entry_b_synth
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
@@ -152,6 +158,9 @@ cerebel/
 │   ├── gen2_stopgo_b_recount.py # 乙：另写的一份重算，不导入 cerebel，从原始记录重算报表里的每一个数
 │   ├── gen2_entry.py        # 新入口 · 甲：synth / run same → verify same → run top、side → verify main；核对没全过不出表
 │   ├── gen2_entry_recount.py # 新入口 · 甲：另写的一份重算，不导入 cerebel，从原始记录重算报表里的每一个数
+│   ├── chat_entry.py        # 新入口：在终端打字，手在动的时候也能说停、取消；不联网，不调用大模型（用法见 runtime.md）
+│   ├── gen2_entry_b.py      # 新入口 · 乙：synth / run replay、cut → typed（另开 chat_entry.py 喂字）→ verify；核对没全过不出表
+│   ├── gen2_entry_b_recount.py # 新入口 · 乙：另写的一份重算，不导入 cerebel
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示
@@ -203,6 +212,7 @@ cerebel/
 │   ├── test_stopgo.py               # 停、继续、换、取消 · 甲、补一、补二：设计原文不变、两份合成检查（含故意弄错）、每一步都试到了、清单、逐位比查得出每一种不同、拒绝运行、没有装进别处
 │   ├── test_stopgo_b.py             # 停、继续、换、取消 · 乙：清单、合成检查、假批次从头走完、弄错一处就停、次序不对就拒绝、重算脚本不导入 cerebel
 │   ├── test_entry.py                # 新入口 · 甲：设计原文不变、清单、两个开关默认关、合成检查、假批次从头走完、弄错一处就停、次序不对就拒绝
+│   ├── test_entry_b.py              # 新入口 · 乙：补充原文不变、清单、剧本、合成检查、假批次、弄错一处就停、次序不对就拒绝、谁导入谁
 │   ├── test_demogen.py              # 示教生成 v2：窗口长度、偏移轨迹、事件与过渡窗口、P1 统计；真实数据上的 β 与 P3 计数
 │   ├── test_mix_sampler.py          # G3b 第 1 关：采样器的合成小例（回退不对称、B 关、丢尾跨 epoch、长度与变体数不等；手写键、闭式期望、Bernstein 模拟）
 │   ├── test_config.py               # config.ROOT：默认是项目根目录，CEREBEL_ROOT 可以覆盖
