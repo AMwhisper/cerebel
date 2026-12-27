@@ -9,6 +9,7 @@
 一句话怎么走
   停、取消    不排队，当场按（runtime/pause.py 的那两个按钮，别的线程可以按）。它们以前说的、还没轮到的话，先记着的早答，没用掉的票，都作废，逐句回一声。
               之后说的话要等收到 paused、cancelled 才处理。一轮没开始、正在重来的时候说：只回一句，不带进下一轮
+              按的时候可能一步正算到一半，这一步的消息还在后面：取消以后才送到的"拿稳了"不算在问；收到"取消了"时再清一次，别的消息写回来的也不留
   别的话      排队，一步处理一句，按说的先后。停着的时候说的普通的话不接，也不留着
   停着的时候说的"盘子""放到盘子""只放到盘子"也不接、不记；继续以后拿稳了照样问。先说的规矩只管没停着的时候
   地方名      它问了才算回答。正在拿、还没问就先说的（"放到盘子""只放到盘子"也一样）先记着，拿稳了自动答，说了几次算最后一次。别的时候单说地方名不算
@@ -245,7 +246,9 @@ class Relay:
 
     # ---------------- 收到的事 ----------------
     def _ask(self):
-        """问放哪儿。停还没处理完、停着的时候只记下要问，不发票。"""
+        """问放哪儿。停还没处理完、停着的时候只记下要问，不发票。取消还没处理完：不问，也不记。"""
+        if "cancel" in self._pend:
+            return
         self._s = replace(self._s, picking=False, asked=True, ticket=None)
         if self._paused or self._pend:
             self._tell("ask_later", "拿稳了。继续以后再问放到哪儿")
@@ -308,6 +311,7 @@ class Relay:
     def _on_cancelled(self, ev, info):
         if info.get("secure"):                                      # 取消以后又查了一窗：手里还拿着碗
             return self._tell("secure", "碗还拿得稳。接下来只能说放到哪儿")
+        self._s, self._snap = State(), None                         # 按下以后，那一步的消息可能又写回来一些：再清一次。排着的新话（_line）不动
         self._pend.discard("cancel")
         if "pause" in info.get("voided", ()):
             self._pend.discard("stop")
@@ -384,4 +388,12 @@ if __name__ == "__main__":
     r.say("打开炉子")
     r.say("停")
     assert m.log == ["pause"] and r.told[-2]["kind"] == "void" and r.on_tick(34).kind == "continue"
+    r.start("t")                                                    # 取消按在一步算到一半的时候，那一步正好报拿稳了：不算在问
+    r.say("拿起碗")
+    assert r.on_tick(1).instruction == "拿" and r.on_tick(2).kind == "continue"
+    r.say("取消")
+    r.on_event(Event("picked", "拿", 30, 30, 0, {}))
+    r.on_event(Event("cancelled", "拿", 30, 0, 0, {"secure": None}))
+    r.say("盘子")
+    assert r.on_tick(31).kind == "continue" and r.told[-1]["kind"] == "whole" and r._s == State() and not any(t["kind"] in ("ask", "ask_later") for t in r.told if t["round"] == 2)
     print("传话的上层自检通过")

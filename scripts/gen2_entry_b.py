@@ -8,7 +8,7 @@
     python scripts/gen2_entry_b.py verify           # 核对，另写的脚本重算一遍对得上，才写报表 → main/
 第 5 条（不用新入口的都不变）用 scripts/refactor/run_golden.sh。打字用的脚本是 scripts/chat_entry.py。
 
-输出在 runs/gen2_entry_b_fix/（--out 换目录；第一遍的在 runs/gen2_entry_b/），不覆盖已有的；跑批的办法见 evaluation/batch.py：都在同一个没有未提交改动的提交上跑。
+输出在 runs/gen2_entry_b_fix2/（--out 换目录；第一遍的在 runs/gen2_entry_b/，第二遍的在 runs/gen2_entry_b_fix/），不覆盖已有的；跑批的办法见 evaluation/batch.py：都在同一个没有未提交改动的提交上跑。
 """
 import argparse
 import contextlib

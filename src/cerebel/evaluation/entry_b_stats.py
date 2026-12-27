@@ -228,12 +228,16 @@ def unplaced(rec, switched, k):
     out = next((e["step"] for e in m["events"] if e["kind"] == "handback"), T)      # 超时的那一步
     opened = next((i + 1 for i in range(switched, out) if g[i] < 0), None)
     hit = np.isin(rec["contact_class"].astype(str), ["finger_l", "finger_r", "palm"])
-    touch = (rec["contact_mask"][:, hit] != 0).any(1)
+    touch = [i + 1 for i in np.flatnonzero((rec["contact_mask"][:, hit] != 0).any(1))]      # 手碰着碗的是第几步
+    ends = (rec["contact_mask"][:, rec["contact_class"].astype(str) == "plate_1"] >> np.uint32(m["substeps"] - 1) & 1).any(1)      # 每步走完时碗和盘子碰没碰着
     at = lambda i: f"碗离盘子中心水平 {100 * np.linalg.norm(b[i, :2] - p[i, :2]):.1f} 厘米，比盘子高 {100 * (b[i, 2] - p[i, 2]):.1f} 厘米"
     flat = lambda i: float(np.linalg.norm(b[i, :2] - p[i, :2]))
     near = min(range(opened or switched, out + 1), key=flat)
-    return {"换过去的那一步": f"第 {switched} 步，碗在手里，两指开度 {1e3 * w[switched]:.1f} 毫米；{at(switched)}", "张没张过爪": "没有" if opened is None else f"张过，第 {opened} 步（换过去以后第 {opened - switched} 步）；{at(opened)}", "张爪以后 20 步": "—" if opened is None else at(min(opened + 20, out)),
-            "之后手还碰过碗": f"{int(touch[(opened or switched) + 20: out].sum())} 步", "离得最近的一刻": f"第 {near} 步，{at(near)}", "超时的那一步，碗在哪儿": f"第 {out} 步，{at(out)}；比一开始高 {100 * (b[out, 2] - b[0, 2]):.1f} 厘米；手心离碗 {100 * np.linalg.norm(P[out] - b[out]):.1f} 厘米",
+    on = min((i for i in range(switched + 1, out + 1) if ends[i - 1] and b[i, 2] >= p[i, 2]), key=flat, default=None)
+    before, later = [i for i in touch if i <= (opened or switched)], [i for i in touch if (opened or switched) < i <= out]
+    shut = next((i + 1 for i in range(opened or out, out) if g[i] > 0), None)
+    return {"换过去的那一步": f"第 {switched} 步，碗在手里，两指开度 {1e3 * w[switched]:.1f} 毫米；{at(switched)}", "首次发张爪命令": "没有发过" if opened is None else f"第 {opened} 步（换过去以后第 {opened - switched} 步），不是落碗的瞬间；{at(opened)}" + (f"。第 {shut} 步又发了合爪" if shut else ""), "张爪以后 20 步": "—" if opened is None else at(min(opened + 20, out)),
+            "手碰碗": f"这以前最后一次是第 {before[-1] if before else '—'} 步；之后第 {later[0] if later else '—'} 步又碰上，到超时一共 {len(later)} 步", "碗和盘子有接触、又不低于盘子的时候": "没有过" if on is None else f"中心最近 {1e3 * flat(on):.2f} 毫米（第 {on} 步走完时），谓词要 30 毫米以内", "离得最近的一刻": f"第 {near} 步，{at(near)}", "超时的那一步，碗在哪儿": f"第 {out} 步，{at(out)}；比一开始高 {100 * (b[out, 2] - b[0, 2]):.1f} 厘米；手心离碗 {100 * np.linalg.norm(P[out] - b[out]):.1f} 厘米",
             "谓词成立过没有": f"{'成立过' if rec[f'pred{k}'][switched: out].any() else '没有'}（要碗和盘子接触，中心水平差 3 厘米以内）"}
 
 

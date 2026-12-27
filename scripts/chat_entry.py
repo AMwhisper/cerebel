@@ -13,6 +13,8 @@
 停、取消不排队，马上按；别的话一步处理一句。"重来"= 场景复位，起点不变，种子加 1000。Ctrl+D、Ctrl+C = 退出，这一轮存好再走；再按一次 Ctrl+C 才硬断。
 怎么听话、有什么限制见 docs/runtime.md。装配在 evaluation/entry_rig.py，传话在 upper/relay.py。
 
+录像的每一帧都留在内存里，两个相机一分钟约 450 MiB，到这一轮结束才写盘；玩得久就加 --no_video。
+
 记录：runs/interactive/<时间>_entry/：session.jsonl 每轮一行（听到的、回的、下达的、报的事）；round<n>.npz 逐步的命令和手的位置；videos/ 每轮一段录像；memory/ 口令和卡片。
 """
 import argparse

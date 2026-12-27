@@ -83,6 +83,28 @@ def test_synthetic_checks():
     assert len(res) == len(syn.CHECKS) + 1 and not [(n, t) for n, ok, t in res if not ok]
 
 
+def test_only_the_registered_differences_are_allowed():
+    """按在一半和按在结清以后，回话许不同的只有写死的几样，各自只在自己的情形里算数：多一句、少一句、换到别的步、换成别的话，都要报。"""
+    root = syn.fake_root()
+    pair = lambda way, k, word: [syn.Mid(root, way, k, word, how, until=5) for how in ("half", "late")]
+    told = lambda t: sorted(x["text"] for x in t.told)
+    seen = {}
+    for name, way, k, word in (("停撞上拿稳了", "备餐", 30, "停"), ("取消撞上拿稳了", "备餐", 30, "取消"), ("刚说出去的那句", "备餐", 37, "取消"), ("撞上做完", "备餐", 183, "取消"), ("停还没有回音又说停", "先停过再继续", 13, "停"), ("撞上换成", "换过地方", 64, "取消"), ("没有撞上什么", "备餐", 20, "取消")):
+        a, b = pair(way, k, word)
+        assert syn.unlike(a, b, word) == [] and (told(a) != told(b)) == (name != "没有撞上什么"), name
+        for t in (a, b):
+            keep = list(t.told)
+            t.told += [{"text": syn.WHERE, "step": k, "word": None, "kind": "ask"}] * 2      # 多问了两句（取消撞上拿稳了，按在一半的那边多问一句正好和另一边一样，要靠直接断言查）
+            assert syn.unlike(a, b, word), name
+            t.told[:] = keep
+        a.k = b.k = k - 1                                           # 不在那一步，就不许
+        assert bool(syn.unlike(a, b, word)) == (name != "没有撞上什么"), name
+        a.k = b.k = k
+        seen[name] = (a, b)
+    for one, other in (("停撞上拿稳了", "取消"), ("取消撞上拿稳了", "停"), ("撞上做完", "停"), ("停还没有回音又说停", "取消"), ("撞上换成", "停"), ("刚说出去的那句", "停")):      # 停的不许用在取消上，反过来也不许
+        assert syn.unlike(*seen[one], other), one
+
+
 def test_fake_batch_and_deliberate_errors(script, tmp_path):
     res = script.fake(tmp_path / "fake")
     assert len(res) == 2 and not [(n, t) for n, ok, t in res if not ok] and script.BASE == tmp_path
