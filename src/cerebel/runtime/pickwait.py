@@ -25,6 +25,10 @@ HoldMiddle 不改 Cerebel 的任何判断（完成、超时、移位、停滞）
                      又来一句  抬的途中先记着，抬完按那一句重新查要不要移位，不再抬第二次；没退开照样交还，记着的那句不做（事件里带 dropped）
                      没退开以后  锁住（locked），新一轮 reset 才解开：手指可能还在碗里。再来任何一句都停在原地、爪张着，当场再交还一次（还是 not_clear，dropped = 那一句），
                                不移位、不抬、不采样、不取随机数、不换阶段。也不再抬一次：每次都按当下高度加 up，连说会越抬越高。别的交还原因（没拿起来、没把握、超时）不锁
+  放完一律退开     可选（LiftOff 的 always，默认关；由来见 docs/gen2/new_entry.md）。刚放好的那句在 after 里，停满那一步就抬，不看下一句是什么、有没有下一句（before 不管用）。抬法、没退开、锁住都同上
+                     报的事    停满照旧报 ready（这时手还没退开），抬完再报 clear（退开了）：写刚放好的那句、净升多少（rise）、接着做哪句（then，没有为空）
+                     下一句    停满、抬手时说的都先记着，退开以后才开始，算最后那句：到那时才换阶段、重设随机流，用那时的位姿查起始区域。没有下一句就停在抬高的地方，爪张着
+                     只抬一次  退开以后"刚报完成的那句"就清掉，接在 before 里的那句也不再抬；手的阶段回到空着
 环境真正收到的命令由接线告诉它：env_step 里先 mid.sent(cmd) 再 scene.step(cmd)。
 控制器的一个性质：转动命令恰好全 0 时，它沿用上一次的朝向目标（robosuite osc.py）。停住的第一步 R 就是 R₀，会碰上；和"提起碗后换去向"的手写保持一样，照旧。
 
@@ -50,7 +54,7 @@ SlotMiddle：收到原子指令或 pick 原样转交；收到技能名，查卡�
                              手里可能有东西，又接了别的活（carry：再拿一次，或者不是"放到哪儿"的整句）：接了以后第一次发张爪；不是"放到哪儿"的整句报做完也算（接着就自己张爪停住）
                      UNKNOWN 不知道：空着的时候，做既不是拿也不是放的整句（开抽屉、放酒瓶……），发过合爪以后；到下一次拿或放发合爪为止。只是报得对，不加保护：换和取消都和空着一样
   锁 lock          原因和净升高（可以为空）记在锁自己身上。以前只有"没退开"会锁，现在取消、停着时没拿稳也用这一把；再交还时报的就是锁的原因
-  where 在哪个阶段；work 做完的、没做的；can 会不会做；place_of 是不是"放到哪儿"那几句；put 换到那儿；cancel 取消；lose 停着时没拿稳；relift 抬手重新给步数
+  where 在哪个阶段；work 做完的、没做的；stray 正在问、可是谁都不认识；strict 装卡片时多查一样；can 会不会做；place_of 是不是"放到哪儿"那几句；put 换到那儿；cancel 取消；lose 停着时没拿稳；relift 抬手重新给步数
 """
 from dataclasses import dataclass
 
@@ -82,6 +86,7 @@ class LiftOff:
     up: float                                                       # 抬多高（米）
     least: float                                                    # 至少净升多少才算退开（米）
     steps: int                                                      # 走几步
+    always: bool = False                                            # 一律退开：刚做完的在 after 里就抬，不看下一句，before 不管用
 
     def __post_init__(self):
         if isinstance(self.after, str) or isinstance(self.before, str):
@@ -106,7 +111,8 @@ class HoldMiddle(Cerebel):
         self.picking = self.waiting = self.held = False             # 正在拿；拿起后停着等；手里有碗
         self.f = self.z0 = self.pending = self._report = self.cmd = None
         self.ok, self.bad, self.rest = [], 0, 0
-        self.last_done = self.lifting = None                        # 刚报完成、下一句还没开始的那句；放完先抬手：正在抬时已经走了几步
+        self.last_done = self.lifting = None                        # 刚报完成、下一句还没开始的那句；放完先抬手：正在抬时已经走了几步（第 0 步也算在抬）
+        self.leaving = False                                        # 正在抬的这次是"一律退开"：手上还是刚放好的那件，下一句没有开始
         self.lifts = []                                             # 每次抬的起点那步、当时的手心高度、净升高（米）
         self.locked = False                                         # 没退开交还过：这一轮不再动
         self.hand, self.lock = EMPTY, None                          # 手的阶段；锁的原因和净升高 {"why", "rise"}
@@ -165,10 +171,14 @@ class HoldMiddle(Cerebel):
             self.f, self.z0, self.ok, self.bad = None, float(self.state["obj_pos"][self.i_obj][2]), [], 0
         x = self.lift_off
         if x is not None and self.repositioning and not self.picking and last in x.after and text in x.before:
-            p = self.state["eef_pos"]
-            self.repositioning, self.lifting = False, 0
-            self.hold = (p + np.array([0.0, 0.0, x.up]), self.state["eef_quat"].copy(), OPEN)
-            self.lifts.append({"step": self.step, "z": float(p[2]), "rise": None})
+            self._lift()
+
+    def _lift(self):
+        """从此刻的位姿起抬手。"""
+        p = self.state["eef_pos"]
+        self.repositioning, self.lifting = False, 0
+        self.hold = (p + np.array([0.0, 0.0, self.lift_off.up]), self.state["eef_quat"].copy(), OPEN)
+        self.lifts.append({"step": self.step, "z": float(p[2]), "rise": None})
 
     # ---------------- 发动作 ----------------
     def act(self):
@@ -234,6 +244,10 @@ class HoldMiddle(Cerebel):
         self.rest -= 1
         if self.rest:
             return None
+        if self.lift_off is not None and self.lift_off.always and self.text in self.lift_off.after:
+            self.leaving = True                                     # 一律退开：记着的那句留到退开以后
+            self._lift()
+            return self._event("ready", then=self.pending)
         nxt, self.pending = self.pending, None
         ev = self._event("ready", then=nxt)
         if nxt is not None:
@@ -245,6 +259,7 @@ class HoldMiddle(Cerebel):
         if self.lifting < self.lift_off.steps:
             return None
         x, self.lifting = self.lifts[-1], None
+        leaving, self.leaving = self.leaving, False
         nxt, self.pending = self.pending, None
         x["rise"] = float(self.state["eef_pos"][2]) - x["z"]
         if x["rise"] < self.lift_off.least:
@@ -252,6 +267,10 @@ class HoldMiddle(Cerebel):
             self._stop(OPEN)
             return self._event("handback", why="not_clear", rise=x["rise"], **({} if nxt is None else {"dropped": nxt}))
         self.hand = EMPTY
+        if leaving:
+            ev, self.last_done = self._event("clear", rise=x["rise"], then=nxt), None      # 已经退开：接哪句都不用再抬
+            self._stop(OPEN) if nxt is None else self._begin(nxt)
+            return ev
         if nxt is not None:
             self._begin(nxt)
             return None
@@ -269,9 +288,9 @@ class HoldMiddle(Cerebel):
         return {"doing": None if k == NONE else self.text, "phase": k, "skill": None}
 
     def work(self):
-        """手上的活（含排队的）里做完的、没做的。抬的途中排了别的，原来那句就不做了，不算在手上。"""
+        """手上的活（含排队的）里做完的、没做的。抬的途中排了别的，原来那句就不做了，不算在手上；一律退开时，正在抬的是刚放好的那件，算做完。"""
         k, queued = self.where()["phase"], [] if self.pending is None else [self.pending]
-        done = k == RESTING or k == WAIT and self.held
+        done = k == RESTING or k == WAIT and self.held or k == LIFTING and self.leaving
         return {"finished": [self.text] if done else [], "undone": queued if done or queued else [] if k == NONE else [self.text]}
 
     def place_of(self, text):
@@ -289,7 +308,7 @@ class HoldMiddle(Cerebel):
     def cancel(self):
         """手上的活和排队的都不要了，停在此刻。手的阶段、手里有没有碗（held）、起始高度（z0）、锁都留着：不然下一句会查起始区域，先张爪移位。"""
         self.picking = self.waiting = self.repositioning = False
-        self.rest, self.pending, self.lifting, self._report = 0, None, None, None
+        self.rest, self.pending, self.lifting, self.leaving, self._report = 0, None, None, False, None
         self._stop(CLOSE if self.hand in (MAYBE, CAUGHT) else OPEN)
 
     def lock_up(self, why):
@@ -309,6 +328,7 @@ class SlotMiddle:
 
     def __init__(self, inner, store, atoms):
         self.inner, self.store, self.atoms = inner, store, frozenset(atoms)
+        self.strict = False                                         # 装卡片时，每个地方最后要做的必须是"放到哪儿"那几句（Pausable 的 guard 打开时才查）
 
     @property
     def step(self):
@@ -360,7 +380,7 @@ class SlotMiddle:
             if mode != "new":
                 raise ValueError(f"技能只能以 new 下达，收到 {mode}")
             try:
-                plan = self.store.resolve_slots(text, self.atoms)   # 先查，查得过才换
+                plan = self._resolve(text)                          # 先查，查得过才换
             except CardError as e:
                 if not self._busy():
                     self._clear()
@@ -371,6 +391,13 @@ class SlotMiddle:
             self.plan, self.name, self.inner.carrier = plan, plan.name, plan.carrier
             self._log("accept", skill=plan.name, version=plan.version, cards=plan.cards)
             self._issue(self.inner.pick)
+
+    def _resolve(self, text):
+        plan = self.store.resolve_slots(text, self.atoms)
+        for where, do in plan.options.items() if self.strict else ():
+            if self.inner.place_of(do) is None:
+                raise CardError("bad_card", f"卡片 {plan.name}：“{where}”填的是“{do}”，不是放到哪儿")
+        return plan
 
     def _issue(self, text):
         self.issued.append([self.step, text])
@@ -426,6 +453,8 @@ class SlotMiddle:
         if self.plan is None or ev is None:
             return ev
         self._log(ev.kind, which=ev.instruction, instr_step=ev.instr_step, info=ev.info)
+        if ev.kind == "clear":                                      # 退开了：照样报给上层，写的是刚放好的那句；排着的那件内层已经自己开始
+            return ev
         if ev.kind == "handback":
             return self._handback(ev)
         if ev.kind == "picked":
@@ -461,7 +490,7 @@ class SlotMiddle:
             return self.inner.work()
         done = [self.inner.pick, *self.finished] if self.asking or self.place is not None else []
         seq = [self.inner.pick, self.plan.question if self.place is None else self.plan.options[self.place], *self.plan.then]
-        before = self.inner.work()["finished"] if self.inner.pending is not None else []      # 停着时排的新卡片：手上还有刚放好、没停满的那件
+        before = self.inner.work()["finished"] if self.inner.pending is not None and not self.finished else []      # 停着时排的新卡片：手上还有刚放好、没停满（没退开）的那件。是这张卡片自己放好的，已经在 finished 里，不写两遍
         return {"finished": before + done, "undone": seq[len(done):]}
 
     def can(self, text):
@@ -469,9 +498,13 @@ class SlotMiddle:
         if text in self.atoms or text == self.inner.pick:
             return None
         try:
-            self.store.resolve_slots(text, self.atoms)
+            self._resolve(text)
         except CardError as e:
             return e
+
+    def stray(self, text):
+        """正在问，可是说的这句谁都不认识：不是卡片里的地方，也不是别的口令、指令。照旧再问一次。"""
+        return self.asking and text not in self.plan.options and not self._known(text)
 
     def _whole(self, text):
         """是不是已知的整句。卡片里的地方也可能叫这个名字：一律照整句算，不当成卡片里的简称。"""

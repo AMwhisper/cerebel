@@ -31,6 +31,15 @@
   停的那一刻就不稳的，不当成掉了，可以继续，不许换（快放到的时候碗本来就低）
 锁是 HoldMiddle 的那一把：停、继续、换、取消都解不开，新一轮 reset 才解开
 
+没停的时候也看手里有什么（guard，默认关；由来见 docs/gen2/new_entry.md）。关着时没停就原样转交。打开时，外面来的普通的下指令先过这一关，再往里传；卡片自己往下接的不过
+  空着、不知道、锁着的，放好以后停满、抬手的时候      照旧（停满、抬手时先记着）
+  没抓到                                  不接（hand_full）
+  抓到以后，停着等                        只接"放到哪儿"，而且报过拿稳、最后 WINDOW 步都稳。正在问的时候说了谁都不认识的，照旧再问一次
+  抓到以后，别的时候（放的路上，没张过爪就超时了）    只接"放到哪儿"，而且报过拿稳、这一步也稳
+  松过手，还没退开                        不接（in_bowl）
+  不接 = 只回一句 refused（asked = instruct），里面一样都不动：问着的还在问，卡片还是那张。该接的走"换"那条路（put）：说卡片里的地方，卡片接着做；说整句，只做这一句，卡片不要了
+  照卡片的执行器装卡片时也多查一样：每个地方最后要做的，必须是"放到哪儿"那几句，不是就 bad_card
+
 报的事（Event.info）
   paused     doing 正在做哪句、phase 在哪个阶段、skill 哪张卡片、hand 手的状态、caught 抓到了没有、already 是不是早就停着
   unpaused   steps 停了几步；moved 各物体从停下到现在挪了多少米、turned 转了多少度、joints 抽屉和旋钮变了多少：只报数，不据此拒绝；switched 换成了什么（继续时为空）
@@ -58,6 +67,7 @@ RUN, PAUSED, STILL = "run", "paused", "still"
 LEAST = 20                                                          # 最少停几步
 HANDS = {EMPTY: "empty", MAYBE: "maybe", CAUGHT: "maybe", LOOSE: "loose", UNKNOWN: "unknown"}      # 对外报的手的状态
 IN_BOWL, UNSURE, FULL = "手可能还在碗里，先继续，或者取消", "手里可能有碗，说不准拿没拿稳，先继续，或者取消", "手里有碗，只能说放到哪儿，或者先继续、取消"
+RUN_IN_BOWL, RUN_MAYBE, RUN_SHAKY, RUN_FULL = "手可能还在碗里，先停，或者取消", "手里可能有碗，还没确认，等它拿稳，或者先停、取消", "还没拿稳，等一下再说，或者先停、取消", "手里有碗，只能说放到哪儿，或者先停、取消"      # 没停的时候
 
 
 class Bare:
@@ -105,8 +115,8 @@ class Bare:
 class Pausable:
     """满足 cerebel.protocols.MiddleLayer，另有 idle、take_report()，和给循环用的 command()、more()、drain()。"""
 
-    def __init__(self, inner, *, max_pos, max_rot, spec=None, atoms=None, least=LEAST):
-        """spec：StateSpec，给了就按名字报每样东西动了多少。atoms：会做的指令；执行器自己不知道的（Cerebel、HoldMiddle）必须给，不然换成不认识的话，要到编码那一步才在循环里报错。"""
+    def __init__(self, inner, *, max_pos, max_rot, spec=None, atoms=None, least=LEAST, guard=False):
+        """guard：没停的时候也看手里有什么（见模块开头）。spec：StateSpec，给了就按名字报每样东西动了多少。atoms：会做的指令；执行器自己不知道的（Cerebel、HoldMiddle）必须给，不然换成不认识的话，要到编码那一步才在循环里报错。"""
         if atoms is None and not hasattr(inner, "can"):
             raise ValueError(f"{type(inner).__name__} 自己不知道会做什么，要给 atoms（会做的指令）")
         self.ex = inner if hasattr(inner, "where") else Bare(inner)
@@ -114,7 +124,9 @@ class Pausable:
         while hasattr(self.core, "inner"):
             self.core = self.core.inner                             # 最里面的 Cerebel
         self.hand = self.core if hasattr(self.ex, "put") else None  # 知道手里有什么的（HoldMiddle）
-        self.max_pos, self.max_rot, self.spec, self.least = max_pos, max_rot, spec, least
+        self.max_pos, self.max_rot, self.spec, self.least, self.guard = max_pos, max_rot, spec, least, guard
+        if guard and hasattr(self.ex, "strict"):
+            self.ex.strict = True
         self._key, self._asked = threading.RLock(), deque()         # 还没处理的话；放、看、取都在这把锁里（可重入：信号处理函数里也能按停）
 
     # ---------------- 协议 ----------------
@@ -309,6 +321,18 @@ class Pausable:
         return self._event("cancelled", doing, **info, locked=h is not None and h.locked, why=h.lock["why"] if h is not None and h.locked else None, secure=secure, already=already, voided=list(voided))
 
     # ---------------- 下达 ----------------
+    def _unfit(self, text):
+        """没停的时候，手里的情况接不了这句 → (why, 说的话)；接得了，或者照旧往里传 → None。"""
+        h = self.hand
+        if h is None or h.locked or h.rest or h.lifting is not None or h.hand not in (MAYBE, CAUGHT, LOOSE):      # 停满、抬手：照旧先记着
+            return None
+        if h.hand != CAUGHT:
+            return ("in_bowl", RUN_IN_BOWL) if h.hand == LOOSE else ("hand_full", RUN_MAYBE)
+        if self.ex.place_of(text) is None:
+            return None if hasattr(self.ex, "stray") and self.ex.stray(text) else ("hand_full", RUN_FULL)
+        firm = len(h.ok) >= WINDOW and all(h.ok[-WINDOW:]) if h.waiting else h.secure(h.state)
+        return None if h.held and firm else ("hand_full", RUN_SHAKY)
+
     def set_instruction(self, text, mode="new"):
         self._put_off()
         if self.mode == PAUSED:
@@ -319,6 +343,11 @@ class Pausable:
                 self._report = self._logged(self._refuse("instruct", text, "hand_full", FULL if self.ex.place_of(text) is None else UNSURE))
                 return
             self.ex.put(text)
+        elif self.guard and self.mode == RUN and (no := self._unfit(text)) is not None:
+            self._report = self._logged(self._refuse("instruct", text, *no))
+            return
+        elif self.guard and self.mode == RUN and self._holding() and not self.hand.locked and self.ex.place_of(text) is not None:
+            self.ex.put(text)                                       # 该接的"放到哪儿"：卡片那层直接下达的话，问着的时候会拒整句，放的路上会拒卡片里的地方名
         else:
             self.ex.set_instruction(text, mode=mode)
         self._report = self.ex.take_report()

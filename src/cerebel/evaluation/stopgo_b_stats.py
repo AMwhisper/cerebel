@@ -539,7 +539,7 @@ def lines(rep, chain):
     out += [f"## 整串，按停的阶段（只描述；少于 {bd.FEW} 个的只列个数）", "", *hs.table(["停在", *cols], [[s, *few(c)] for s, c in H["stages"].items()])]
     drops = [r for r in chain if "drop" in r]
     lock = {None: "没锁", "maybe_held": "锁住（可能拿着）", "not_clear": "锁住（没退开）", "unsure": "锁住（没拿稳）"}
-    out += [f"## 取消的 {len(drops)} 回合：取消以后再看 {bd.WATCH} 步，手都没动", "", *hs.table(["去向", "编号", "第几步", "停在", "手的状态", "做完的", "没做的", "再查 10 步", "锁"], [[bd.NAMES[r["target"]], r["episode"], r["t"], r["stage"], r["drop"]["hand"], "、".join(r["drop"]["finished"]) or "—", "、".join(r["drop"]["undone"]) or "—", {None: "不用查", True: "都拿稳", False: "没拿稳"}[r["drop"]["firm"]], lock[r["drop"]["lock"]]] for r in drops])]
+    out += [f"## 取消的 {len(drops)} 回合：取消以后再看 {bd.WATCH} 步，只发停住的命令", "", *hs.table(["去向", "编号", "第几步", "停在", "手的状态", "做完的", "没做的", "再查 10 步", "锁"], [[bd.NAMES[r["target"]], r["episode"], r["t"], r["stage"], r["drop"]["hand"], "、".join(r["drop"]["finished"]) or "—", "、".join(r["drop"]["undone"]) or "—", {None: "不用查", True: "都拿稳", False: "没拿稳"}[r["drop"]["firm"]], lock[r["drop"]["lock"]]] for r in drops])]
     differ = [r for r in chain if r["alive"] and r["success"]["A"] != r["success"]["C"]]
     out += [f"## 整串里两支结局不同的，逐个列（{len(differ)} 个）", "", *hs.table(["去向", "编号", "停的那步", "停在", "不停", "停后继续"], [[bd.NAMES[r["target"]], r["episode"], r["t"], r["stage"], *(f"{'做成' if r['success'][w] else '没成'}，{r['finish'][w]}" for w in "AC")] for r in differ])]
     out += ["## 按设计第 14 节怎么读", "", *hs.table(["看到什么", "怎么读，下一步"], rep["read"]), "没有测“换”，不能拿它替换作证。停的时候没有人动场景里的东西：不证明会避险，也没测停的时候东西被人挪过。", ""]

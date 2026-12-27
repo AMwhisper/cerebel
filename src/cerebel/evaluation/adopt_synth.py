@@ -51,7 +51,11 @@ def before(commit=BEFORE):
         return mod
     middle, wires = f"_{commit}_middle", f"_{commit}_wiring"
     load("src/cerebel/runtime/pickwait.py", middle, ())
-    wiring = load("src/cerebel/evaluation/pickwait.py", wires, [("from cerebel.runtime.pickwait import HoldMiddle", f"from {middle} import HoldMiddle")])
+    swap = [("from cerebel.runtime.pickwait import HoldMiddle", f"from {middle} import HoldMiddle")]
+    old = subprocess.run(["git", "-C", str(root), "show", f"{commit}:src/cerebel/evaluation/pickwait.py"], capture_output=True, text=True, check=True).stdout
+    if "asdict(lift_off)" in old:                                   # 旧接线把抬手的配置整个抄进结果：后来加的开关（always）那时没有，不抄
+        swap.append(("dict(asdict(lift_off), after=", 'dict({k: v for k, v in asdict(lift_off).items() if k != "always"}, after='))
+    wiring = load("src/cerebel/evaluation/pickwait.py", wires, swap)
     return wiring, load("src/cerebel/evaluation/retreat.py", f"_{commit}_retreat", [("from cerebel.evaluation import pickwait as pw", f"import {wires} as pw"), ("from cerebel.runtime.pickwait import OPEN", f"from {middle} import OPEN")])
 
 

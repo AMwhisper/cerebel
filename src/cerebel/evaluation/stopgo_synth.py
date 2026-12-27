@@ -128,7 +128,8 @@ class Run:
     """says = {剧本第几步之后: [说什么]}；after = {收到什么事: 接着说什么}；stops = {第几个环境步之后: [(四种话, 换成什么)]}；press 同 stops，但在那一步走到一半时喊（环境动了，结果还没交给执行器）。
     暂停的时候，says 等到没停了再说（now=True 的照说，用来试按钟点来的旧回答）。"""
 
-    def __init__(self, way, says, after=None, stops=None, press=None, until=340, root=None, sc=None, lid=None, during=None, slow=False, lift=X, freeze=False, stale=False, wrap=True, region=ad.LOW, regions=None, carrier=TEXT[1], limits=None, more=None):
+    def __init__(self, way, says, after=None, stops=None, press=None, until=340, root=None, sc=None, lid=None, during=None, slow=False, lift=X, freeze=False, stale=False, wrap=True, region=ad.LOW, regions=None, carrier=TEXT[1], limits=None, more=None, guard=False):
+        self.guard = guard                                          # Pausable 的开关：没停的时候也看手里有什么
         self.way, self.world = way, World(sc or script(), lid, during, more)
         kit = base.kit_of(self.world)
         kit.goals.update({k: k for k in more or {}})
@@ -137,13 +138,15 @@ class Run:
         kw = {} if limits is None else {"limits": limits}
         self.inner = inner = pw.Recorded(kit.policy, kit.cfg, kit.encode, lambda t: w.check(kit.goals[t]), stall=StallDetector(), start_regions={**kit.regions, FIRE: region, **(regions or {})}, repositioner=Repositioner(), done_hold=10,
                                          pick=pd.PICK, carrier=carrier, i_obj=0, places=TEXT.values(), max_pos=0.05, max_rot=0.5, lift_off=lift, **kw)
+        if more:
+            inner.codes = (*pw.CODES, *more)                        # 另加的几句，记录里也要认得
         self.ex = inner if way == "明说" else SlotMiddle(inner, CardStore(cards(root)[1]), kit.goals)
         w.slow = lambda: slow and inner.lifting is not None
         self.go(says, after, stops, press, until, freeze, stale, wrap, kit.action_spec)
 
     def go(self, says, after, stops, press, until, freeze, stale, wrap, spec, seed=7):
         w, inner, after, stops, press = self.world, self.inner, after or {}, stops or {}, press or {}
-        self.mid = mid = Pausable(self.ex, max_pos=0.05, max_rot=0.5, atoms=self.kit.goals) if wrap else self.ex
+        self.mid = mid = Pausable(self.ex, max_pos=0.05, max_rot=0.5, atoms=self.kit.goals, guard=self.guard) if wrap else self.ex
         own = lambda: wrap and mid.own
         w.frozen = own
         adapter, todo = ControlAdapter(spec, w.control_spec), sorted((s, i, x) for s, xs in says.items() for i, x in enumerate(xs))

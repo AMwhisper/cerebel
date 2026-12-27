@@ -111,6 +111,7 @@ MotionCommand = PolicyAction | EefDelta | EefTarget
 class Event:
     """中间层 → 上层。"""
     kind: str              # "done"：完成谓词成立；"stalled"：停滞；"timeout"：超过步数上限；"reposition"：移到起始区域完成
+                           # 拿起、停住的中间层（runtime/pickwait.py）另有 "picked"、"ready"、"handback"，打开"一律退开"时还有 "clear"：放完已经退开了
                            # 套了 runtime/pause.py 才有："paused" 停下了；"unpaused" 接着做了，或者换过去了；"cancelled" 取消了。带什么见那个模块
     instruction: str       # 当前指令
     step: int              # 回合总步数（事件发生在第几步之后）

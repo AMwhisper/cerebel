@@ -6,7 +6,6 @@
 那两个原来的函数不改。套上以后，逐步记录里"发动作之前的样子"由这一层给（now_of）：这里自己发停住命令的那些步，里面的 act 没有被叫到，它留的 now 是旧的。
 """
 import json
-from dataclasses import asdict
 
 import numpy as np
 
@@ -14,7 +13,7 @@ from cerebel.control import ControlAdapter
 from cerebel.evaluation.memory_run import sha
 from cerebel.evaluation.pause_design import DONE_HOLD as TEN
 from cerebel.evaluation.pause_design import HOLD, MAX_TASK
-from cerebel.evaluation.pickwait import PickLog, Recorded
+from cerebel.evaluation.pickwait import PickLog, Recorded, told
 from cerebel.evaluation.pickwait_design import CARRIERS, PHRASE, PICK
 from cerebel.evaluation.redirect import FRAME_KEYS, digest
 from cerebel.evaluation.redirect_design import BOWL, DONE_HOLD, NAMES, TEXT
@@ -54,14 +53,15 @@ class SwapLog(StopLog):
         self._add(hand=np.int8(HANDS.index(self.inner.hand)))
 
 
-def run_flow(scene, kit, task, init, log=None, memory=None, lift_off=None, upper=None, press=None):
+def run_flow(scene, kit, task, init, log=None, memory=None, lift_off=None, upper=None, press=None, guard=False, middle=Recorded):
     """照抄 run_pickwait（evaluation/pickwait.py），执行器外面套 Pausable。结果另带 layer：这一层报过的事。
     task 里有 to：放的第 at 个动作做完喊停，停满 hold 步那一刻喊换成 to（明说的说整句，照卡片的说地方名），都是直接叫。
+    guard：Pausable 的开关，没停的时候也看手里有什么。middle：换一个只多记东西的中间层（新入口的实验用，认得更多句）。
     upper：换一个上层（乙用，见 stopgo_b.py），每步告诉它这一步是不是停着（went）。press(mid)：每步结清、记完以后叫一次，从外面喊停、继续、取消。"""
     state = scene.reset(init, seed=task["seed"])
     spec, ctl, k = scene.state_spec, scene.control_spec, task["target"]
     most = dict(max_pos=ctl.pos_scale * ctl.limit, max_rot=ctl.rot_scale * ctl.limit)
-    inner = Recorded(kit.policy, kit.cfg, kit.encode, lambda t: scene.check(kit.goals[t]), name_emb=kit.name_emb, stall=StallDetector(), device=kit.device, start_regions=kit.regions, repositioner=Repositioner(), done_hold=DONE_HOLD,
+    inner = middle(kit.policy, kit.cfg, kit.encode, lambda t: scene.check(kit.goals[t]), name_emb=kit.name_emb, stall=StallDetector(), device=kit.device, start_regions=kit.regions, repositioner=Repositioner(), done_hold=DONE_HOLD,
                      pick=PICK, carrier=CARRIERS[task["carrier"]], i_obj=spec.objects.index(BOWL), places=TEXT.values(), **most, lift_off=lift_off)
     if memory is None:
         ex, planner = inner, upper or WaitPlanner(PICK, [(task["wait"], TEXT[k])], then=task["then"], tail=task["tail"])
@@ -71,7 +71,7 @@ def run_flow(scene, kit, task, init, log=None, memory=None, lift_off=None, upper
         files = lambda: {"upper": sha(memory[0]), **{p.stem: sha(p) for p in sorted(memory[1].glob("*.json"))}}
         before = files()
         ex, planner = SlotMiddle(inner, CardStore(memory[1]), kit.goals), WaitPlanner(PhraseBook(memory[0]).lookup(PHRASE), [(task["wait"], NAMES[k])], tail=task["tail"])
-    mid = Pausable(ex, **most, spec=spec, atoms=kit.goals)
+    mid = Pausable(ex, **most, spec=spec, atoms=kit.goals, guard=guard)
     adapter, now = ControlAdapter(kit.action_spec, ctl), {}
 
     def adapt(cmd, s):
@@ -106,7 +106,7 @@ def run_flow(scene, kit, task, init, log=None, memory=None, lift_off=None, upper
     res = {"steps": out["steps"], "finish": out["finish"], "events": out["events"], "commands": out["commands"], "trace": planner.trace, "marks": inner.marks, "f": inner.f, "z0": inner.z0, "samples": inner.samples,
            "start_checks": inner.status().start_checks, "control": adapter.pop_stats(), "limit": 1000 - scene.settle_steps, "n_obs_steps": kit.cfg.n_obs_steps, "n_action_steps": kit.cfg.n_action_steps, "carrier_text": inner.carrier, "layer": mid.log}
     if lift_off is not None:
-        res.update(lifts=inner.lifts, lift_off=dict(asdict(lift_off), after=sorted(lift_off.after), before=sorted(lift_off.before)))
+        res.update(lifts=inner.lifts, lift_off=told(lift_off))
     if memory is not None:
         res.update(card_log=ex.log, issued=ex.issued, memory=before, memory_same=before == files())
     return json.loads(json.dumps(res, ensure_ascii=False, default=lambda v: v.item()))

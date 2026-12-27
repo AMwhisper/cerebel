@@ -27,7 +27,8 @@ from cerebel.upper.waiting import WaitPlanner
 
 
 class Recorded(HoldMiddle):
-    """只多记东西，不改动作：发动作之前的状态（now）、每次采样的输入历史和随机流的摘要（samples）、中间层报过的每件事（marks）。"""
+    """只多记东西，不改动作：发动作之前的状态（now）、每次采样的输入历史和随机流的摘要（samples）、中间层报过的每件事（marks）。codes：在做哪句记成第几号，不在里面的会报错；None = CODES。"""
+    codes = None
 
     def reset(self, state, seed):
         super().reset(state, seed)
@@ -36,7 +37,7 @@ class Recorded(HoldMiddle):
     def act(self):
         moving, held = self.hold is None and self.repositioning, self.hold is not None
         fresh = not held and not moving and not self.queue
-        self.now = {"stage": self.n, "hold": int(self.hold[2]) if held else 0, "phase": PHASES.index(self.repositioner.phase_name) if moving else -1, "instr": -1 if held else CODES.index(self.text), "sampled": fresh}
+        self.now = {"stage": self.n, "hold": int(self.hold[2]) if held else 0, "phase": PHASES.index(self.repositioner.phase_name) if moving else -1, "instr": -1 if held else (self.codes or CODES).index(self.text), "sampled": fresh}
         if self.lift_off is not None:
             self.now["lift"] = 0 if self.lifting is None else self.lifting + 1
         if fresh:
@@ -78,6 +79,11 @@ class PickLog(StepLog):
         self._add(count=np.int16(count), **{f"pred{k}": v for k, v in p.items()}, pred_stove=bool(self.scene.check(self.stove_goal)))
 
 
+def told(x):
+    """抬手的配置写进记录的样子。后来才有的开关（always）只在打开时写，关着的和以前的记录一样。"""
+    return dict({k: v for k, v in asdict(x).items() if k != "always" or v}, after=sorted(x.after), before=sorted(x.before))
+
+
 def run_pickwait(scene, kit, task, init, log=None, memory=None, lift_off=None):
     """跑一个回合 → 可以写进 JSON 的结果。marks 里的 picked、done、handback 就是停点；步都从 1 数。
     lift_off：放完先抬手的配置（runtime.pickwait.LiftOff），None = 关。打开时结果另带 lifts（每次抬）和 lift_off（用的配置）。"""
@@ -116,7 +122,7 @@ def run_pickwait(scene, kit, task, init, log=None, memory=None, lift_off=None):
     res = {"steps": out["steps"], "finish": out["finish"], "events": out["events"], "commands": out["commands"], "trace": planner.trace, "marks": inner.marks, "f": inner.f, "z0": inner.z0, "samples": inner.samples,
            "start_checks": inner.status().start_checks, "control": adapter.pop_stats(), "limit": 1000 - scene.settle_steps, "n_obs_steps": kit.cfg.n_obs_steps, "n_action_steps": kit.cfg.n_action_steps, "carrier_text": inner.carrier}
     if lift_off is not None:
-        res.update(lifts=inner.lifts, lift_off=dict(asdict(lift_off), after=sorted(lift_off.after), before=sorted(lift_off.before)))
+        res.update(lifts=inner.lifts, lift_off=told(lift_off))
     if memory is not None:
         res.update(card_log=mid.log, issued=mid.issued, memory=before, memory_same=before == files())
     return json.loads(json.dumps(res, ensure_ascii=False, default=lambda v: v.item()))

@@ -75,8 +75,8 @@ class LiveClock:
         return CONTINUE
 
 
-def run_chain(scene, kit, task, init, log=None, clock=LiveClock):
-    """整串的一个回合 → 同 run_flow 的结果，另加：final 结束以后再问一次场景（碗在不在说的地方，炉子开没开）；lock 锁没锁、为什么。clock：合成检查用来换成故意写错的。"""
+def run_chain(scene, kit, task, init, log=None, clock=LiveClock, flow=FLOW):
+    """整串的一个回合 → 同 run_flow 的结果，另加：final 结束以后再问一次场景（碗在不在说的地方，炉子开没开）；lock 锁没锁、为什么。clock：合成检查用来换成故意写错的。flow：换一份流程配置（新入口的核对用）。"""
     up = clock(PICK, TEXT[task["target"]], task["then"], task["wait"], task["tail"])
     left, seen = {"A": [], "C": ["pause", "unpause"], "X": ["cancel"]}[task["arm"]], {}
 
@@ -91,7 +91,7 @@ def run_chain(scene, kit, task, init, log=None, clock=LiveClock):
         elif left[0] == "unpause" and mid.mode == PAUSED and mid.held == HOLD:
             mid.command(left.pop(0))
 
-    out = run_flow(scene, kit, task, init, log, upper=up, press=press, **FLOW)
+    out = run_flow(scene, kit, task, init, log, upper=up, press=press, **flow)
     inner = seen["mid"].hand
     return dict(out, final={"bowl": bool(scene.check(GOAL[task["target"]])), "stove": bool(scene.check(STOVE_GOAL))}, lock=inner.lock if inner.locked else None)
 

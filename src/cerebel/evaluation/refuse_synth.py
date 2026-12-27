@@ -81,7 +81,7 @@ def changed(a, b):
     return sorted(k for k in set(a) | set(b) if k not in a or k not in b or a[k] != b[k])
 
 
-LATER = {"执行器.offered", "中间层.hand", "中间层.lock", "中间层.carry"}      # 2026-12-26 以后加的（停、继续、换、取消用，见 runtime/pickwait.py）：改之前的代码没有，不比
+LATER = {"执行器.offered", "中间层.hand", "中间层.lock", "中间层.carry", "中间层.leaving", "执行器.strict"}      # 2026-12-26 以后加的（停、继续、换、取消，和新入口的两条规矩用，见 runtime/pickwait.py）：改之前的代码没有，不比
 
 
 def same_ids(a, b):
