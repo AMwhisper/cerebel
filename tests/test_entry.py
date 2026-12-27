@@ -52,8 +52,8 @@ def test_both_switches_are_off_by_default():
     a, b = FLOW["lift_off"], ENTRY["lift_off"]
     assert not a.always and set(FLOW) == {"lift_off"} and a.before == {"turn on the stove"} and inspect.signature(Pausable).parameters["guard"].default is False
     assert (b.always, b.before, ENTRY["guard"]) == (True, frozenset(), True) and (a.after, a.up, a.least, a.steps) == (b.after, b.up, b.least, b.steps)
-    # 新配置只有这一份实验在用：老入口、老流程都没有用到它
-    mine = {"entry_flow.py", "entry.py", "entry_synth.py", "entry_design.py", "entry_stats.py"}
+    # 新配置只有新入口的装配和它的实验、核对在用：老入口、老流程都没有用到它
+    mine = {"entry_flow.py", "entry.py", "entry_synth.py", "entry_design.py", "entry_stats.py", "entry_rig.py", "entry_b_synth.py"}
     used = {p.name for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if "entry_flow" in p.read_text() or re.search(r"always=True|guard=True", p.read_text())}
     assert used <= mine, used - mine
 

@@ -1,0 +1,103 @@
+"""新入口 · 乙（docs/gen2/new_entry.md）：补充原文不变；清单和时刻表；合成检查，每条规矩故意弄错一次都查得出；假批次从头走完核对，弄错一处就停；
+前一步没过、换了提交都拒绝；打字的脚本不联网、不读 key；传话的上层只依赖 protocols；另写的重算脚本不导入 cerebel。不需要 LIBERO。"""
+import ast
+import hashlib
+import importlib.util
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from cerebel.evaluation import entry_b_design as bd
+from cerebel.evaluation import entry_b_script as es
+from cerebel.evaluation import entry_b_synth as syn
+
+ROOT = Path(__file__).resolve().parents[1]
+ADDENDUM_SHA256, ADDENDUM_BYTES = "33c73daac7a1d54ba0b7a9df974162e77aa3fe94431ead3202d0cbe2bfcb8d9d", 4360
+
+
+@pytest.fixture
+def script(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("gen2_entry_b", ROOT / "scripts/gen2_entry_b.py")
+    m = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "gen2_entry_b", m)             # 多进程要能按名字找到它
+    spec.loader.exec_module(m)
+    monkeypatch.setattr(m, "BASE", tmp_path)
+    monkeypatch.setattr(m.batch, "need_clean", lambda: None)
+    return m
+
+
+def test_addendum_text_is_untouched():
+    text = (ROOT / "docs/gen2/new_entry.md").read_bytes()
+    a = text.index("# 新入口 · 乙的补充".encode())
+    assert hashlib.sha256(text[a:a + ADDENDUM_BYTES]).hexdigest() == ADDENDUM_SHA256
+
+
+def test_task_lists():
+    T = {g: [(t["target"], t["episode"]) for t in bd.tasks(g)] for g in bd.GROUPS}
+    ten, last = (0, 1, 2, 4, 5, 6, 7, 8, 9, 10), (0, 2, 4, 5, 6, 7, 8, 9, 10, 11)
+    assert T["run"] == [(k, e) for k, v in ((1, ten), (5, last), (9, last)) for e in v] and len(T["swap"]) == len(set((t["way"], t["target"], t["episode"]) for t in bd.tasks("swap"))) == 30
+    assert T["stop"] == [(k, e) for k, v in ((1, (0, 17, 19, 22, 23, 41, 48, 55, 68, 85)), (5, (0, 1, 2, 6, 9, 36, 47, 48, 70, 97)), (9, (0, 1, 5, 6, 14, 15, 20, 55, 67, 81))) for e in v]
+    assert T["card"] == [(k, e) for k, v in ((1, (0, 1, 2, 3, 4)), (5, (0, 1, 2, 3, 4)), (9, (0, 2, 3, 4, 5))) for e in v]
+    cut = bd.tasks("cut")
+    assert [t["nth"] for t in cut] == list(range(30)) and [(t["target"], t["episode"]) for t in cut] == T["run"] and len({t["file"] for t in bd.tasks("replay")}) == 135
+    m = {"steps": 300, "commands": [{"step": 0, "kind": "instruct", "instruction": "拿起碗"}, {"step": 66, "kind": "instruct", "instruction": "put the bowl on the stove"}, {"step": 200, "kind": "instruct", "instruction": "turn on the stove"}, {"step": 300, "kind": "finish", "instruction": None}],
+         "layer": [{"kind": "paused", "step": 66, "info": {}}, {"kind": "unpaused", "step": 146, "info": {"switched": None}}]}
+    assert bd.times(m) == {"first": "拿起碗", "when": {66: "放到炉子", 200: "打开炉子", 146: "继续"}, "late": {66: "停"}, "end": 300}      # 同一步又说又停：先说再停
+    assert [bd.times(m, (n, 46))["when"].get(s) for n, s in ((0, 61), (1, 76), (2, 61), (5, 76), (6, 61), (9, 76))] == ["打开炉子", "打开炉子", "打开上层抽屉", "拿起碗", "把盘子推到炉子前", "打开炉子"]
+    old = ROOT / bd.OLD_B / "drop/steps"
+    if old.exists():
+        assert {f"X_{k}_ep{e:03d}.npz" for k, e in T["drop"]} == {p.name for p in old.glob("*.npz")}
+
+
+def test_the_typing_script_is_the_registered_one():
+    said = [[x[2] for x in part] for part in es.SCRIPT]
+    assert said == [["开饭", "备餐", "放到柜顶", "停", "换成盘子", "停", "继续", "停", "继续", "取消", "打开上层抽屉", "重来"], ["备餐", "盘子", "停", "继续", "停", "继续", "打开炉子", "只放到炉子", "取消", "打开上层抽屉", "停", "继续", "重来"], ["拿起碗", "放到盘子", "退出"]]
+    assert es.SCRIPT[0][3][1] == 1.0                                # 过 1 秒说停
+
+
+def test_synthetic_checks():
+    with tempfile.TemporaryDirectory() as d:
+        res = syn.items(d)
+    assert len(res) == len(syn.CHECKS) + 1 and not [(n, t) for n, ok, t in res if not ok]
+
+
+def test_fake_batch_and_deliberate_errors(script, tmp_path):
+    res = script.fake(tmp_path / "fake")
+    assert len(res) == 2 and not [(n, t) for n, ok, t in res if not ok] and script.BASE == tmp_path
+
+
+def test_refuses_out_of_order(script, tmp_path, monkeypatch):
+    for f in (lambda: script.run("replay", 1), script.typed, script.verify):
+        with pytest.raises(SystemExit, match="合成检查还没有过"):
+            f()
+    (tmp_path / "synth").mkdir()
+    (tmp_path / "synth/report.json").write_text(json.dumps({"passed": True, "commit": "x"}))
+    monkeypatch.setattr(script.batch, "same_code", lambda c: False)
+    with pytest.raises(SystemExit, match="之后改过代码"):
+        script.run("replay", 1)
+    monkeypatch.setattr(script.batch, "same_code", lambda c: True)
+    (tmp_path / "replay").mkdir()
+    (tmp_path / "replay/plan.json").write_text(json.dumps({"tasks": [], "commit": "别的提交"}))
+    for f in (lambda: script.run("cut", 1), script.typed):
+        with pytest.raises(SystemExit, match="同一个提交"):
+            f()
+
+
+def imports(path):
+    tree = ast.parse((ROOT / path).read_text())
+    return {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names} | {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+
+
+def test_who_imports_what():
+    assert {x.split(".")[0] for x in imports("scripts/gen2_entry_b_recount.py")} == {"argparse", "json", "multiprocessing", "pathlib", "numpy"}
+    assert {x for x in imports("src/cerebel/upper/relay.py") if x.startswith("cerebel")} == {"cerebel.protocols"}
+    text = (ROOT / "scripts/chat_entry.py").read_text()             # 打字的脚本：不联网，不调用大模型，不读 key
+    assert not {"openai", "requests", "urllib", "socket", "http"} & {x.split(".")[0] for x in imports("scripts/chat_entry.py")} and "OPENAI" not in text and "API_KEY" not in text and "LLMPlanner" not in text
+
+
+def test_the_switches_come_from_one_place():
+    text = (ROOT / "src/cerebel/evaluation/entry_rig.py").read_text()
+    assert "flow=ENTRY" in text and "LiftOff(" not in text and "always=True" not in text and "guard=True" not in text
