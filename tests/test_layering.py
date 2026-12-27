@@ -31,7 +31,7 @@
   cerebel.evaluation.cap_design / cap_stats  移位时给"保持朝向"的力气封顶：只用 numpy 与标准库，重算移位不载入移位器；cap / cap_synth  同 handoff
   cerebel.evaluation.retreat_design / retreat_stats / retreat_report  放完先抬手，再移位：只用 numpy 与标准库，离线重算不载入中间层和移位器；retreat / retreat_synth  同 handoff
   cerebel.evaluation.pause_design / pause_stats / pause_report  随时停、随时续：只用 numpy 与标准库，离线重算不载入中间层；pause / pause_synth  同 handoff
-  cerebel.runtime.pause  停、继续、换、取消那一层：同 cerebel.runtime，也不载入评估；cerebel.evaluation.stopgo_design / stopgo_stats / stopgo_b_design / stopgo_b_stats / entry_design / entry_stats / entry_b_design / entry_b_script / entry_b_stats  只用 numpy 与标准库，比记录不载入中间层；stopgo / stopgo_synth / stopgo_fix_synth / stopgo_b / stopgo_b_synth / entry_flow / entry / entry_synth / entry_rig / entry_b / entry_b_synth / entry_b_quit  同 handoff
+  cerebel.runtime.pause  停、继续、换、取消那一层：同 cerebel.runtime，也不载入评估；cerebel.evaluation.stopgo_design / stopgo_stats / stopgo_b_design / stopgo_b_stats / entry_design / entry_stats / entry_b_design / entry_b_script / entry_b_stats  只用 numpy 与标准库，比记录不载入中间层；stopgo / stopgo_synth / stopgo_fix_synth / stopgo_b / stopgo_b_synth / entry_flow / entry / entry_synth / entry_rig / entry_b / entry_b_synth / entry_b_quit / feel / feel_replay / feel_synth  同 handoff；feel_design / feel_stats  只用 numpy 与标准库，比记录不载入中间层
   cerebel.evaluation.adopt_design / adopt_stats  把"放完先抬手"写进流程的核对：只用 numpy 与标准库；pickwait_flow（现在采用的流程配置）/ adopt_synth / edge_synth / refuse_synth  同 handoff
   cerebel.envs.libero.substeps / steplog  子步接触记录器、逐步记录器：不载入 LIBERO、torch、训练数据
   cerebel.demogen.design / stats / labels / pause  示教生成的冻结设计、P1 统计、标签、P4b 的暂停式推进：只用 numpy；demogen.replay 导入时不载入 LIBERO
@@ -134,6 +134,11 @@ RULES = {
     "cerebel.evaluation.entry_b": SIM + ("h5py", "rclpy", "cerebel.data"),
     "cerebel.evaluation.entry_b_synth": SIM + ("h5py", "rclpy", "cerebel.data"),
     "cerebel.evaluation.entry_b_quit": SIM + ("h5py", "rclpy", "cerebel.data"),
+    "cerebel.evaluation.feel_design": ENV_AND_DATA + ("torch", "scipy", "numpy", "cerebel.runtime", "cerebel.upper"),
+    "cerebel.evaluation.feel_stats": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),
+    "cerebel.evaluation.feel": SIM + ("h5py", "rclpy", "cerebel.data"),
+    "cerebel.evaluation.feel_replay": SIM + ("h5py", "rclpy", "cerebel.data"),
+    "cerebel.evaluation.feel_synth": SIM + ("h5py", "rclpy", "cerebel.data"),
     "cerebel.evaluation.pickwait_flow": SIM + ("h5py", "rclpy", "cerebel.data"),
     "cerebel.evaluation.adopt_design": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),
     "cerebel.evaluation.adopt_stats": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),
