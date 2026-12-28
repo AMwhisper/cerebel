@@ -145,6 +145,10 @@ cerebel/
 │   │   ├── walk.py          # N 的接线：Pausable 的实验用子类 Walk，不停，每步在策略的命令上多加一点，喂给模型的手减掉账；关着就是原来的，逐位相同，没有别处用
 │   │   ├── walk_stats.py    # N 的核对（清单从设计原文读，每一列照登记的次序重算，喂的五样另拼）、事件和接触的数法、四条判据（精确分数）、预测、报表（只用 numpy，不导入中间层）
 │   │   ├── walk_synth.py    # N 的合成检查：手的脾气差一点、会碰着东西的假世界，把接线的源码改一处再跑、记录被改了、数法错了各试一遍：python -m cerebel.evaluation.walk_synth
+│   │   ├── again_design.py  # 半路又挪（P）：多近就不再量、动多少才算动、分几步滑完，四批清单，旧记录的三份封存清单，都是跑批这边用的（设计见 gen2/again.md）
+│   │   ├── again.py         # P 的接线：N 的 Walk 的实验用子类 Follow，每一步重新量；Slide 包在场景外面，半路把一样东西滑开 5 厘米，另记控制器用的那个点；没有别处用
+│   │   ├── again_stats.py   # P 的核对（清单从设计原文读，账、门、认、滑哪几步都从记录另推，和 N 的原位逐位比到分开为止）、数法、五条判据（精确分数）、预测、报表（只用 numpy，不导入中间层）
+│   │   ├── again_synth.py   # P 的合成检查：能滑、手会被挡住的假世界，边上的情形照剧本手算，把接线的源码改一处再跑、记录被改了、数法错了各试一遍：python -m cerebel.evaluation.again_synth
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
@@ -200,6 +204,8 @@ cerebel/
 │   ├── gen2_rejoin_recount.py # M：另写的一份重算（报表的数、五支逐局放在哪、短多少、为什么用不上），不导入 cerebel
 │   ├── gen2_walk.py         # 边走边对（N）：synth / run off、again、align、walk → replay → verify；关着的、对准重跑的和旧记录有一个数不同就停，核对没全过不出表；replay 把控制器目标粗查过了线的几局照记录的命令回放（补充）
 │   ├── gen2_walk_recount.py # N：另写的一份重算（报表的数、逐局的步号、账、碰着什么、每一对的 G），不导入 cerebel
+│   ├── gen2_again.py        # 半路又挪（P）：synth / run plain、still、main、late → verify；不滑的两批逐局核过、和 N 有一个数不同就停，核对没全过不出表
+│   ├── gen2_again_recount.py # P：另写的一份重算（报表的数、逐局的步号、门、滑了几段、还差多少、碰着什么，N、J 的旧记录也数），不导入 cerebel
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示
