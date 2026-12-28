@@ -2,7 +2,8 @@
 
 时间：环境步从 1 数，按步的数组第 s 步在第 s−1 行，State 的第 s 行是第 s 步执行之后，第 0 行是起始。任务步 = 没停的步，停的步沿用停以前的数。
 walk        照设计从头推一遍：哪几步该停着、每次挪手的账、每次采样该减多少。只看状态、实发的命令、做法和老地方，不看记录里停没停那几列
-one_check   一个记录自己前后对得上；group_check 同一个编号的几支互相比
+one_check   一个记录自己前后对得上；group_check 同一个编号的几支互相比，遇到不过的接着核完，数清楚各核了多少
+start_check 起点那几条。only_one 是登记时的 j，narrow 是 j 的补充（2026-12-28）：能不能往下走看补充的，原来的单列
 facts       一支一份：拿起来、合爪、张爪、碰到目的地各在第几步，做没做成，没做成的是哪样……
 pair_of     挪了的和原位的一对 → 共同步的 G、放手的 G、落点的 G、合爪的 G；算不了的写明为什么，不记成 0
 """
@@ -18,15 +19,23 @@ from cerebel.evaluation import redirect_stats as rs
 from cerebel.evaluation import retreat_stats as rt
 from cerebel.evaluation.align_design import ALIGN, GOAL, HERE, NOW, STOP, THING, arm
 from cerebel.evaluation.follow import mcnemar_exact
-from cerebel.evaluation.pause_design import BOWL, SHORT
+from cerebel.evaluation.pause_design import BOTTLE, BOWL, CHEESE, PLATE, SHORT
 from cerebel.evaluation.pickwait_stats import quat_turn
 
 FED = ("objects", "sites", "fixture", "proprio", "instruction")
 FULL = ("fed_hand", "fed_things", "fed_sites")
+SHORTER = {BOWL: "碗", CHEESE: "奶酪", BOTTLE: "酒瓶", PLATE: "盘子"}
 ROBOT = ("gripper0", "robot0")                                      # 机器人这边：连手臂一起算
 KINDS = ("没拿起来", "中途掉了", "放偏了", "别的")
 NO_LIFT, NO_OPEN, EARLY, NO_CLOSE, SHORT_OF = "有一局没提起来", "有一局没张过爪", "共同步早于提起来", "有一局没合过爪", "没走到那一步"
 SECTORS = 8
+# j 的补充（2026-12-28，看成绩以前写的，docs/gen2/align.md）
+SLIP, LEANS, EPS, WIDTH = (21, 71, 121, 171), (6, 21), 1e-12, 79      # #9 挪盘子：哪几个编号许差末位；碗靠着盘子的起点；每个分量的绝对差要小于多少；仿真状态几个数
+BODIES = (BOWL, CHEESE, BOTTLE, PLATE)                              # 仿真状态里四样东西的次序
+COLS = {(None, "时间"): (0, 1), (None, "手臂关节"): (1, 8), (None, "手指"): (8, 10), (None, "设施关节"): (38, 42), (None, "手臂手指速度"): (42, 51), (None, "设施速度"): (75, 79),      # 仿真状态的列；朝向是 wxyz
+        **{(o, x): (a, b) for i, o in enumerate(BODIES) for x, a, b in (("位置", 10 + 7 * i, 13 + 7 * i), ("朝向", 13 + 7 * i, 17 + 7 * i), ("速度", 51 + 6 * i, 57 + 6 * i))}}
+FIVE = {(CHEESE, "朝向"): "奶酪朝向", (BOTTLE, "朝向"): "酒瓶朝向", (None, "手臂手指速度"): "手臂手指速度", (CHEESE, "速度"): "奶酪速度", (BOTTLE, "速度"): "酒瓶速度"}      # 朝向：记录里的、仿真状态里的都算
+STEP_NAMES = {"逐局": ("拿起来", "第一次张爪", "第二次挪", "手里的第一次碰到目的地", "机器人第一次碰到目的地"), "逐对": ("共同步，或者用不了的原因", "谁先", "哪件先")}
 
 
 # ======================================================================
@@ -94,8 +103,9 @@ def walk(rec):
 # ======================================================================
 # 核对
 # ======================================================================
-def one_check(rec, fresh=None):
-    """一个记录自己前后对得上 → 问题。"""
+def one_check(rec, fresh=None, n=None):
+    """一个记录自己前后对得上 → 问题。n：核完了几局、几次挪手，记进去。"""
+    n = Counter() if n is None else n
     m, bad, T = rec["meta"], [], len(rec["action_cmd"])
     ok = lambda cond, what: None if cond else bad.append(what)
     for k in (*hs.STEP_KEYS, *pt.EXTRA, "contact_mask", *rt.ARM_KEYS):
@@ -103,6 +113,7 @@ def one_check(rec, fresh=None):
     for k in hs.STATE_KEYS:
         ok(k in rec and len(rec[k]) == T + 1 and np.isfinite(rec[k]).all(), f"{k} 的长度或有坏数")
     ok(m["steps"] == T == m["n_steps"] and not m["missing"], "步数，或有没录到的")
+    ok(all(np.isfinite(rec[k]).all() for k in ("gripper_action_start", "fixture_pos", "fixture_quat")), "爪子的内部目标、设施的长度或有坏数")
     if bad:
         return bad
     # 停在哪几步、每次挪手的账
@@ -113,14 +124,15 @@ def one_check(rec, fresh=None):
         return bad
     P, act = rec["state_eef_pos"], x["held"] == 0
     for a, b in zip(m["moves"], x["stops"]):
-        s, n = b["step"], b["held"]
-        ok((a["which"], a["step"], a["lift"], a["held"], a["near"]) == (b["which"], s, b["lift"], n, b["near"]), f"挪手记的 {[a[k] for k in ('which', 'step', 'lift', 'held', 'near')]}，照设计推是 {[b[k] for k in ('which', 'step', 'lift', 'held', 'near')]}")
+        s, d = b["step"], b["held"]
+        ok((a["which"], a["step"], a["lift"], a["held"], a["near"]) == (b["which"], s, b["lift"], d, b["near"]), "挪手记的对着哪样、在第几步、停几步、到没到位，和照设计推的不同")
         ok(a["queue"] == 0, "停的那一刻队列不是空的")
-        ok(a["before"] == P[s].tolist() and a["after"] == P[s + n].tolist() and a["got"] == b["got"].tolist() and np.abs(np.subtract(a["want"], b["want"])).max() < 1e-12, "停前、停后的位置，或者想挪、实际挪了多少，和记录对不上")
-        want = [np.r_[rt.cut(b["to"] - P[i], pt.SPEED) / pt.SPEED, rt.cut(quat_turn(rec["state_eef_quat"][s], rec["state_eef_quat"][i]), pt.TURN) / pt.TURN, 0.0] for i in range(s, s + n)]
-        ok(np.abs(np.array(want) - rec["action_cmd"][s:s + n]).max() < pt.TOL, "停住的命令和另算的不同")
+        ok(a["before"] == P[s].tolist() and a["after"] == P[s + d].tolist() and a["got"] == b["got"].tolist() and np.abs(np.subtract(a["want"], b["want"])).max() < 1e-12, "停前、停后的位置，或者想挪、实际挪了多少，和记录对不上")
+        want = [np.r_[rt.cut(b["to"] - P[i], pt.SPEED) / pt.SPEED, rt.cut(quat_turn(rec["state_eef_quat"][s], rec["state_eef_quat"][i]), pt.TURN) / pt.TURN, 0.0] for i in range(s, s + d)]
+        ok(np.abs(np.array(want) - rec["action_cmd"][s:s + d]).max() < pt.TOL, "停住的命令和另算的不同")
         g0 = rec["gripper_action_start"] if s == 0 else rec["gripper_action"][s - 1]
-        ok((rec["action_cmd"][s:s + n, 6] == 0).all() and (rec["gripper_action"][s:s + n] == g0).all(), "挪手的时候爪子的命令不是 0，或者内部目标变了")
+        ok((rec["action_cmd"][s:s + d, 6] == 0).all() and (rec["gripper_action"][s:s + d] == g0).all(), "挪手的时候爪子的命令不是 0，或者内部目标变了")
+        n["挪手"] += 1
     told = [(b["step"] + d, w) for b in x["stops"] for d, w in ((0, "paused"), (b["held"], "unpaused"))]
     ok([(y["step"], y["kind"]) for y in m["layer"]] == told and [(y["step"], y["kind"]) for y in m["events"] if y["kind"] != "stalled"] == [*told, (T, m["finish"])], "报的事")
     # 任务步、谓词、计数、首次成立、收尾
@@ -149,6 +161,7 @@ def one_check(rec, fresh=None):
     noise = [y["noise"] for y in m["samples"]]
     ok(len(set(noise)) == len(noise) and (m["n_obs_steps"], m["n_action_steps"]) == (2, ad.CHUNK) and (fresh is None or noise[0] == fresh[m["seed"]]), "随机流不是这个种子的，或者没有往前走")
     ok(np.isnan(rec["action_policy"][~act]).all() and hs.same(rec["action_cmd"][act], rec["action_policy"][act].astype(np.float64)), "策略的动作没有原样下发")
+    n["局"] += 1
     return bad
 
 
@@ -188,7 +201,7 @@ def same_start(a, b):
 
 
 def only_one(new, here):
-    """挪了的和原位的，起点只差那一样 → (问题, 照登记 j 放过的 [(东西, 毫米, 度)])。"""
+    """原来的 j：挪了的和原位的，起点只差那一样 → (问题, 照登记 j 放过的 [(东西, 毫米, 度)])。照样全跑，单列，不管能不能往下走。"""
     x, y, m = beginning(new), beginning(here), here["meta"]
     what, bad, let = new["meta"]["placed"]["moved"], [], []
     bad += [k for k in ("state_site_pos", "state_fixture_qpos", "state_eef_pos", "state_eef_quat", "state_gripper_qpos", "gripper_action_start", "fixture_pos", "fixture_quat") if not hs.same(x[k], y[k])]
@@ -201,43 +214,147 @@ def only_one(new, here):
     return bad, let
 
 
-def group_check(R, lost, table, fresh, k, e):
-    """同一个编号的几支 {支: 记录}，lost {支: 挪不成的说明} → (数了多少, 问题, 照登记 j 放过的)。"""
-    n, bad, let = Counter(), [], []
-    say = lambda what, d: bad.append(f"{what}：{d}") if d else None
-    say("该有的几支", [] if sorted([*R, *lost]) == sorted(ad.arms(k, e)) and not any(x.startswith(HERE) for x in lost) else [sorted(R), sorted(lost)])
-    for w, r in R.items():
-        say(w, one_check(r, fresh) + placed_check(r, table))
-    for w, told in lost.items():
-        say(w, lost_check(told, table, k, w.split("_")[0], e))
-    if bad:
-        return n, bad, let
-    here = R[arm(HERE, NOW)]
+def pieces(rec):
+    """起始时的每一样，分开放 → {(哪里的, 哪样东西的, 什么): 数}。仿真状态 79 个数，加上记录里的手、手指、标记点、设施、四样东西、爪子的内部目标。"""
+    out = {("仿真状态", o, x): rec["flat"][0, a:b] for (o, x), (a, b) in COLS.items()}
+    out |= {("记录", None, k): rec[f"state_{k}"][0] for k in ("site_pos", "fixture_qpos", "eef_pos", "eef_quat", "gripper_qpos")} | {("记录", None, k): rec[k] for k in ("gripper_action_start", "fixture_pos", "fixture_quat")}
+    for i, o in enumerate(rec["meta"]["state_objects"]):
+        out |= {("记录", o, "位置"): rec["state_obj_pos"][0, i], ("记录", o, "朝向"): rec["state_obj_quat"][0, i]}
+    return out
+
+
+def narrow(new, here, k, e):
+    """j 的补充：挪了的和同一编号的原位·现在 → (问题 [(哪一条, 说明)], 放过的差多少)。
+    许差的只有：#9 挪盘子的 SLIP 几个编号，FIVE 五样，每个分量的绝对差 < EPS；#9 挪盘子、起点 LEANS、原位时碗真的挨着盘子的，碗的位姿照 j 原来的限度，速度只列出来。
+    别的一律 dtype、形状、字节都相同；有非有限数就是没过。被挪的那样自己只查有没有坏数，在不在该在的地方归 placed_check。"""
+    odd, what, x, y, bad = (k, new["meta"]["layout"]) == (9, GOAL), ad.moved(k, new["meta"]["layout"]), pieces(new), pieces(here), []
+    lean = odd and e % ad.STARTS in LEANS
+    by = lean and f"{BOWL}_main" in here["meta"]["placed"]["beside"][PLATE]
+    no = lambda rule, text: bad.append((f"补充，{rule}", text))
+    note = {"碗": {"记录": [0.0, 0.0], "仿真状态": [0.0, 0.0], "速度": [0.0] * 6}, "五样": dict.fromkeys(FIVE.values(), 0.0)}
+    if lean and not by:
+        no("碗没挨着", "原位起始时碗没有挨着盘子，不许差")
+    if any(r["flat"].dtype != np.float64 or r["flat"].shape[1:] != (WIDTH,) for r in (new, here)) or new["fixture_names"].tolist() != here["fixture_names"].tolist() or x.keys() != y.keys():
+        no("类型或坏数", f"仿真状态不是 {WIDTH} 个 float64，或者设施、东西的名字不同")
+    for key in [z for z in x if z in y]:
+        (where, o, item), a, b = key, np.asarray(x[key]), np.asarray(y[key])
+        text = f"{where}里{SHORTER.get(o, '')}的{item}"
+        if a.dtype != b.dtype or a.shape != b.shape or not (np.isfinite(a).all() and np.isfinite(b).all()):
+            no("类型或坏数", f"{text}：dtype、形状不同，或者有非有限数")
+        elif o is not None and o == what or a.tobytes() == b.tobytes():
+            continue
+        elif by and o == BOWL:
+            if item == "速度":
+                note["碗"]["速度"] = (a - b).tolist()
+                continue
+            i, order = ("位置", "朝向").index(item), [1, 2, 3, 0] if where == "仿真状态" else [0, 1, 2, 3]
+            gap = 1000 * float(np.linalg.norm(a - b)) if i == 0 else float(np.degrees(np.linalg.norm(quat_turn(a[order], b[order]))))
+            note["碗"][where][i] = gap
+            if not gap < (ad.LEAN_MM, ad.LEAN_DEG)[i]:
+                no("碗的限度", f"{text}差 {gap:.4g} {('毫米', '度')[i]}")
+        elif odd and e in SLIP and (o, item) in FIVE:
+            gap, name = float(np.abs(a - b).max()), FIVE[o, item]
+            note["五样"][name] = max(note["五样"][name], gap)
+            if not gap < EPS:
+                no("五样", f"{text}差 {gap:.3g}")
+        else:
+            no("一字不差", f"{text}差 {float(np.abs(a - b).max()):.3g}")
+    return bad, note
+
+
+def start_check(R, lost, k, e):
+    """起点：原位几支、同布局的两种做法逐字节相同；挪了的和原位·现在，原来的 j、j 的补充各核一遍。
+    → {n: 各核了几对, bad: 没过的, old: 原来的 j 没过的 [(k, e, 支, 问题)], notes: 放过的 [(k, e, 支, 差多少, 碗的 13 个数)]}"""
+    out, here = {"n": Counter(), "bad": [], "old": [], "notes": []}, R.get(arm(HERE, NOW))
+    n, say = out["n"], lambda rule, what, d: out["bad"].append(f"起点［{rule}］{what}：{d}") if d else None
     for w in (arm(HERE, STOP), arm(HERE, ALIGN)):
-        if w in R:
-            say(f"起点 {w} 对 {arm(HERE, NOW)}", same_start(R[w], here))
+        if w in R and here is not None:
+            say("原位几支", f"{w} 对 {arm(HERE, NOW)}", same_start(R[w], here))
             n["起点 原位"] += 1
     for a in (THING, GOAL):
         u, v = arm(a, NOW), arm(a, ALIGN)
         if u in R and v in R:
-            say(f"起点 {u} 对 {v}", same_start(R[u], R[v]) + ([] if R[u]["meta"]["placed"] == R[v]["meta"]["placed"] else ["挪的不是同一个向量"]))
+            say("同布局", f"{u} 对 {v}", same_start(R[u], R[v]) + ([] if R[u]["meta"]["placed"] == R[v]["meta"]["placed"] else ["挪的不是同一个向量"]))
             n["起点 同布局"] += 1
         elif u in lost or v in lost:
-            say("挪不成的", [] if lost.get(v, lost.get(u)) == lost.get(u, lost.get(v)) and not {u, v} & set(R) else ["两种做法不一样"])
+            say("挪不成的", a, [] if lost.get(v, lost.get(u)) == lost.get(u, lost.get(v)) and not {u, v} & set(R) else ["两种做法不一样"])
         for w in (u, v):
-            if w in R:
-                x, y = only_one(R[w], here)
-                say(f"起点 {w} 除了挪的那样", x)
-                let += [(k, e, w, *z) for z in y]
-                n["起点 挪没挪"] += 1
+            if w in R and here is not None:
+                x, _ = only_one(R[w], here)
+                out["old"] += [(k, e, w, x)] if x else []
+                n["起点 原来的 j"] += 1
+                y, note = narrow(R[w], here, k, e)
+                for rule, z in y:
+                    say(rule, w, z)
+                n["起点 补充"] += 1
+                if (k, a) == (9, GOAL) and e % ad.STARTS in LEANS:
+                    s = R[w]["flat"][0]
+                    out["notes"].append((k, e, w, note, np.concatenate([s[slice(*COLS[BOWL, i])] for i in ("位置", "朝向", "速度")]).tobytes().hex()))
+    return out
+
+
+def shut_out(R, F, k, e):
+    """起点 LEANS 的几个编号：原位第 1 个任务步碗就碰着盘子，照原来的规矩进不了共同步 → (核了几对, 问题)。"""
+    n, bad = 0, []
+    for w in (NOW, ALIGN) if k == 9 and e % ad.STARTS in LEANS else ():
+        a, b = arm(GOAL, w), arm(HERE, w)
+        if a in R and b in R:
+            n += 1
+            bad += [f"起点［补充，进不了共同步］{b}：第 1 个任务步碗没有碰着盘子"] if F[b]["held hit"] != 1 else []
+            bad += [] if isinstance(common(R[a], R[b], F[a], F[b])[0], str) else [f"起点［补充，进不了共同步］{a} 对 {b}：进了共同步"]
+    return n, bad
+
+
+def same_bowl(notes):
+    """同一个起点的几局，仿真状态里碗的 13 个数逐字节相同 → (核了几份, 问题)。"""
+    by = {s: [x[4] for x in notes if x[1] % ad.STARTS == s] for s in LEANS}
+    return sum(map(len, by.values())), [f"起点［补充，同一个起点的碗］起点 {s}：{len(v)} 局里碗的 13 个数有 {len(set(v))} 种" for s, v in by.items() if len(set(v)) > 1]
+
+
+def eight():
+    """原来的 j 应当没过的，正好这几份。缩小的规模里没有这几个编号，就是 0 份。"""
+    return {(9, e, arm(GOAL, w)) for e in SLIP if e < ad.FEW for w in (NOW, ALIGN)}
+
+
+def exact_eight(old):
+    """原来的 j 没过的正好是那几份，而且每份都只差奶酪、酒瓶的朝向；多一份、少一份、原因不同都不行 → 问题。"""
+    have, want = [tuple(x[:3]) for x in old], eight()
+    bad = [f"［原来的 j］多出来 #{k} {e} 号 {w}" for k, e, w in have if (k, e, w) not in want] + [f"［原来的 j］少了 #{k} {e} 号 {w}" for k, e, w in sorted(want - set(have))]
+    bad += ["［原来的 j］有重复的"] if len(set(have)) != len(have) else []
+    only = lambda x: all(isinstance(v, tuple) for v in x) and [v[0] for v in x] == [CHEESE, BOTTLE] and all(v[1] == 0 for v in x)
+    return bad + [f"［原来的 j］#{k} {e} 号 {w} 不是只差奶酪、酒瓶的朝向" for k, e, w, x in old if not only(x)]
+
+
+def owed(k, e, lost):
+    """这个编号每一条该核多少，只看清单和挪不成的 → Counter。挪手、采样几次要看记录，另数。"""
+    A = [w for w in ad.arms(k, e) if w not in lost]
+    away, goal = [w for w in A if not w.startswith(HERE)], [w for w in A if w.startswith(GOAL)]
+    lean = len(goal) if k == 9 and e % ad.STARTS in LEANS else 0
+    return Counter({"局": len(A), "摆场景": len(A), "挪不成的": len(lost), "起点 原位": len(A) - len(away) - 1, "起点 同布局": sum(arm(a, NOW) in away and arm(a, ALIGN) in away for a in (THING, GOAL)), "起点 补充": len(away), "起点 原来的 j": len(away),
+                    "碗的 13 个数": lean, "进不了共同步": lean, "随机流": 1, "重新算的任务步": 1, "对调": len(goal), "逐局": len(A), "逐对": len(goal)})
+
+
+def group_check(R, lost, table, fresh, k, e):
+    """同一个编号的几支 {支: 记录}，lost {支: 挪不成的说明} → start_check 那几样，别的几条的问题也并进 bad。遇到不过的接着核，不提前返回。"""
+    out = start_check(R, lost, k, e)
+    n, bad = out["n"], out["bad"]
+    say = lambda what, d: bad.append(f"{what}：{d}") if d else None
+    say("该有的几支", [] if sorted([*R, *lost]) == sorted(ad.arms(k, e)) and not any(x.startswith(HERE) for x in lost) else [sorted(R), sorted(lost)])
+    for w, r in R.items():
+        say(w, one_check(r, fresh, n) + placed_check(r, table))
+        n["摆场景"] += 1
+    for w, told in lost.items():
+        say(w, lost_check(told, table, k, w.split("_")[0], e))
+        n["挪不成的"] += 1
     noise = [[x["noise"] for x in r["meta"]["samples"]] for r in R.values()]
     j = min(map(len, noise))
     say("随机流", [] if all(x[:j] == noise[0][:j] for x in noise) else ["第几次采样相同，随机流却不同"])
-    n["随机流"] += j
+    n.update({"随机流": 1, "随机流 次": j})
     mine = [r["meta"]["samples"] for w, r in R.items() if w.startswith(HERE)]
-    j = min(map(len, mine))
+    j = min(map(len, mine), default=0)
     say("原位几支重新算的任务步", [] if all([x["task"] for x in s[:j]] == [x["task"] for x in mine[0][:j]] for s in mine) else ["不在同样的任务步"])
-    return n, bad, let
+    n["重新算的任务步"] += 1
+    return out
 
 
 GONE = ("stops", "far", "turn")                                     # 旧记录里只有“把手感还回去”那个类才写的（登记 p）
@@ -310,7 +427,7 @@ def facts(rec):
     a, b, O, Q = spot(rec, THING), spot(rec, GOAL), rec["state_obj_pos"], rec["state_obj_quat"]
     rest = [i for i, o in enumerate(m["state_objects"]) if o not in (j.thing, j.goal)]
     bump = [m["state_objects"][i] for i in rest if 1000 * np.linalg.norm(O[-1, i] - O[0, i]) >= ad.BUMP_MM or tilt(Q[0, i], Q[-1, i]) >= ad.BUMP_DEG]
-    return {"success": won, "lift": lift, "close": close, "leave": leave, "held hit": first(held), "robot hit": first(robot), "still hit": bool(len(rec["held"]) and any((rec["held"][s - 1] > 0).any() for s in (held, robot) if len(s))),
+    return {"success": won, "lift": lift, "close": close, "leave": leave, "second": m["moves"][1]["step"] if len(m["moves"]) > 1 else None, "held hit": first(held), "robot hit": first(robot), "still hit": bool(len(rec["held"]) and any((rec["held"][s - 1] > 0).any() for s in (held, robot) if len(s))),
             "fell": fell, "kind": None if won else KINDS[0] if lift is None else KINDS[1] if fell else KINDS[2] if leave is not None else KINDS[3],
             "gap": None if leave is None else 1000 * float(np.linalg.norm(a[leave - 1] - b[leave - 1])), "bump": bump, "pushed": None if j.sites else 1000 * float(np.linalg.norm(O[-1, m["state_objects"].index(j.goal)] - O[0, m["state_objects"].index(j.goal)])),
             "moves": [{"which": x["which"], "held": x["held"], "near": x["near"], "want": 1000 * float(np.linalg.norm(x["want"])), "got": 1000 * float(np.linalg.norm(x["got"])), "miss": 1000 * float(np.linalg.norm(np.subtract(x["got"], x["want"])))} for x in m["moves"]]}
@@ -358,6 +475,16 @@ def row_of(R, lost, k, e):
     F = {w: facts(r) for w, r in R.items()}
     pairs = {arm(a, w): pair_of(R[arm(a, w)], R[arm(HERE, w)], F[arm(a, w)], F[arm(HERE, w)], a, w) for a in (THING, GOAL) for w in (NOW, ALIGN) if arm(a, w) in R}
     return {"instr": k, "episode": e, "start": e % ad.STARTS, "arms": {**F, **dict.fromkeys(lost)}, "pairs": pairs}
+
+
+def steps_of(rows):
+    """逐局的几个步号、逐对的共同步，另写的脚本要一个一个对上 → {逐局: {支 #几 编号: […]}, 逐对: {…}}，次序照 STEP_NAMES。"""
+    out = {"逐局": {}, "逐对": {}}
+    for r in rows:
+        at = lambda w, r=r: f"{w} #{r['instr']} {r['episode']}"
+        out["逐局"] |= {at(w): [x[i] for i in ("lift", "leave", "second", "held hit", "robot hit")] for w, x in r["arms"].items() if x}
+        out["逐对"] |= {at(w): [x["common"] if x["n"] is None else x["n"], x["who"], x["what"]] for w, x in r["pairs"].items() if "common" in x}
+    return out
 
 
 # ======================================================================
@@ -551,7 +678,7 @@ def name(a, w):
     return f"{ad.LAYOUTS[a]}·{ad.WAYS[w]}"
 
 
-def lines(rep, let=()):
+def lines(rep, notes=()):
     T, D, out = rep["tests"], rep["arms"], []
     pct, ci, one = lambda v: f"{100 * v:+.1f}", lambda c: f"{100 * c[0]:+.1f}～{100 * c[1]:+.1f}", lambda v: "—" if v is None else f"{v:.1f}"
     g2 = lambda x: ["—", "—"] if x is None or x["mean"] is None else [f"{x['mean']:+.3f}", f"{x['ci'][0]:+.3f}～{x['ci'][1]:+.3f}"]
@@ -593,7 +720,9 @@ def lines(rep, let=()):
     out += ["## 碰到别的东西、目的地自己挪了、停着的时候碰到目的地", "", *hs.table(["", "几局", "别的东西挪了 2 厘米以上或者倒了", "目的地自己挪了，中位（毫米）", "其中 2 厘米以上", "停着的时候碰着目的地"], [[n, c["n"], c["bump"], one(c["pushed"]), "—" if c["pushed"] is None else c["pushed far"], "—" if w == NOW or c["pushed"] is None else c["still hit"]] for n, c, w in cells])]
     lost = [f"{n} {c['lost ids']}" for n, c, _ in cells if c["lost ids"]]
     out += ["## 挪不成的编号，和起点放过的", "", "10 个方向都不过、两种做法都不算的：" + ("；".join(lost) or "没有") + "。", "",
-            "照登记 j 放过的（原位时正挨着被挪那样，盘子一挪开自己落下去的）：" + ("；".join(f"#{k} {e} 号 {w} {o} {a:.4f} 毫米、{b:.3f} 度" for k, e, w, o, a, b in let) or "没有") + "。", ""]
+            "照 j 的补充放过的：#9 挪盘子，原位时碗正靠着盘子，盘子一挪开自己落下去。碗的速度不设限度，照实列；别的五样每个分量的绝对差要 < 1e-12，朝向是记录里的和仿真状态里的取大的那个。", ""]
+    six = lambda v: " / ".join(f"{x:.1e}" for x in v)
+    out += hs.table(["编号", "", "碗，记录里：毫米 / 度", "碗，仿真状态里：毫米 / 度", "碗的速度，6 个分量的差", *FIVE.values()], [[e, w, *(f"{x[c][0]:.4f} / {x[c][1]:.3f}" for c in ("记录", "仿真状态") for x in [y["碗"]]), six(y["碗"]["速度"]), *(f"{v:.1e}" if v else "0" for v in y["五样"].values())] for _, e, w, y, *_ in notes])
     return out
 
 

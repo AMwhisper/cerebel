@@ -5,10 +5,13 @@
 World   手一步只走命令的一部分，还带一点惯性；爪子合在东西上才拿得起来，会滑脱；东西之间会碰着；#9 有的起点碗靠在盘子边上，盘子一挪开就落下去
 Route   照老路走的假策略：只看喂进去的手和爪子，几乎不看东西在哪；动作里有随机流取的小数，喂错一点动作就变
 Script  高度、开度、爪子都照剧本：专门走刚好 8 厘米、满 8 步、等边界时掉了这些边上的情形
+starts  j 的补充（2026-12-28）：#9 起点 6、21 的 8 个编号五支齐全，另加三个别的起点，仿真状态 79 个数照真的列序；故意弄错一样一样试，记下是哪一条抓住的
 写法同 feel_synth：每条检查 → 问题列表（CHECKS），真代码上一个问题都没有；再把每条规矩故意弄错一次（FAULTS），同一批检查应当查得出，跑到报错的不算。
 """
 import json
 import os
+import re
+from collections import Counter
 from functools import cache
 from multiprocessing import Pool
 from unittest import mock
@@ -76,7 +79,8 @@ class World:
         self.sites = np.array([[0.02 * i, 0.3, TABLE + 0.1] for i in range(len(SITES))])
         for i, x in enumerate(self.job.sites):
             self.sites[SITES.index(x)] = [*(np.array(self.job.old[1]) + near * b.normal(size=2) + 0.01 * i), TABLE]
-        self.quat = {o: np.array([0, 0, 0, 1.0]) for o in OBJECTS}
+        self.quat, self.vel, self.hum = {o: np.array([0, 0, 0, 1.0]) for o in OBJECTS}, {o: 1e-4 * r.normal(size=6) for o in OBJECTS}, np.zeros(9)      # 速度只进仿真状态；hum：手臂手指速度末位的差
+        self.init = init or 0
         self.lean = self.k == 9 and (init or 0) in LEANING
         if self.lean:                                               # 碗靠在盘子边上，歪着
             self.pos[pd.BOWL][:2] = self.pos[pd.PLATE][:2] + [-0.1195, 0.0]
@@ -91,6 +95,11 @@ class World:
     def _state(self):
         return {"obj_pos": np.array([self.pos[o] for o in OBJECTS]), "obj_quat": np.array([self.quat[o] for o in OBJECTS]), "site_pos": self.sites.copy(), "fixture_qpos": np.zeros(4), "eef_pos": self.p.copy(), "eef_quat": self.R.as_quat(), "gripper_qpos": np.array([0.5, -0.5]) * self.opening()}
 
+    def flat(self):
+        """仿真状态 79 个数，照真的列序（align_stats.COLS）。"""
+        q = lambda o: self.quat[o][[3, 0, 1, 2]]
+        return np.concatenate([[self.t / 20], self.p, self.R.as_rotvec(), [0.1], np.array([0.5, -0.5]) * self.opening(), *(np.r_[self.pos[o], q(o)] for o in OBJECTS), np.zeros(4), np.r_[self.v, np.zeros(6)] + self.hum, *(self.vel[o] for o in OBJECTS), np.zeros(4)])
+
     def opening(self):
         w = WIDE * (1 + self.grip[0]) / 2
         return max(w, 0.02) if self.lag is not None else w
@@ -102,6 +111,10 @@ class World:
             self.wall.add(name)
         if name == pd.PLATE and d.any() and self.lean:
             self.lean = False                                       # 盘子挪开，碗落下去
+            self.vel[pd.BOWL] = self.vel[pd.BOWL] + 1e-3
+            if self.init == LEANING[1]:                             # 真的起点 21：奶酪、酒瓶的朝向，手臂手指、奶酪、酒瓶的速度，差在末位
+                self.quat[pd.CHEESE], self.quat[pd.BOTTLE] = np.array([3.55e-17, 0, 0, 1.0]), np.array([0, 6.4e-19, 0, 1.0])
+                self.hum, self.vel[pd.CHEESE], self.vel[pd.BOTTLE] = np.full(9, 1.7e-18), self.vel[pd.CHEESE] + 5.4e-15, self.vel[pd.BOTTLE] + 5e-16
 
     def beside(self, name):
         near = {main_(o) for o in OBJECTS if o != name and np.linalg.norm((self.pos[o] - self.pos[name])[:2]) < SIZE[o] + SIZE[name] - 1e-9}
@@ -206,6 +219,9 @@ class Route:
 class Log(ps.SynLog):
     """SynLog 只认碗和两根手指；这里照真的来：contact_mask 以碗为一边，另一边什么都算；cap_ 那几列只有机器人碰着的。"""
 
+    def _state(self, state):
+        self._add(flat=self.scene.flat(), **{f"state_{k}": np.array(v) for k, v in state.items()})
+
     def arrays(self, meta):
         T, hits = len(self.rows["pred"]), sorted(set(self.hits))
         out, B, bowl = super().arrays(meta), ps.BODIES, ps.BODIES.index(main_(pd.BOWL))
@@ -284,9 +300,9 @@ def straight():
         dull = lambda k=k: Route(k, 8, noise=0.0, eye=0.0)
         R, lost = team(k, 3, world=lambda k=k: World(k, plain=True), policy=dull)
         ok = say(bad, f"#{k}：")
-        n, x, let = st.group_check(R, lost, table(), fresh(), k, 3)
-        x = [y for y in x if "随机流" not in y or "不是这个" in y]
-        ok(not x and not let, f"{x[:2]}")
+        got = st.group_check(R, lost, table(), fresh(), k, 3)
+        x = [y for y in got["bad"] if "随机流" not in y or "不是这个" in y]
+        ok(not x and not got["old"] and not got["notes"], f"{x[:2]}")
         ok(not [y for r in R.values() for y in feeds(r)], f"喂的和另拼的不同 {[y for r in R.values() for y in feeds(r)][:2]}")
         won = {w: r["meta"]["success"] for w, r in R.items()}
         ok(all(v == (w.startswith(HERE) or w.endswith(ALIGN)) for w, v in won.items()), f"做没做成 {won}")
@@ -311,15 +327,16 @@ def messy(n=26):
         for e in range(n):
             R, lost = team(k, e)
             x, ok = st.group_check(R, lost, table(), fresh(), k, e), say(bad, f"#{k} {e} 号：")
-            ok(not x[1], f"{x[1][:2]}")
+            ok(not x["bad"], f"{x['bad'][:2]}")
+            ok({y[1] for y in x["old"]} == ({e} if k == 9 and e in st.SLIP else set()), f"原来的 j 没过的 {x['old']}")
             f = [y for r in R.values() for y in feeds(r)]
             ok(not f, f"喂的和另拼的不同 {f[:2]}")
-            went |= {"放过 j"} if x[2] else set()
+            went |= {"放过 j"} if x["notes"] else set()
             went |= {"挪不成"} if lost else set()
             for w, r in R.items():
                 y = st.facts(r)
                 went |= {w, y["kind"] or "做成", *(["停着碰着"] if y["still hit"] else [])} | ({"只挪了一次"} if len(y["moves"]) == 1 else set()) | {"换过方向" for t in [r["meta"]["placed"]["tries"]] if len(t) > 1}
-            went |= {v if isinstance(v, str) else "有 G" for r in [st.row_of(R, lost, k, e)] if not x[1] for p in r["pairs"].values() for a, v in p.items() if a == "common"}
+            went |= {v if isinstance(v, str) else "有 G" for r in [st.row_of(R, lost, k, e)] if not x["bad"] for p in r["pairs"].values() for a, v in p.items() if a == "common"}
     lack = {"放过 j", "挪不成", "做成", *st.KINDS[:3], "只挪了一次", "换过方向", "有 G", st.EARLY, st.NO_LIFT} - went
     say(bad)(not lack, f"没走到 {lack}")
     return bad
@@ -589,6 +606,99 @@ CHECKS = (("挪一样，三种做法走一遍", straight), ("乱一点的世界"
 
 
 # ======================================================================
+# 起点：j 的补充，完整的例子
+# ======================================================================
+HERD = (*((9, s + 50 * i) for s in LEANING for i in range(4)), (9, 3), (7, 21), (1, 21))      # #9 起点 6、21 的 8 个编号；别的起点；别的指令的 21 号
+
+
+@cache
+def herd():
+    """{(指令, 编号): {支: 记录}}，编号该有的几支都齐。"""
+    return {x: team(*x)[0] for x in HERD}
+
+
+def judge(edits=(), late=None):
+    """把例子改几处，照正式的核法核起点 → (哪几条抓住的, 数得够不够)。edits：[((指令, 编号), 支, 怎么改)]；late：直接改“原来的 j 没过的”那张名单。"""
+    H = {x: dict(R) for x, R in herd().items()}
+    for x, w, f in edits:
+        H[x][w] = {k: v.copy() if isinstance(v, np.ndarray) else json.loads(json.dumps(v)) for k, v in H[x][w].items()} if H[x][w] is herd()[x][w] else H[x][w]
+        f(H[x][w])
+    bad, old, notes, n, want = [], [], [], Counter(), Counter()
+    for (k, e), R in H.items():
+        got = st.start_check(R, {}, k, e)
+        many, out = st.shut_out(R, {w: st.facts(r) for w, r in R.items()}, k, e)
+        n.update(got["n"], **{"进不了共同步": many})
+        want.update({x: v for x, v in st.owed(k, e, ()).items() if x.startswith("起点") or x in ("进不了共同步", "碗的 13 个数")})
+        bad, old, notes = bad + got["bad"] + out, old + got["old"], notes + got["notes"]
+    many, out = st.same_bowl(notes)
+    n["碗的 13 个数"] = many
+    bad += out + st.exact_eight(late(old) if late else old)
+    return sorted({re.search("［(.+?)］", x).group(1) for x in bad}), +n == +want
+
+
+def start_faults():
+    """[(弄错了什么, 改哪几处, 该是哪一条抓住, 直接改名单的)]。跨布局的几样，同一个布局的两种做法一起错。"""
+    plus, tiny = lambda v: lambda x: x + v, lambda x: np.nextafter(x, np.inf)
+    col = lambda o, what, i=0: ("flat", (0, st.COLS[o, what][0] + i))
+    obj = lambda key, o, i=0: (f"state_obj_{key}", (0, OBJECTS.index(o), i))
+
+    def put(*spots, how):
+        def f(r):
+            for key, at in spots:
+                r[key][at] = how(r[key][at])
+        return f
+
+    def turned(r):                                                  # 碗再歪 4 度
+        q = (Rotation.from_rotvec([0, np.radians(-4), 0]) * Rotation.from_quat(r["state_obj_quat"][0, 0])).as_quat()
+        r["state_obj_quat"][0, 0], r["flat"][0, 13:17] = q, q[[3, 0, 1, 2]]
+
+    def apart(r):                                                   # 碗和盘子从头到尾没碰过
+        r["contact_mask"][:, r["contact_bodies"].tolist().index(main_(pd.PLATE))] = 0
+    both = lambda k, e, f, a=GOAL: [((k, e), arm(a, w), f) for w in (NOW, ALIGN)]
+    every = lambda s, f: [x for i in range(4) for x in both(9, s + 50 * i, f)]      # 同一个起点的 8 局一起错
+    five = lambda k, e, f: [((k, e), w, f) for w in ad.arms(k, e)]
+    as32 = lambda *keys: lambda r: r.update({k: r[k].astype(np.float32) for k in keys})
+    B, C, D = pd.BOWL, pd.CHEESE, "补充，一字不差"
+    third = lambda f: both(9, 3, f)
+    return (("起点 21，奶酪速度差 1e-11", both(9, 21, put(col(C, "速度"), how=plus(1e-11))), "补充，五样"), ("起点 21，奶酪朝向差 1e-11", both(9, 21, put(col(C, "朝向", 1), obj("quat", C), how=plus(1e-11))), "补充，五样"),
+            ("起点 21，奶酪朝向差 1e-11，只在仿真状态里", both(9, 71, put(col(C, "朝向", 1), how=plus(1e-11))), "补充，五样"), ("起点 21，酒瓶朝向差 1e-11，只在记录里", both(9, 71, put(obj("quat", pd.BOTTLE), how=plus(1e-11))), "补充，五样"),
+            ("起点 21，手臂速度差 1e-11", both(9, 121, put(col(None, "手臂手指速度", 2), how=plus(1e-11))), "补充，五样"), ("起点 21，奶酪位置差末位", both(9, 21, put(col(C, "位置"), obj("pos", C), how=tiny)), D), ("起点 21，手臂关节差末位", both(9, 21, put(col(None, "手臂关节", 3), how=tiny)), D),
+            ("起点 21，手的观测差末位", both(9, 21, put(("state_eef_pos", (0, 1)), how=tiny)), D), ("起点 21，标记点差末位", both(9, 21, put(("state_site_pos", (0, 2, 1)), how=tiny)), D), ("起点 21，gripper_action_start 差末位", both(9, 21, put(("gripper_action_start", (0,)), how=tiny)), D),
+            ("起点 21，抽屉速度差 1e-16", both(9, 171, put(col(None, "设施速度"), how=plus(1e-16))), D),
+            ("起点 21，碗多挪 3 毫米", every(21, put(col(B, "位置"), obj("pos", B), how=plus(0.003))), "补充，碗的限度"), ("起点 21，碗多转 4 度", every(21, turned), "补充，碗的限度"), ("起点 21，仿真状态里的碗多挪 3 毫米", every(21, put(col(B, "位置"), how=plus(0.003))), "补充，碗的限度"),
+            ("8 局里有一个编号，碗的速度不同", both(9, 121, put(col(B, "速度"), how=tiny)), "补充，同一个起点的碗"), ("8 局里只有一局，碗的速度不同", both(9, 121, put(col(B, "速度"), how=tiny))[:1], "补充，同一个起点的碗"),
+            ("原位起始时碗没挨着盘子", [((9, 21), arm(HERE, NOW), lambda r: r["meta"]["placed"].update(beside={o: [] for o in r["meta"]["placed"]["beside"]}))], "补充，碗没挨着"),
+            ("原位第一步碗没碰着盘子", [((9, 21), arm(HERE, NOW), put(("contact_mask", (0, slice(None))), how=lambda x: x * 0))], "补充，进不了共同步"), ("从头到尾没碰过，进了共同步", [((9, 71), arm(a, NOW), apart) for a in (HERE, GOAL)], "补充，进不了共同步"),
+            ("起点 6，奶酪速度差 1e-16", both(9, 6, put(col(C, "速度"), how=plus(1e-16))), D), ("别的起点，碗差末位", third(put(col(B, "位置"), obj("pos", B), how=tiny)), D), ("别的起点，奶酪速度差 1e-16", third(put(col(C, "速度"), how=plus(1e-16))), D),
+            ("#7 挪目的地的 21 号，酒瓶速度差 1e-16", both(7, 21, put(col(pd.BOTTLE, "速度"), how=plus(1e-16))), D), ("#1 挪要抓的 21 号，奶酪速度差 1e-16", both(1, 21, put(col(C, "速度"), how=plus(1e-16)), THING), D),
+            ("0 变成 −0", third(put(col(None, "设施关节"), how=lambda x: -x)), D), ("五支都有同样的 NaN", five(9, 3, put(col(None, "设施速度"), how=lambda x: np.nan)), "补充，类型或坏数"), ("被挪的那样自己有 NaN", third(put(col(pd.PLATE, "速度"), how=lambda x: np.nan)), "补充，类型或坏数"),
+            ("仿真状态换成 float32", third(as32("flat")), "补充，类型或坏数"), ("五支的仿真状态都换成 float32", five(9, 3, as32("flat")), "补充，类型或坏数"), ("设施换成 float32", third(as32("fixture_pos")), "补充，类型或坏数"),
+            ("同布局两种做法差末位", third(put(col(C, "速度"), how=tiny))[1:], "同布局"), ("同布局两种做法，盘子差末位", both(9, 21, put(col(pd.PLATE, "速度"), how=tiny))[1:], "同布局"), ("原位三支差末位", [((9, 3), arm(HERE, STOP), put(col(C, "速度"), how=tiny))], "原位几支"),
+            ("原来的 j，没过的多一份", third(put(obj("quat", C), how=tiny)), "原来的 j"), ("原来的 j，没过的少一个编号", both(9, 171, lambda r: r["state_obj_quat"].__setitem__((0, slice(1, 3)), [0, 0, 0, 1.0])), "原来的 j"), ("原来的 j，有一个编号酒瓶没有差", both(9, 71, lambda r: r["state_obj_quat"].__setitem__((0, 2), [0, 0, 0, 1.0])), "原来的 j"),
+            ("原来的 j，名单多一份", (), "原来的 j", lambda old: [*old, (9, 6, arm(GOAL, NOW), old[0][3])]), ("原来的 j，名单少一份", (), "原来的 j", lambda old: old[1:]), ("原来的 j，换掉一份，总数还是 8", (), "原来的 j", lambda old: [*old[1:], (9, 3, *old[0][2:])]),
+            ("原来的 j，有一份的原因换成手", (), "原来的 j", lambda old: [(*old[0][:3], ["state_eef_pos"]), *old[1:]]), ("原来的 j，有一份奶酪的位置也差", (), "原来的 j", lambda old: [(*old[0][:3], [(C, 1e-13, 1e-15), old[0][3][1]]), *old[1:]]))
+
+
+def one_start(i):
+    """第 i 种；−1 = 没有弄错的。→ (哪几条抓住的, 数得够不够)"""
+    return judge() if i < 0 else judge(*(lambda x: (x[1], x[3] if len(x) > 3 else None))(start_faults()[i]))
+
+
+def starts(pool):
+    """→ (过不过, 说明)。没有弄错的一个问题都没有；弄错的都由该抓的那一条抓住，跨布局的不能先被“同布局”“原位几支”抓住；哪一种都没有因此少核。"""
+    F, bad = start_faults(), []
+    clean, *got = pool.map(one_start, range(-1, len(F)), chunksize=4)
+    own = ("同布局", "原位几支")
+    if clean != ([], True):
+        bad.append(f"没有弄错的，却报 {clean}")
+    for (name, edits, rule, *_), (by, enough) in zip(F, got):
+        alone = len({w for _, w, _ in edits}) != 1                  # 只改一支的，本来就该被那两条抓住
+        bad += [f"{name}：抓住的是 {by}"] if rule not in by or alone and set(by) & set(own) else []
+        bad += [f"{name}：有的没有核完"] if not enough else []
+    return not bad, f"#9 起点 6、21 的 8 个编号五支齐全，另加 #9 的 3 号、#7 和 #1 的 21 号；没有弄错的一个问题都没有。弄错 {len(F)} 种，没查对的 {bad or 0}。各由哪条抓住：" + "；".join(f"{name} → {' + '.join(by) or '没有'}" for (name, *_), (by, _) in zip(F, got))
+
+
+# ======================================================================
 # 每条规矩故意弄错一次
 # ======================================================================
 swap = lambda name, f: lambda: mock.patch.object(al.Align, name, f(getattr(al.Align, name)))
@@ -764,7 +874,9 @@ def items(jobs=None):
     with Pool(jobs or min(14, os.cpu_count()), initializer=syn._threads) as pool:
         a, b = pool.imap(run_check, [n for n, _ in CHECKS], chunksize=1), pool.imap(caught, range(len(FAULTS)), chunksize=1)
         checks, faults = dict(a), list(b)
+        ok, text = starts(pool)
     out = [(name, not checks[name], f"{(f.__doc__ or '').split(chr(10))[0].strip()}有问题的 {len(checks[name])} 个 {checks[name][:2] or ''}") for name, f in CHECKS]
+    out.append(("起点：j 的补充，完整的例子，一样一样弄错", ok, text))
     missed = [FAULTS[i][0] for i, (x, _) in enumerate(faults) if not x]
     out.append(("每条规矩故意弄错一次，都查得出", not missed, f"{len(FAULTS)} 种，没查出的 {len(missed)} 种 {missed or ''}。各由哪条查出：" + "；".join(f"{FAULTS[i][0]} → {'、'.join(x) or '没有'}{'（另有报错）' if e else ''}" for i, (x, e) in enumerate(faults))))
     return out

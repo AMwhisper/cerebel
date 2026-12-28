@@ -1,6 +1,7 @@
 """对准（J）：另写的一份重算（docs/gen2/align.md 第 6 节第 6、8 条）。只用 numpy 和标准库，不导入 cerebel：从原始的逐步记录重算报表里第 5 节的每一个数，和报表用的程序各写各的。
 
-    python scripts/gen2_align_recount.py runs/gen2_align      # 打印一个 JSON：{名字: 数}；gen2_align.py verify 会叫它，并逐项比
+    python scripts/gen2_align_recount.py runs/gen2_align      # 打印一个 JSON：{数: {名字: 数}, 逐局: {支 #几 编号: 几个步号}, 逐对: {…: 共同步}}；gen2_align.py verify 会叫它，并逐个比
+逐局 = 拿起来、第一次张爪、第二次挪以前走了几步（环境步），手里的、机器人的第一次碰到目的地（任务步）；逐对 = [共同步或者用不了的原因, 谁先, 哪件先]，只有挪目的地的有。
 停在哪几步只看逐步的 held 那一列，挪手的账、做没做成、碰没碰到都自己数，不看记录里写的 moves、first、success。共同步的四件事一件一件数，两局对调再算一遍，不同就报错。
 """
 import argparse
@@ -113,7 +114,7 @@ def look(p):
         got = hand[b, :2] - hand[a, :2]
         shift = shift + got if m["way"] == "align" else shift
         near = math.dist(hand[b, :2], hand[a, :2] + want) < 0.002 and math.dist(hand[b], hand[b - 1]) < 0.001
-        x["moves"].append({"which": which, "held": b - a, "far": not near, "want": 1000 * math.hypot(*want), "got": 1000 * math.hypot(*got), "miss": 1000 * math.hypot(*(got - want))})
+        x["moves"].append({"which": which, "at": a, "held": b - a, "far": not near, "want": 1000 * math.hypot(*want), "got": 1000 * math.hypot(*got), "miss": 1000 * math.hypot(*(got - want))})
     return x
 
 
@@ -143,9 +144,9 @@ def pair(x, y, a, w):
     t, who, what = shared(x, y)
     s, back, same = shared(y, x)
     if (t, what) != (s, same) or (who, back) not in ((None, None), ("ab", "ab"), ("a", "b"), ("b", "a")):
-        raise SystemExit(f"两局对调，共同步变了：{t, who, what}，{s, back, same}")
+        raise SystemExit("两局对调，共同步变了")
     out["common"] = t if isinstance(t, str) else G(x["hand"][row(x, t)], y["hand"][row(y, t)])
-    out.update(who={"ab": "同时", "a": "挪了的", "b": "原位的", None: None}[who], what=what)
+    out.update(t=t, who={"ab": "同时", "a": "挪了的", "b": "原位的", None: None}[who], what=what)
     why = "有一局没提起来" if not (x["up"] and y["up"]) else "有一局没张过爪" if not (x["open"] and y["open"]) else None
     for name, v in (("hand", "hand"), ("thing", "thing")):
         out[name] = why or G(x[v][x["open"] - 1], y[v][y["open"] - 1])
@@ -163,7 +164,7 @@ def one(job):
     for a, w in planned(k, e, many, few):
         X[a, w] = look(f"{root}/{'here' if a == 'here' else 'moved'}/steps/{a}_{w}_i{k:02d}_ep{e:03d}.npz")
     P = {(a, w): pair(X[a, w], X["here", w], a, w) for a, w in X if a != "here" and X[a, w]}
-    keep = ("won", "kind", "fell", "gap", "bump", "pushed", "still", "moves")
+    keep = ("won", "kind", "fell", "gap", "bump", "pushed", "still", "moves", "up", "open", "hit")
     return {"k": k, "e": e, "X": {q: v and {c: v[c] for c in keep} for q, v in X.items()}, "P": P}
 
 
@@ -271,7 +272,10 @@ def main():
     say = {"Claude 1": ok[0] and inside(exact["1a"], -8, 3), "Claude 2": ok[1] and inside(exact["2a"], -9, 3), "Claude 3": ok[2] and inside(exact["3"], F(-5, 2), 4), "Claude 4": "不够判" if any(v.startswith("不到") for v in read.values()) else inside(g7, F(-1, 10), F(3, 20)) and inside(g9, 0, F(3, 10)), "Claude 5": nine <= 25, "Claude 6": "算不了" if rel is None else inside(rel, F(85, 100), F(110, 100)),
            "Claude 7": inside(exact["1b"], 42, 64) and inside(exact["2b"], 35, 68), "Astra 1": inside(exact["1a"], -16, -3), "Astra 2": inside(exact["2a"], -12, 1), "Astra 3": inside(exact["3"], -6, 1), "Astra 4": nine < 40, "Astra 5": "算不了" if rel is None else inside(rel, F(70, 100), F(112, 100)), "Astra 6": exact["2b", 9] >= 25}
     out.update({f"预测 {k}": v if isinstance(v, str) else "成立" if v else "不成立" for k, v in say.items()})
-    print(json.dumps(out, ensure_ascii=False))
+    at = lambda q, r: f"{q[0]}_{q[1]} #{r['k']} {r['e']}"
+    each = {at(q, r): [x["up"], x["open"], x["moves"][1]["at"] if len(x["moves"]) > 1 else None, x["hit"]["手里的碰"], x["hit"]["机器人碰"]] for r in R for q, x in r["X"].items() if x}
+    both = {at(q, r): [x["t"], x["who"], x["what"]] for r in R for q, x in r["P"].items() if q[0] == "goal"}
+    print(json.dumps({"数": out, "逐局": each, "逐对": both}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

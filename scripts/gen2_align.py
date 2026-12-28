@@ -5,7 +5,7 @@
     （golden 用 scripts/refactor/run_golden.sh runs/refactor_golden/gen2_align；verify 会核）
     python scripts/gen2_align.py run here       # 原位三支，4,000 回合；上面两样没过就拒绝
     python scripts/gen2_align.py run moved      # 挪了的四支，2,200 回合
-    python scripts/gen2_align.py verify         # 先核设计第 6 节，有一条不过就停、不看成败；都过了才算分，另写的脚本重算一遍对得上，才出表 → main/
+    python scripts/gen2_align.py verify         # 先核设计第 6 节，有一条不过就停、不看成败；都过了、另写的脚本重算一遍也对得上，才出表 → main/；--golden 指定拿哪个目录的 golden 去比
 
 输出在 runs/gen2_align/（--out 换目录），不覆盖已有的；跑批的办法见 evaluation/batch.py：几批都在同一个没有未提交改动的提交上跑，中断了用同一条命令续跑。
 十个方向都挪不成的编号也存一个文件，只有说明，没有逐步记录。
@@ -13,6 +13,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -155,12 +156,13 @@ def words():
 
 
 def feeds_of(rec, say):
-    """这个记录每次采样喂的，和另拼的逐位比 → 问题。"""
+    """这个记录每次采样喂的，和另拼的逐位比 → (问题, 比了几次)。"""
     import torch
 
     from cerebel.evaluation.align_replay import feeds_check
     torch.set_num_threads(1)
-    return feeds_check(rec, torch.from_numpy(say[0][rec["meta"]["instr"]]), say[1] and {k: torch.from_numpy(v) for k, v in say[1].items()}, Config())
+    bad = feeds_check(rec, torch.from_numpy(say[0][rec["meta"]["instr"]]), say[1] and {k: torch.from_numpy(v) for k, v in say[1].items()}, Config())
+    return bad, 0 if bad and bad[0].startswith("喂的次数") else len(rec["meta"]["feeds"])
 
 
 def places():
@@ -179,38 +181,36 @@ def load(name, plan, t):
 
 
 def check_group(plans, table, fresh, say, ident):
-    """同一个编号的几支 → 一份小结。say：另拼五样要的（words）。"""
+    """同一个编号的几支 → 一份小结。say：另拼五样要的（words）。遇到不过的接着核完，不提前返回；各核了多少记在 count，应核多少记在 owed。"""
     k, e = ident
-    R, lost, bad = {}, {}, []
+    R, lost, out = {}, {}, {"bad": [], "fed": [], "swap": [], "steps": Counter(), "row": None, "owed": Counter()}
     for name in ("here", "moved"):
         for t in plans[name]["index"].get(ident, ()):
             rec, x = load(name, plans[name], t)
-            bad += x
+            out["bad"] += x
             if rec is not None:
                 w = arm(t["layout"], t["way"])
                 (lost if rec["meta"].get("nowhere") else R)[w] = rec["meta"]["placed"] if rec["meta"].get("nowhere") else rec
-    out = {"bad": bad, "wrong": [], "fed": [], "let": [], "swap": [], "count": Counter(), "steps": Counter(), "row": None}
-    if bad:
-        return out
-    n, wrong, let = st.group_check(R, lost, table, fresh, k, e)
-    out["let"] = let
-    out["wrong"] = [f"#{k} {e} 号 {x}" for x in wrong]
-    if wrong:
-        return out
-    out["fed"] = [f"#{k} {e} 号 {w} {x}" for w, r in R.items() for x in feeds_of(r, say)]
-    n.update(采样=sum(len(r["meta"]["feeds"]) for r in R.values()), 换过=sum(len(r["meta"]["feeds"]) for w, r in R.items() if w.endswith(ALIGN)), 挪手=sum(len(r["meta"]["moves"]) for r in R.values()), 放过的=len(let), 挪不成的=len(lost))
-    F = {w: st.facts(r) for w, r in R.items()}                      # 两局对调，共同步不变
-    for w in (NOW, ALIGN):
+                out["steps"][name] += 0 if rec["meta"].get("nowhere") else len(rec["action_cmd"])
+                out["owed"].update({} if rec["meta"].get("nowhere") else {"采样": len(rec["meta"]["feeds"]), "挪手": len(rec["meta"]["moves"])})
+    out["owed"].update(st.owed(k, e, tuple(lost)))
+    got = st.group_check(R, lost, table, fresh, k, e)
+    n, F = got["n"], {w: st.facts(r) for w, r in R.items()}
+    for w, r in R.items():
+        x, many = feeds_of(r, say)
+        out["fed"] += [f"#{k} {e} 号 {w} {y}" for y in x]
+        n.update(采样=many, 换过=many if w.endswith(ALIGN) else 0)
+    for w in (NOW, ALIGN):                                          # 两局对调，共同步不变
         a, b = arm(GOAL, w), arm(HERE, w)
-        if a in R:
+        if a in R and b in R:
             x, y = st.common(R[a], R[b], F[a], F[b]), st.common(R[b], R[a], F[b], F[a])
             n["对调"] += 1
             if x[0] != y[0] or x[2] != y[2] or {x[1], y[1]} not in ({None}, {"同时"}, {"挪了的", "原位的"}):
-                out["swap"].append(f"#{k} {e} 号 {w} 对调以后共同步变了：{x}，{y}")
-    out.update(count=n, steps=Counter({("here" if w.startswith(HERE) else "moved"): 0 for w in R}), row=None if out["fed"] or out["swap"] else st.row_of(R, lost, k, e))
-    for w, r in R.items():
-        out["steps"]["here" if w.startswith(HERE) else "moved"] += len(r["action_cmd"])
-    return out
+                out["swap"].append(f"#{k} {e} 号 {w} 对调以后共同步变了")
+    n["进不了共同步"], x = st.shut_out(R, F, k, e)
+    if sorted([*R, *lost]) == sorted(ad.arms(k, e)):
+        out["row"] = st.row_of(R, lost, k, e)
+    return dict(out, wrong=[f"#{k} {e} 号 {y}" for y in got["bad"] + x], old=got["old"], notes=got["notes"], count=n)
 
 
 def golden_same():
@@ -223,20 +223,40 @@ def golden_same():
     return p.returncode == 0 and same == 10, f"{same} 组、{steps:,} 步相同"
 
 
+def golden_in(folder):
+    """同 golden_same，新录的那份在 folder；--golden 给了目录才用。"""
+    p = subprocess.run(["bash", str(Path(ROOT) / "scripts/refactor/check_golden.sh"), GOLDEN[0], str(folder)], capture_output=True, text=True, env=dict(os.environ, PYTHON=sys.executable))
+    same = sum(x.startswith("相同") for x in p.stdout.splitlines())
+    steps = sum(int(x.split("个回合、")[1].split(" 步")[0]) for x in p.stdout.splitlines() if "个回合、" in x)
+    return p.returncode == 0 and same == 10, f"{same} 组、{steps:,} 步相同（{folder} 对 {GOLDEN[0]}）"
+
+
 def refuse(items, details):
     print("\n".join(item_table(items)), *details[:30], sep="\n")
     print("核对没有全过：停。没有写报表")
     return False
 
 
-def again(rep, extra=()):
-    """另写的脚本从原始记录重算 → (和报表不同的项, 几个数)。"""
+def recount(extra=()):
+    """另写的脚本从原始记录重算 → ({数, 逐局, 逐对} 或 None, 出了什么错)。"""
     p = subprocess.run([sys.executable, str(AGAIN), str(BASE), *extra], capture_output=True, text=True)
-    if p.returncode:
-        return [f"另写的脚本出错：{p.stderr[-500:]}"], 0
-    a, b = json.loads(json.dumps(st.numbers(rep), default=lambda v: v.item())), json.loads(p.stdout)
+    return (None, f"另写的脚本出错：{p.stderr[-500:]}") if p.returncode else (json.loads(p.stdout), "")
+
+
+def differ(rep, rows, got):
+    """报表、逐局的步号、逐对的共同步，和另算的逐个比 → (不同的数, 不同的步号, {各比了几个})。只说哪一项、几个，不印数值：核对没过不看成败。"""
+    plain_ = lambda x: json.loads(json.dumps(x, default=lambda v: v.item()))
     close = lambda x, y: x is not None and y is not None and abs(x - y) < 1e-9 if isinstance(x, float) or isinstance(y, float) else x == y
-    return [f"{k} 只有一边有" for k in sorted(set(a) ^ set(b))] + [f"{k}：报表 {a[k]}，另算 {b[k]}" for k in a if k in b and not close(a[k], b[k])], len(a)
+    a, b, mine, steps, n = plain_(st.numbers(rep)), got["数"], plain_(st.steps_of(rows)), [], {}
+    nums = [f"{k}：只有一边有" for k in sorted(set(a) ^ set(b))] + [f"{k}：不同" for k in a if k in b and not close(a[k], b[k])]
+    for part, names in st.STEP_NAMES.items():
+        x, y = mine[part], got[part]
+        n[part] = len(set(x) & set(y))
+        steps += [f"{part}：只有一边有的 {len(set(x) ^ set(y))} 个"] if set(x) != set(y) else []
+        for i, name in enumerate(names):
+            many = sum(x[q][i] != y[q][i] for q in x if q in y)
+            steps += [f"{part}，{name}：{many} 个不同"] if many else []
+    return nums, steps, dict(n, 数=len(a))
 
 
 def cost(name, steps):
@@ -245,9 +265,17 @@ def cost(name, steps):
     return [name, f"{sum(x['ran'] for x in q):,}", f"{steps:,}", q[-1]["jobs"], f"{sum(x['wall'] for x in q):.0f}", f"{size / 2 ** 20:.0f}"]
 
 
+OLD_J = "2. 起点，照原来的 j：别的东西一律逐位相同，只有靠着被挪那样的例外（单列，不管能不能往下走）"
+COUNTS = {"起点 原位": "起点，原位几支互相比（对）", "起点 同布局": "起点，同布局的两种做法（对）", "起点 原来的 j": "起点，挪了的对原位·现在，照原来的 j（对）", "起点 补充": "起点，挪了的对原位·现在，照 j 的补充（对）", "碗的 13 个数": "同一个起点，碗的 13 个数（局）", "进不了共同步": "起点 6、21 进不了共同步（对）",
+          "摆场景": "摆场景（局）", "挪不成的": "挪不成的说明（份）", "局": "一局自己前后对得上，第二次挪照设计另推（局）", "挪手": "挪手的账（次）", "采样": "喂给模型的五样（次采样）", "随机流": "同一次随机流（个编号）", "重新算的任务步": "原位几支在同样的任务步重新算（个编号）", "对调": "两局对调，共同步不变（对）", "逐局": "另写的脚本，逐局比步号（局）", "逐对": "另写的脚本，逐对比共同步（对）"}
+
+
 def verify(n_jobs=14, device=None, say=None, golden=golden_same, extra=()):
+    """每一条都核完再一起看，有一条不过就停、不写报表。原来的 j 单列，只要求没过的正好是那几份。"""
     batch.need_clean()                                              # 报表代码也要是提交过的
     needs()
+    where = f"核的是 {BASE}（synth、old、here、moved）；旧的 A 在 {ad.OLD}/a"
+    print(where, flush=True)
     plans, bad = {}, []
     for name in ad.BATCHES:
         plan = plans[name] = load_json(BASE / name / "plan.json")
@@ -258,7 +286,7 @@ def verify(n_jobs=14, device=None, say=None, golden=golden_same, extra=()):
             index.setdefault((t["instr"], t["episode"]), []).append(t)
         there, want = {str(p.relative_to(BASE / name)) for p in (BASE / name).rglob("*.npz")}, {t["file"] for t in plan["tasks"]}
         bad += [f"{name}：多出来或者少了 {sorted(there ^ want)[:3]}"] if there != want else []
-    old = load_json(BASE / "old/report.json")
+    old, once_more = load_json(BASE / "old/report.json"), all((BASE / "old" / t["file"]).exists() for t in plans["old"]["tasks"]) and old_same()      # 不只信存着的结论，拿这 12 个文件再比一遍
     if len({p["commit"] for p in plans.values()} | {old["commit"]}) != 1:
         bad.append("几批不在同一个提交上")
     table = 2 * np.pi * np.random.default_rng(ad.ANGLE_SEED).random((11, 400, 2, 10))      # 方向表另外重新生成，不读存的那份
@@ -266,34 +294,49 @@ def verify(n_jobs=14, device=None, say=None, golden=golden_same, extra=()):
     with Pool(n_jobs) as pool:
         got = pool.map(partial(check_group, plans, table, fresh, say), ids, chunksize=4)
     bad += [x for r in got for x in r["bad"]]
-    wrong, fed, swap, let = ([x for r in got for x in r[w]] for w in ("wrong", "fed", "swap", "let"))
-    n, steps = Counter(), Counter()
+    wrong, fed, swap, j, notes = ([x for r in got for x in r[w]] for w in ("wrong", "fed", "swap", "old", "notes"))
+    n, owed, steps = Counter(), Counter(), Counter()
     for r in got:
         n.update(r["count"])
+        owed.update(r["owed"])
         steps.update(r["steps"])
-    has = lambda *w: not bad and not any(any(y in x for y in w) for x in wrong)
+    n["碗的 13 个数"], x = st.same_bowl(notes)
+    wrong += x
+    eight = st.exact_eight(j)
     gold, about = golden()
     far, most = places()
-    start, hand = ("起点", "挪的不是", "没有照次序", "挪的向量", "落稳以后", "挪不成的", "原位却挪了", "该有的几支"), ("挪手", "停前", "队列", "停住的命令", "停的步", "挪了", "爪子", "策略被叫", "重新算的任务步", "随机流", "采样的步")
+    # 另写的脚本：记录齐了就算，别的条过没过都比；结果只说对不对得上
+    rows, rep, nums, stepwise, many = [r["row"] for r in got], None, ["有的编号不齐，没有算"], ["有的编号不齐，没有比"], {}
+    if all(rows):
+        other, x = recount(extra)
+        rep, nums, stepwise = st.report(rows), [x], [x]
+        if other:
+            nums, stepwise, many = differ(rep, rows, other)
+    n.update({x: many.get(x, 0) for x in ("逐局", "逐对")})
+    short = [f"{COUNTS[x]}：应核 {owed[x]:,}，核了 {n[x]:,}" for x in COUNTS if owed[x] != n[x]]
+    has = lambda *w: not bad and not any(any(y in x for y in w) for x in wrong)
+    start, hand = ("起点［", "挪的不是", "没有照次序", "挪的向量", "落稳以后", "挪不成的", "原位却挪了", "该有的几支"), ("挪手", "停前", "队列", "停住的命令", "停的步", "挪了", "爪子", "策略被叫", "重新算的任务步", "随机流", "采样的步")
+    seen = "、".join(f"#{k} {e} 号 {w}" for k, e, w, _ in j)
     items = [("8. 齐全；同一个提交，没有未提交的改动；模型、种子、起点", not bad, f"{sum(len(p['tasks']) for p in plans.values()):,} 个记录（挪不成的只有说明 {n['挪不成的']}），提交 {plans['here']['commit'][:7]}，问题 {len(bad)}"),
-             ("1. 开关关着：12 个旧的 A 重跑，和旧记录逐列相同；golden 10 组不变", old["passed"] and gold, f"{old['n']} 个、{old['steps']:,} 步、{old['chunks']} 次采样，不同 {len(old['bad'])}；golden {about}"),
-             ("2. 起点：原位三支逐位相同；同布局两种做法逐位相同，挪的是同一个向量；挪了的和原位的只差那一样", has(*start), f"{n['起点 原位']:,} + {n['起点 同布局']:,} + {n['起点 挪没挪']:,} 次比；照登记 j 放过 {len(let)} 次，都是 #9 的 {sorted({e % ad.STARTS for _, e, *_ in let})} 号起点" if let else f"{n['起点 原位']:,} + {n['起点 同布局']:,} + {n['起点 挪没挪']:,} 次比"),
+             ("1. 开关关着：12 个旧的 A 重跑，和旧记录逐列相同；golden 10 组不变", old["passed"] and once_more and gold, f"{old['n']} 个、{old['steps']:,} 步、{old['chunks']} 次采样，不同 {len(old['bad'])}；拿这几个文件和旧的 A 又比了一遍，{'全同' if once_more else '有不同'}；golden {about}"),
+             (OLD_J, not j, f"没过 {len(j)} 局{'：' + seen if j else ''}"),
+             ("2. 起点，照 j 的补充：原位几支、同布局的两种做法逐字节相同，挪的是同一个向量；挪了的和原位的只差那一样，许差的只有登记的那一处", has(*start), f"{n['起点 原位']:,} + {n['起点 同布局']:,} + {n['起点 补充']:,} 对；放过 {len(notes)} 局，都是 #9 挪盘子，起点 {sorted({e % ad.STARTS for _, e, *_ in notes})}，列在最后"),
+             ("2. 原来的 j 没过的，正好是登记的那几份，每份都只差奶酪、酒瓶的朝向", not eight, f"应有 {len(st.eight())} 份，有 {len(j)} 份，对不上的 {len(eight)}"),
              ("3. 每一次真正喂给模型的五样，和从记录另拼的逐位相同；真的历史没有变", not bad and not fed and has("真的历史", "喂的"), f"{n['采样']:,} 次采样，其中对准的 {n['换过']:,} 次，不同 {len(fed)}"),
-             ("4. 每次挪手的账、停几步、命令另算都对得上；爪子的命令全是 0，策略没被叫，队列是空的；原位三支在同样的任务步重新算，同一次随机流", has(*hand), f"挪手 {n['挪手']:,} 次，随机流 {n['随机流']:,} 次"),
+             ("4. 每次挪手的账、停几步、命令另算都对得上；爪子的命令全是 0，策略没被叫，队列是空的；原位三支在同样的任务步重新算，同一次随机流", has(*hand), f"挪手 {n['挪手']:,} 次，随机流 {n['随机流 次']:,} 次"),
              ("6. 拿起来、第二次挪在第几步，照设计从记录另推；两局对调，共同步不变", has("照设计推") and not swap, f"对调 {n['对调']:,} 对，不同 {len(swap)}"),
+             ("6. 逐局逐对：拿起来、第一次张爪、第二次挪、手里的和机器人第一次碰到目的地、共同步，和另写的脚本一个一个比", not stepwise, f"{n['逐局']:,} 局，{n['逐对']:,} 对，不同的 {len(stepwise)} 项"),
              ("7. 老地方从那 48 条示教另算，和写死的差不到 0.01 毫米", not far, f"差最多 {most:.4f} 毫米"),
-             ("别的：每个记录自己前后对得上", not bad and not wrong, f"{sum(steps.values()):,} 步，问题 {len(wrong)}")]
-    if bad or wrong or fed or swap or far or not all(ok for _, ok, _ in items):
-        return refuse(items, bad + wrong + fed + swap + far)
-    rows = [r["row"] for r in got]
-    rep = st.report(rows)
-    differ, count = again(rep, extra)
-    items.append(("6、8. 另写的脚本从原始记录重算第 5 节的每一个数，共同步的四件事另数一遍、对调再算一遍", not differ, f"{count} 个数，不同 {len(differ)}"))
-    if differ:
-        return refuse(items, [f"有 {len(differ)} 个数对不上（不列出来：核对没过，不看成败）", *[x.split("：")[0] for x in differ]])
+             ("8. 另写的脚本从原始记录重算第 5 节的每一个数，两局对调再算一遍", not nums, f"{many.get('数', 0):,} 个数，不同 {len(nums)}"),
+             ("别的：每个记录自己前后对得上", not bad and not wrong, f"{sum(steps.values()):,} 步，问题 {len(wrong)}"),
+             ("每一条都核全了，一局不少", not short, f"{len(COUNTS)} 样，少了的 {len(short)}")]
+    if not all(ok for name, ok, _ in items if name != OLD_J):
+        return refuse(items, bad + short + eight + stepwise + nums + wrong + fed + swap + far)
     use = [cost("old", old["steps"]), cost("here", steps["here"]), cost("moved", steps["moved"])]
-    text = ["# 对准（J）", "", "## 核对（设计第 6 节；第 5、9 条是合成检查，见 synth/）", "", *item_table(items), *st.lines(rep, let), "## 开销", "", *hs.table(["批", "回合", "步", "并发", "秒", "MB"], use)]
-    batch.write_new({BASE / "main/report.json": dump({"passed": rep["passed"], "commit": plans["here"]["commit"], "report_commit": batch.head(), "items": plain(items), **rep, "let": let, "rows": rows}), BASE / "main/report.md": "\n".join(text) + "\n"})
+    full = [[text, f"{owed[x]:,}", f"{n[x]:,}"] for x, text in COUNTS.items()]
+    data, now = plans["here"]["commit"], batch.head()
+    text = ["# 对准（J）", "", f"{where}；golden {about}。数据在提交 {data[:7]} 上跑，核对和报表在 {now[:7]} 上。", "", "## 核对（设计第 6 节；第 5、9 条是合成检查，见 synth/）", "", "照原来的 j 那一行单列，不管能不能往下走；别的都要过。", "", *item_table(items), "各核了多少：", "", *hs.table(["", "应核", "核了"], full), *st.lines(rep, notes), "## 开销", "", *hs.table(["批", "回合", "步", "并发", "秒", "MB"], use)]
+    batch.write_new({BASE / "main/report.json": dump({"passed": rep["passed"], "commit": data, "report_commit": now, "where": where, "items": plain(items), "counts": full, **rep, "old_j": j, "notes": notes, "rows": rows}), BASE / "main/report.md": "\n".join(text) + "\n"})
     print("\n".join(text), f"全部的表见 {BASE / 'main/report.md'}", sep="\n")
     return True
 
@@ -356,16 +399,16 @@ def fake(root, scale=None, n_jobs=14, spoil=True):
             fake_batch(pool, "here")
             fake_batch(pool, "moved")
         quiet = said.getvalue()
-        caught = spoils(ok) if spoil else {}
+        caught = spoils(ok) if spoil else {}                        # {弄错了什么: (停下了没有, 哪几条没过)}
         with contextlib.redirect_stdout(said):
             went = ok()
         text = (BASE / "main/report.md").read_text() if went else said.getvalue()[-3000:]
         rep = load_json(BASE / "main/report.json") if went else None
         n = sum(1 for _ in BASE.rglob("*.npz"))
         heads = ("## 第 1 问", "旁证", "## 三条判据", "## 事先说好怎么读", "## 预测", "## 三件事", "## 每条指令每种做法", "## 停的代价", "## 照 E1", "## 没做成的分四样", "## 每次挪手", "## 碰到别的东西", "## 挪不成的编号", "## 开销")
-        out.append((f"假批次从头走完报表（{n:,} 个假记录）", went and all(x in text for x in heads) and len(rep["predictions"]) == 13 and "做成" not in quiet, f"核对、评分、另写的脚本重算 {rep['items'][-1][2]} 都走通；跑批、回归的时候不露成败" if went else text))
+        out.append((f"假批次从头走完报表（{n:,} 个假记录）", went and all(x in text for x in heads) and len(rep["predictions"]) == 13 and {x[0] for x in rep["old_j"]} <= {9} and len(rep["old_j"]) == len(st.eight()) and "做成" not in quiet, f"核对、评分都走通；另写的脚本重算 {rep['items'][NUMBERS][2]}，逐局逐对 {rep['items'][STEPWISE][2]}；原来的 j 没过 {len(rep['old_j'])} 局，应当是 {len(st.eight())}；跑批、回归的时候不露成败" if went else text))
         if spoil:
-            out.append(("假批次里故意弄错一处，核对都停下、不写报表", all(caught.values()), f"{len(caught)} 种，没停下的 {[k for k, v in caught.items() if not v]}：" + "、".join(caught)))
+            out.append(("假批次里故意弄错一处，核对都停下、不写报表", all(v for v, _ in caught.values()), f"{len(caught)} 种，没停下、或者该抓的那一条没抓住的 {[k for k, (v, _) in caught.items() if not v]}。各由哪几条抓住：" + "；".join(f"{k} → {' + '.join(by) or '拒绝往下走' if k != CLEAN else '走完'}" for k, (_, by) in caught.items())))
     finally:
         BASE = keep
         for k, v in const.items():
@@ -373,8 +416,11 @@ def fake(root, scale=None, n_jobs=14, spoil=True):
     return out
 
 
+NUMBERS, STEPWISE, CLEAN = 10, 8, "对照：没有弄错的，照样走完"         # 核对表里第几行
+
+
 def spoils(ok):
-    """→ {弄错了什么: 停下了没有}。每种改完试一遍，再改回来。"""
+    """→ {弄错了什么: (停下了没有, 哪几条没过)}。每种改完试一遍，再改回来。"""
     import contextlib
     import io
     from unittest import mock
@@ -383,15 +429,17 @@ def spoils(ok):
     got, T = {}, {(b, arm(t["layout"], t["way"]), t["instr"], t["episode"]): BASE / b / t["file"] for b in ("here", "moved") for t in load_json(BASE / b / "plan.json")["tasks"]}
     raw = lambda w, k, e: T["here" if w.startswith(HERE) else "moved", w, k, e]
 
-    def attempt(what, paths=(), change=lambda: None, patch=contextlib.nullcontext):
-        was = {p: p.read_bytes() for p in paths}
+    def attempt(what, paths=(), change=lambda: None, patch=contextlib.nullcontext, by=""):
+        """by：该抓住它的那一条，表里那一行的开头。"""
+        was, said = {p: p.read_bytes() for p in paths}, io.StringIO()
         change()
         try:
-            with contextlib.redirect_stdout(io.StringIO()), patch():
+            with contextlib.redirect_stdout(said), patch():
                 went = ok()
         except SystemExit:
             went = False
-        got[what] = not went and not (BASE / "main").exists()
+        rows = [x.split(" | ")[0][2:] for x in said.getvalue().splitlines() if x.startswith("| ") and "| **不通过** |" in x]
+        got[what] = not went and not (BASE / "main").exists() and any(x.startswith(by) for x in rows or [""]), [re.split("[：；、]|，(?:和|正好|两局|一局)", x)[0] for x in rows]
         shutil.rmtree(BASE / "main", ignore_errors=True)            # 没停下的会写出报表：在临时目录里，删掉再试下一种
         for p, b in was.items():
             p.write_bytes(b)
@@ -413,6 +461,7 @@ def spoils(ok):
     nudge = lambda key, *at: lambda r: r[key].__setitem__(at, tiny(r[key][at]))
     a, b, s, g = raw(arm(HERE, ALIGN), 9, 3), raw(arm(GOAL, ALIGN), 9, 3), raw(arm(HERE, "stop"), 7, 3), raw(arm(GOAL, NOW), 9, 3)
     second = lambda r: r["meta"]["moves"][1]
+    here_, text_ = sys.modules[__name__], "6. 逐局逐对"
     attempt("对准以后，停着时的命令", *record(a, lambda r: r["action_cmd"].__setitem__((5, 0), r["action_cmd"][5, 0] + 1e-6)))
     attempt("挪手的时候爪子发了命令", *record(b, lambda r: r["action_cmd"].__setitem__((second(r)["step"] + 3, 6), -1.0)))
     attempt("记下的实际挪了多少", *record(b, lambda r: second(r)["got"].__setitem__(0, second(r)["got"][0] + 1e-6)))
@@ -441,6 +490,7 @@ def spoils(ok):
     attempt("少一个回合", [s], s.unlink)
     lost = raw(arm(THING, NOW), 1, syn.NOWHERE[0])
     attempt("挪不成的，两种做法说的不一样", *record(lost, lambda r: r["meta"]["placed"]["tries"][0].update(why="别的")))
+    attempt("12 个回归里有一个文件变了，存着的结论还说过了", *record(BASE / "old" / ad.tasks("old")[4]["file"], nudge("state_eef_pos", 7, 1)), by="1. ")
     attempt("12 个回归没有过", *rewrite(BASE / "old/report.json", lambda x: x.update(passed=False)))
     attempt("不在同一个提交上", *rewrite(BASE / "old/report.json", lambda x: x.update(commit="别的")))
     attempt("清单少一个", *rewrite(BASE / "moved/plan.json", lambda x: x["tasks"].pop()))
@@ -448,8 +498,44 @@ def spoils(ok):
     for what in ("挪不成的编号算进了分母", "老地方用了测试的起点", "接触只从提起来以后查", "奶酪碰碗找错了列", "量不出来的记成了 0", "拿各自事件的状态当共同步"):
         attempt(what, patch=dict(syn.FAULTS)[what])
     attempt("碰没碰到漏了手臂", patch=lambda: mock.patch.object(st, "ROBOT", ("gripper0",)))
+    # 一局的一个步号、一对的共同步差 1，一对的原因换掉：主程序这边、另写的那边各来一次
+    rows = {(r["instr"], r["episode"]): r for r in (st.row_of(*syn.team(k, e), k, e) for k in (7, 9) for e in range(8))}
+    pairs = [(q, x) for q, r in rows.items() for w, x in r["pairs"].items() if w == arm(GOAL, NOW)]
+    fine, none = next(q for q, x in pairs if x["n"] is not None), next(q for q, x in pairs if x["n"] is None)
+    keys = ("lift", "leave", "second", "held hit", "robot hit")
+    target = next(q for q, r in rows.items() if None not in [r["arms"][arm(HERE, ALIGN)][i] for i in keys])
+    mine = lambda rec, q, w: (rec["meta"]["instr"], rec["meta"]["episode"]) == q and arm(rec["meta"]["layout"], rec["meta"]["way"]) == w
+    other = lambda why: st.NO_OPEN if why != st.NO_OPEN else st.NO_LIFT
+
+    def later(i, real=st.facts):
+        return lambda rec: (lambda x: dict(x, **{i: x[i] + 1}) if mine(rec, target, arm(HERE, ALIGN)) else x)(real(rec))
+
+    def shifted(q, f, real=st.common):
+        def g(new, here, a, b):
+            x = real(new, here, a, b)
+            return (f(x[0]), *x[1:]) if any(mine(r, q, arm(GOAL, NOW)) for r in (new, here)) else x
+        return g
+
+    def told(part, q, w, i, f, real=recount):
+        def g(extra=()):
+            x, y = real(extra)
+            x[part][f"{w} #{q[0]} {q[1]}"][i] = f(x[part][f"{w} #{q[0]} {q[1]}"][i])
+            return x, y
+        return lambda: mock.patch.object(here_, "recount", g)
+    more = lambda v: v + 1
+    for i, (key, name) in enumerate(zip(keys, st.STEP_NAMES["逐局"])):
+        attempt(f"主程序里一局的“{name}”加 1", patch=lambda key=key: mock.patch.object(st, "facts", later(key)), by=text_)
+        attempt(f"重算里一局的“{name}”加 1", patch=told("逐局", target, arm(HERE, ALIGN), i, more), by=text_)
+    attempt("主程序里一对的共同步加 1", patch=lambda: mock.patch.object(st, "common", shifted(fine, more)), by=text_)
+    attempt("主程序里一对用不了的原因换掉", patch=lambda: mock.patch.object(st, "common", shifted(none, other)), by=text_)
+    attempt("重算里一对的共同步加 1", patch=told("逐对", fine, arm(GOAL, NOW), 0, more), by=text_)
+    attempt("重算里一对用不了的原因换掉", patch=told("逐对", none, arm(GOAL, NOW), 0, other), by=text_)
+    attempt("重算里少给一局", patch=lambda: mock.patch.object(here_, "recount", lambda extra=(), real=recount: (lambda x: (x[0]["逐局"].popitem(), x)[1])(real(extra))), by=text_)
+    attempt("有一局的喂入没有核", patch=lambda: mock.patch.object(here_, "feeds_of", lambda rec, say, real=feeds_of: ([], 0) if mine(rec, target, arm(HERE, ALIGN)) else real(rec, say)), by="每一条都核全了")
+    attempt("一组里有一处不过，后面的也要核完", *record(raw(arm(HERE, "stop"), 9, 3), lambda r: (r["state_site_pos"].__setitem__((0, 0, 0), 1.0), r["meta"]["feeds"][2].update(proprio="x"))), by="3. ")
     attempt("对照")
-    got["对照：没有弄错的，照样走完"] = not got.pop("对照")
+    stopped, by = got.pop("对照")
+    got[CLEAN] = not stopped and not by, by
     return got
 
 
@@ -479,12 +565,15 @@ def main():
         parsers[c].add_argument("batch", choices=ad.BATCHES)
     parsers["worker"].add_argument("i", type=int)
     parsers["worker"].add_argument("n", type=int)
+    parsers["verify"].add_argument("--golden", help=f"拿哪个目录的 golden 去比；不给就是 {GOLDEN[1]}")
     a = ap.parse_args()
     os.chdir(ROOT)
     BASE = Path(a.out)
     if a.cmd == "worker":
         return worker(a.batch, a.i, a.n)
-    sys.exit(0 if (run(a.batch, a.jobs) if a.cmd == "run" else {"synth": synth, "verify": verify}[a.cmd]()) else 1)
+    if a.cmd == "verify":
+        sys.exit(0 if verify(golden=partial(golden_in, a.golden) if a.golden else golden_same) else 1)
+    sys.exit(0 if (run(a.batch, a.jobs) if a.cmd == "run" else synth()) else 1)
 
 
 if __name__ == "__main__":

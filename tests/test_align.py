@@ -66,7 +66,37 @@ def test_the_class_gets_no_displacement_and_is_used_nowhere_else():
 
 def test_synthetic_checks():
     res = syn.items()
-    assert len(res) == len(syn.CHECKS) + 1 and not [(n, t) for n, ok, t in res if not ok]
+    assert len(res) == len(syn.CHECKS) + 2 and not [(n, t) for n, ok, t in res if not ok]
+
+
+def test_the_narrow_rule_covers_every_number_and_nothing_more():
+    """j 的补充（2026-12-28）：仿真状态 79 个数每个正好归一样；许差的编号、五样、限度写死；每条该核多少只看清单。"""
+    from collections import Counter
+
+    from cerebel.evaluation import align_stats as st
+    assert sorted(i for a, b in st.COLS.values() for i in range(a, b)) == list(range(79)) and st.BODIES == tuple(syn.OBJECTS)
+    assert (st.SLIP, st.LEANS, st.EPS, st.WIDTH) == ((21, 71, 121, 171), (6, 21), 1e-12, 79) and set(st.FIVE.values()) == {"奶酪朝向", "酒瓶朝向", "手臂手指速度", "奶酪速度", "酒瓶速度"} and (ad.LEAN_MM, ad.LEAN_DEG) == (2.0, 3.0)
+    assert st.eight() == {(9, e, w) for e in (21, 71, 121, 171) for w in ("goal_now", "goal_align")}
+    n = sum((st.owed(k, e, ("thing_now", "thing_align") if (k, e) in ((1, 112), (1, 145)) else ()) for k in ad.INSTR for e in range(ad.MANY)), Counter())
+    assert dict(n) == {"局": 6196, "摆场景": 6196, "挪不成的": 4, "起点 原位": 2400, "起点 同布局": 998, "起点 补充": 2196, "起点 原来的 j": 2196, "碗的 13 个数": 16, "进不了共同步": 16, "随机流": 1600, "重新算的任务步": 1600, "对调": 1000, "逐局": 6196, "逐对": 1000}
+    assert {x for x, _ in syn.HERD if x == 9} and {e for k, e in syn.HERD if k == 9} >= {6, 56, 106, 156, 21, 71, 121, 171} and all(set(R) == set(ad.arms(*q)) for q, R in syn.herd().items())
+
+
+def test_only_verify_takes_another_golden(script, monkeypatch):
+    assert script.GOLDEN == ("runs/refactor_golden/ref", "runs/refactor_golden/gen2_align")
+    used = []
+    monkeypatch.setattr(script, "verify", lambda golden: used.append(golden) or True)
+    monkeypatch.setattr(script, "golden_in", lambda folder: folder)
+    for extra in ([], ["--golden", "别处"]):
+        monkeypatch.setattr(sys, "argv", ["x", "verify", "--out", "y", *extra])
+        with pytest.raises(SystemExit) as e:
+            script.main()
+        assert e.value.code == 0
+    assert used[0] is script.golden_same and used[1]() == "别处"
+    monkeypatch.setattr(sys, "argv", ["x", "run", "here", "--golden", "别处"])
+    with pytest.raises(SystemExit) as e:
+        script.main()
+    assert e.value.code == 2
 
 
 def test_fake_batch_and_deliberate_errors(script, tmp_path):
