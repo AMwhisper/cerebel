@@ -539,7 +539,7 @@ def fake(root, small=False, n_jobs=14, spoil=True):
             n = sum(1 for _ in root.rglob("*.npz"))
             heads = ("## 四条", "## 照第 7 节怎么读", "## 做成：九格三支", "## 做成：每一格自己的差", "## 照 J 的三条线", "## 用了几步", "## 加到了没有", "## 跟着走、合爪时、放手时", "## 用不上的局、没做成的分四样", "## 碰倒别的；目的地自己被推多远", "## 路上碰着什么，和对准配对", "## 酒瓶挪抓单列", "## 预测", "## 开销", "控制器的目标粗查过了线的", "查清是时间差，放过")
             five = went and {w: sum(c[f"five {w}"] for c in went["report"]["follow"].values()) for w in wt.FIVE}
-            fine = same and went and all(x in text for x in heads) and len(went["predictions"]) == 14 and "做成" not in quiet and "没有记" in text and "nan" not in text.lower() and all(five.values()) and len(went["late"]) == 2 and [t for t, good, _ in went["items"] if not good] == [ROUGH]
+            fine = same and went and all(x in text for x in heads) and len(went["predictions"]) == 14 and "做成" not in quiet and "没有记" in text and "nan" not in text.lower() and all(five.values()) and len(went["late"]) == (2 if small else 3) and [t for t, good, _ in went["items"] if not good] == [ROUGH]      # 过线的假记录：正式的规模里，关着的那批也有一局
             out = [(f"假批次从头走完报表（{n:,} 个假记录）", bool(fine), "；".join(f"{a.split('：')[0]}：{c}" for a, _, c in went["items"] if a in (EACH, NUMBERS)) + f"；五类 {five}；粗查过了线的 {len(went['late'])} 局，原来那一条照样报没过，照补充放过；跑批、逐位比的时候不露成败" if went else text)]
             if spoil:
                 out.append(("假批次里故意弄错一处，核对都停下、不写报表", all(v for v, _ in caught.values()), f"{len(caught) - 1} 种，另有一份没有弄错的照样走完；没停下、或者该抓的那一条没抓住的 {[k for k, (v, _) in caught.items() if not v] or 0}。各由哪几条抓住：" + "；".join(f"{k} → {' + '.join(b) or ('走完' if k == CLEAN else '没有')}" for k, (_, b) in caught.items())))
