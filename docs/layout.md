@@ -137,6 +137,10 @@ cerebel/
 │   │   ├── coast.py         # L 的接线：只管“滑、锁”的部件 Coast，套在 Pausable（甲）、K 的 Blur（乙）外面，关着和原来的逐位相同，没有别处用
 │   │   ├── coast_stats.py   # L 的核对（清单从设计原文和旧记录推，滑几步、锁在哪、发什么命令照记录另推）、四条判据、预测、报表（只用 numpy，不导入中间层）
 │   │   ├── coast_synth.py   # L 的合成检查：手有惯性的假世界，跑的时候弄错、记录被改了、数法错了各试一遍：python -m cerebel.evaluation.coast_synth
+│   │   ├── rejoin_design.py # 接回去（M）：各批清单（照 L 的 plan.json），旧记录的封存清单，都是跑批这边用的（设计见 gen2/rejoin.md）；rejoin_ids.json 是登记时写死的 192 个放手、171 个合爪
+│   │   ├── rejoin.py        # M 的接线：L 的 CoastPause 的实验用子类 Rejoin，继续以后第一次采样喂停点那两帧，别的一样不改；关着就是 L 的，逐位相同，没有别处用
+│   │   ├── rejoin_stats.py  # M 的核对（第一口喂的、发的，真的历史，都从记录另推）、两头当最差的区间、三关、预测、报表（只用 numpy，不导入中间层）
+│   │   ├── rejoin_synth.py  # M 的合成检查：停着的时候什么都在慢慢变的假世界，跑的时候弄错、记录被改了、数法错了各试一遍：python -m cerebel.evaluation.rejoin_synth
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
@@ -188,6 +192,8 @@ cerebel/
 │   ├── gen2_blur_recount.py # K：另写的一份重算（报表的数、逐局的步号和想挪多少），不导入 cerebel
 │   ├── gen2_coast.py        # 顺着停（L）：synth / run off、one、two → verify one、all；关着的和旧记录有一个数不同就停，甲没过不跑乙
 │   ├── gen2_coast_recount.py # L：另写的一份重算（报表的数、逐局的步号、走多远、放在哪），不导入 cerebel
+│   ├── gen2_rejoin.py       # 接回去（M）：synth / run off、one → verify；不换第一口的和 L 有一个数不同就停，核对没全过不出表
+│   ├── gen2_rejoin_recount.py # M：另写的一份重算（报表的数、五支逐局放在哪、短多少、为什么用不上），不导入 cerebel
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示

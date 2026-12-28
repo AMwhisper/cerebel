@@ -18,6 +18,7 @@ from cerebel.evaluation import coast_synth as syn
 
 ROOT = Path(__file__).resolve().parents[1]
 MINE = {"src/cerebel/evaluation/coast.py", "src/cerebel/evaluation/coast_design.py", "src/cerebel/evaluation/coast_stats.py", "src/cerebel/evaluation/coast_synth.py", "scripts/gen2_coast.py", "scripts/gen2_coast_recount.py"}
+MORE = {"src/cerebel/evaluation/rejoin.py", "src/cerebel/evaluation/rejoin_stats.py", "src/cerebel/evaluation/rejoin_synth.py", "scripts/gen2_rejoin.py"}      # 接回去（M）的类是它的子类
 
 
 @pytest.fixture
@@ -64,7 +65,7 @@ def test_the_switch_and_who_uses_it():
     co = syn.co
     assert (co.CoastPause.on, co.CoastBlur.on, co.CoastPauseOff.on, co.CoastBlurOff.on) == (True, True, False, False) and co.CoastPauseOff.__bases__ == (co.CoastPause,) and co.CoastBlurOff.__bases__ == (co.CoastBlur,)
     assert issubclass(co.CoastPause, pause.Pausable) and issubclass(co.CoastBlur, co.bl.Blur) and {co.Coast} == set(co.CoastPause.__bases__) & set(co.CoastBlur.__bases__)      # 两边用同一份规矩
-    assert {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if "evaluation.coast" in (t := p.read_text()) or "import coast" in t} <= MINE
+    assert {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if "evaluation.coast" in (t := p.read_text()) or "import coast" in t} <= MINE | MORE
 
 
 def test_synthetic_checks():

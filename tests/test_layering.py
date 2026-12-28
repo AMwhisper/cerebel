@@ -33,6 +33,7 @@
   cerebel.evaluation.pause_design / pause_stats / pause_report  随时停、随时续：只用 numpy 与标准库，离线重算不载入中间层；pause / pause_synth  同 handoff
   cerebel.runtime.pause  停、继续、换、取消那一层：同 cerebel.runtime，也不载入评估；cerebel.evaluation.stopgo_design / stopgo_stats / stopgo_b_design / stopgo_b_stats / entry_design / entry_stats / entry_b_design / entry_b_script / entry_b_stats  只用 numpy 与标准库，比记录不载入中间层；stopgo / stopgo_synth / stopgo_fix_synth / stopgo_b / stopgo_b_synth / entry_flow / entry / entry_synth / entry_rig / entry_b / entry_b_synth / entry_b_quit / feel / feel_replay / feel_synth / align / align_replay / align_synth  同 handoff；feel_design / feel_stats / align_design / align_stats  只用 numpy 与标准库，比记录不载入中间层
   cerebel.evaluation.coast_design / coast_stats  顺着停（L）：只用 numpy 与标准库，离线核对不载入中间层；coast / coast_synth  同 handoff
+  cerebel.evaluation.rejoin_design / rejoin_stats  接回去（M）：只用 numpy 与标准库，离线核对不载入中间层（另拼五样的那个函数要用 torch，叫到才载入）；rejoin / rejoin_synth  同 handoff
   cerebel.evaluation.blur_design / blur_stats  看偏（K）：只用 numpy 与标准库，离线核对不载入中间层；blur / blur_synth  同 handoff
   cerebel.evaluation.adopt_design / adopt_stats  把"放完先抬手"写进流程的核对：只用 numpy 与标准库；pickwait_flow（现在采用的流程配置）/ adopt_synth / edge_synth / refuse_synth  同 handoff
   cerebel.envs.libero.substeps / steplog  子步接触记录器、逐步记录器：不载入 LIBERO、torch、训练数据
@@ -154,6 +155,10 @@ RULES = {
     "cerebel.evaluation.coast_stats": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),
     "cerebel.evaluation.coast": SIM + ("h5py", "rclpy", "cerebel.data"),
     "cerebel.evaluation.coast_synth": SIM + ("h5py", "rclpy", "cerebel.data"),
+    "cerebel.evaluation.rejoin_design": ENV_AND_DATA + ("torch", "scipy", "numpy", "cerebel.runtime", "cerebel.upper"),
+    "cerebel.evaluation.rejoin_stats": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),
+    "cerebel.evaluation.rejoin": SIM + ("h5py", "rclpy", "cerebel.data"),
+    "cerebel.evaluation.rejoin_synth": SIM + ("h5py", "rclpy", "cerebel.data"),
     "cerebel.evaluation.pickwait_flow": SIM + ("h5py", "rclpy", "cerebel.data"),
     "cerebel.evaluation.adopt_design": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),
     "cerebel.evaluation.adopt_stats": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),
