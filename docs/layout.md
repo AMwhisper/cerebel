@@ -133,6 +133,10 @@ cerebel/
 │   │   ├── blur.py          # K 的接线：J 的 Align 的实验用子类 Blur，量偏差、拼给模型都改用看偏的一份，没有别处用
 │   │   ├── blur_stats.py    # K 的核对（清单从设计原文里读，偏多少照公式重新生成，该停在哪、该挪多少照设计另推）、七项判据、手偏的比例、预测、报表（只用 numpy，不导入中间层）
 │   │   ├── blur_synth.py    # K 的合成检查、假记录，跑的时候弄错、记录被改了各试一遍：python -m cerebel.evaluation.blur_synth
+│   │   ├── coast_design.py  # 顺着停（L）：滑、锁的几条线，各批清单（照旧记录的 plan.json），旧记录的封存清单，都是跑批这边用的（设计见 gen2/coast.md）；coast_ids.json 是登记时写死的 735 个、50 个停点
+│   │   ├── coast.py         # L 的接线：只管“滑、锁”的部件 Coast，套在 Pausable（甲）、K 的 Blur（乙）外面，关着和原来的逐位相同，没有别处用
+│   │   ├── coast_stats.py   # L 的核对（清单从设计原文和旧记录推，滑几步、锁在哪、发什么命令照记录另推）、四条判据、预测、报表（只用 numpy，不导入中间层）
+│   │   ├── coast_synth.py   # L 的合成检查：手有惯性的假世界，跑的时候弄错、记录被改了、数法错了各试一遍：python -m cerebel.evaluation.coast_synth
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
@@ -182,6 +186,8 @@ cerebel/
 │   ├── gen2_align_recount.py # J：另写的一份重算（报表的数、逐局的步号、逐对的共同步），不导入 cerebel
 │   ├── gen2_blur.py         # 看偏（K）：synth / run zero、here、moved → verify；偏 0 的和 J 有一个数不同就停，核对没全过不出表
 │   ├── gen2_blur_recount.py # K：另写的一份重算（报表的数、逐局的步号和想挪多少），不导入 cerebel
+│   ├── gen2_coast.py        # 顺着停（L）：synth / run off、one、two → verify one、all；关着的和旧记录有一个数不同就停，甲没过不跑乙
+│   ├── gen2_coast_recount.py # L：另写的一份重算（报表的数、逐局的步号、走多远、放在哪），不导入 cerebel
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示
