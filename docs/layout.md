@@ -124,6 +124,11 @@ cerebel/
 │   │   ├── feel_replay.py   # I：从逐步记录另拼每次该喂的五样，和真喂的逐位比；E 的第一口离线重算
 │   │   ├── feel_stats.py    # I 的核对、数法、判据、预测、报表（只用 numpy，不导入中间层）
 │   │   ├── feel_synth.py    # I 的合成检查、假记录，每条规矩故意弄错一次：python -m cerebel.evaluation.feel_synth
+│   │   ├── align_design.py  # 对准（J）：两个老地方、种子、挪动方向的表（align_table.json）、三种场景 × 三种做法的清单、判据的线（设计见 gen2/align.md）
+│   │   ├── align.py         # J 的接线：Pausable 的实验用子类 Align（停两次、把手平移过去、喂的还是老样子），默认照现在走，没有别处用；摆场景的外壳 Placed；策略外面只记东西的一层壳
+│   │   ├── align_replay.py  # J：从逐步记录另拼每次该喂的五样，和真喂的逐位比；老地方从 48 条示教另算
+│   │   ├── align_stats.py   # J 的核对（停在哪几步、每次挪手的账都照设计从记录另推）、几个 G、数法、判据、预测、报表（只用 numpy，不导入中间层）
+│   │   ├── align_synth.py   # J 的合成检查、假世界、假记录，每条规矩故意弄错一次：python -m cerebel.evaluation.align_synth
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
@@ -169,6 +174,8 @@ cerebel/
 │   ├── gen2_entry_b_recount.py # 新入口 · 乙：另写的一份重算，不导入 cerebel
 │   ├── gen2_feel.py         # 继续时把手感还回去（I）：synth / run old、a → alive → run cde、zero → replay → verify；核对没全过不出表
 │   ├── gen2_feel_recount.py # I：另写的一份重算，不导入 cerebel
+│   ├── gen2_align.py        # 对准（J）：synth / run old、here、moved → verify；核对没全过不出表
+│   ├── gen2_align_recount.py # J：另写的一份重算，不导入 cerebel
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示
