@@ -60,7 +60,8 @@ def test_lists_and_numbers():
 
 def test_the_class_gets_no_displacement_and_is_used_nowhere_else():
     assert list(inspect.signature(syn.al.Align.__init__).parameters) == ["self", "inner", "way", "thing", "goal", "old", "kw"] and inspect.signature(syn.al.Align.__init__).parameters["way"].default == "now"
-    mine = {"src/cerebel/evaluation/align.py", "src/cerebel/evaluation/align_synth.py", "src/cerebel/evaluation/align_design.py", "src/cerebel/evaluation/align_stats.py", "src/cerebel/evaluation/align_replay.py", "scripts/gen2_align.py", "scripts/gen2_align_recount.py"}
+    mine = {"src/cerebel/evaluation/align.py", "src/cerebel/evaluation/align_synth.py", "src/cerebel/evaluation/align_design.py", "src/cerebel/evaluation/align_stats.py", "src/cerebel/evaluation/align_replay.py", "scripts/gen2_align.py", "scripts/gen2_align_recount.py",
+            "src/cerebel/evaluation/blur.py", "src/cerebel/evaluation/blur_design.py", "src/cerebel/evaluation/blur_stats.py", "src/cerebel/evaluation/blur_synth.py", "scripts/gen2_blur.py", "scripts/gen2_blur_recount.py"}      # 看偏（K）的类是它的子类
     assert {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if "evaluation.align" in (t := p.read_text()) or "import align" in t} <= mine
 
 
