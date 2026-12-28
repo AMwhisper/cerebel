@@ -36,11 +36,11 @@ main_ = asyn.main_
 
 
 class Hand(asyn.World):
-    """push：第几步 → 目的地这一步被推多少（米，x、y）。stuck：从第几步起 x 方向走不动。slick：要抓的滑，怎么都拿不起来。"""
+    """push：第几步 → 目的地这一步被推多少（米，x、y）。stuck：从第几步起 x 方向走不动。slick：要抓的滑，怎么都拿不起来。dash：第 20 步以前手往下得特别快。"""
 
-    def __init__(self, k, gain=1.0, stay=0.6, push=None, stuck=None, slick=False, plain=False):
+    def __init__(self, k, gain=1.0, stay=0.6, push=None, stuck=None, slick=False, dash=False, plain=False):
         super().__init__(k, plain=plain)
-        self.gain, self.stay, self.push, self.stuck, self.slick = gain, stay, push, stuck, slick
+        self.gain, self.stay, self.push, self.stuck, self.slick, self.dash = gain, stay, push, stuck, slick, dash
 
     def reset(self, init=None, seed=None, fixtures=None):
         self.brush, self.rub, self.tip, self.flash, self.edge, self.closed = [], [], None, None, False, False
@@ -89,18 +89,23 @@ class Hand(asyn.World):
         return super().touch() + [("robot0_link7", b) for b in [*near(self.brush), *([self.flash] if self.flash else [])]] + [(main_(self.job.thing), b) for b in near(self.rub) if self.lag is not None]
 
 
+def ahead(dash, s):
+    """第 s 步出命令那一刻，真的手比记录里的手（早 2 个小拍）多走了多少：平常半毫米；手下得特别快的那一步超过 2 毫米。"""
+    return np.array([5e-4, -5e-4, -2.324e-3 if dash and s == 20 else 0.0])
+
+
 class Log(asyn.Log):
-    """控制器收到的目标照真的来：出命令那时手的位置 + 0.05 × 命令（限在顶满以内），取手的位置早一小拍，差半毫米。"""
+    """控制器收到的目标照真的来：出命令那一刻真的手 + 0.05 × 命令（限在顶满以内）。"""
 
     def after(self, state, pred):
         super().after(state, pred)
-        self.rows["goal_pos"][-1] = self.rows["state_eef_pos"][-2] + 0.05 * np.clip(self.rows["action_cmd"][-1][:3], -1, 1) + [5e-4, -5e-4, 0]
+        self.rows["goal_pos"][-1] = self.rows["state_eef_pos"][-2] + ahead(getattr(self.scene, "dash", False), len(self.rows["goal_pos"])) + 0.05 * np.clip(self.rows["action_cmd"][-1][:3], -1, 1)
 
 
 def hand(k, e):
     """同一个编号，哪几支都用同一个世界：总量差 15%、快慢差一倍的都有；目的地有时被推开。"""
     push = (lambda t: (0.003 * (5 <= t < 15), 0.0)) if e % 5 == 2 else (lambda t: (0.0, 0.001 * (18 <= t < 40))) if e % 5 == 4 else None
-    return Hand(k, gain=(1.0, 0.85, 1.15)[e % 3], stay=(0.6, 0.3, 0.8, 0.6)[e % 4], push=push, slick=e % 10 == 8)
+    return Hand(k, gain=(1.0, 0.85, 1.15)[e % 3], stay=(0.6, 0.3, 0.8, 0.6)[e % 4], push=push, slick=e % 10 == 8, dash=(k, e) == (9, 4))
 
 
 class Hasty(asyn.Route):
@@ -150,6 +155,16 @@ def play(t, new=True, how=wk, world=None, policy=None):
     return dict(rec, meta=json.loads(str(rec["meta"])))
 
 
+def back(t, rec):
+    """假的回放：同一个世界再走一遍，走到粗查过线的那一步做完；每个小拍手在哪，照“记录里的手早 2 个小拍、控制器取最新的”摆，中间的随便填。"""
+    n, again = max(s for s, *_ in wt.over_line(rec)), play(t)
+    P, dash = again["state_eef_pos"], hand(t["instr"], t["episode"]).dash
+    at, spot = [v for s in range(n) for v in (25 * s, 25 * s + 23)] + [25 * n], [v for s in range(n) for v in (P[s] + ahead(dash, s + 1), P[s + 1])] + [P[n]]
+    path = np.stack([np.interp(np.arange(25 * n + 1), at, np.array(spot)[:, i]) for i in range(3)], 1)
+    path[at] = spot
+    return {**{k: again[k][:n + 1].copy() for k in wt.BACK}, "cmd": again["action_cmd"][:n].copy(), "goal": again["goal_pos"][:n].copy(), "hand": path}
+
+
 @cache
 def old(layout, way, k, e):
     """J 的旧记录，或者这次补的对准：都是 J 的接线。"""
@@ -166,7 +181,7 @@ def partners(x):
 
 
 def audit(x, rec, **more):
-    """一局照正式的核法核 → ({抓住的是哪几条}, 问题, 核了多少, 重算的账)。more：换掉哪个对照。"""
+    """一局照正式的核法核 → ({抓住的是哪几条}, 问题, 核了多少, 重算的账)。more：换掉哪个对照。粗查过了线的，回放三样都满足就不算（补充）。"""
     if rec["meta"].get("nowhere"):
         bad = wt.nowhere(rec, x, old(x["layout"], ALIGN, x["instr"], x["episode"]), asyn.table())
         return {r for r, _ in bad}, bad, Counter({"摆不成": 1}), None
@@ -175,9 +190,12 @@ def audit(x, rec, **more):
     if not any(r == "长度" for r, _ in bad):
         d, many = wt.fed_check(rec, got["x"], asyn.VEC[ps.TEXTS[x["instr"]]], None, Config())
         bad, n = bad + d, n + Counter({"采样": many})
+    if any(r == ROUGH for r, _ in bad) and "now" not in more and not wt.timing(rec, back(task_of(x), rec))[0]:
+        bad, n = [z for z in bad if z[0] != ROUGH], n + Counter({"回放": 1})
     return {r for r, _ in bad}, bad, n, got["x"]
 
 
+ROUGH = "控制器的目标粗查"
 line = lambda batch, a, w, k, e: wt.one(batch, a, w, k, e)
 walk_of = lambda a, k, e: line(wt.WALK, a, WALK, k, e)
 task_of = lambda x: ad.task(x["layout"], x["way"], x["instr"], x["episode"])
@@ -196,7 +214,7 @@ def clean(job):
         rec = play(task_of(x))
         _, d, n, y = audit(x, rec)
         bad += [f"{x['path']}：{d[:2]}"] if d else []
-        went["摆不成"] += n["摆不成"]
+        went.update({"摆不成": n["摆不成"], "粗查过了线、回放放过": n["回放"]})
         if x["way"] == WALK and y is not None:
             z = wt.arm(rec, st.facts(rec), y)
             went.update({"换过": y["changed"] is not None, "没换过": y["changed"] is None, "永久不加": y["over_at"] is not None, "顶满被截掉": bool(y["cut"].any()), "换的那一刻正好采样": bool(y["changed"] and y["changed"] % 8 == 0), "换的时候 S 还没到": bool(y["changed"]) and z["S1"] is None, "没加完就张爪": bool(y["over_at"]) and z["B2"] is None, "目的地被推过": len(y["D2"]) > 1 and bool(np.abs(y["D2"][1] - y["D2"][0]).max() > 0.002),
@@ -288,7 +306,7 @@ def edges(_=None):
         ok(over is None or not a[over - 1:].any() and (sent[over - 1:] == raw[over - 1:]).all() and (S[-1] != S[over - 1]).any(), f"{what}：张爪以后还在加，或者 S 没有接着走完")
         x = dict(line(wt.WALK, GOAL, WALK, 9, 1))
         rules, d, *_ = audit(x, r, now=script_now(what), starts=[r])
-        ok(rules == ({BIG, SENT} if "超过" in what else set()), f"{what}：{d[:2]}")      # 超过顶满的那几步，控制器自己又限了一遍，目标粗查也会报
+        ok(rules == ({BIG, ROUGH} if "超过" in what else set()), f"{what}：{d[:2]}")      # 超过顶满的那几步，控制器自己又限了一遍，目标粗查也会报
     r = script("没加完就张爪")
     ok(np.hypot(*(np.array(r["meta"]["walk"]["D2"][1]) - r["walk_B"][-1])) > 0.005, "没加完就张爪：应当还欠着")
     r = script("没加完就张爪", away=(0.04, -0.03))
@@ -450,6 +468,40 @@ def by_hand(_=None):
     return bad
 
 
+def timing_by_hand(_=None):
+    """粗查过了线的，回放三样都满足才放过：一样一样单独弄坏，都放不过。"""
+    bad = []
+    ok = lambda cond, what: None if cond else bad.append(what)
+    rec = play(task_of(walk_of(GOAL, 9, 4)))
+    if [(s, j, round(d, 9)) for s, j, d in wt.over_line(rec)] != [(20, 2, -2.324)]:
+        return ["过线的应当只有第 20 步"]
+    good = back(task_of(walk_of(GOAL, 9, 4)), rec)
+    ok(len(good["goal"]) == 20 and good["hand"].shape == (501, 3), "回放正好到那一步做完")
+    d, told = wt.timing(rec, good)
+    ok(d == [] and [(s, a, round(v, 6), round(m, 6), z) for s, a, v, m, z in told] == [(20, "z（竖直）", -2.324, -2.324, bool(rec["walk_a"][19].any()))], "三样都满足；差就是手最后 2 个小拍走的路")
+    change = lambda key, at, by: dict(good, **{key: (lambda v: (v.__setitem__(at, by(v[at])), v)[1])(good[key].copy())})
+    up = lambda v: np.nextafter(v, 9)
+    kinds = lambda r, b: [x[0] for x in wt.timing(r, b)[0]]
+    for i, key in enumerate(wt.BACK):
+        at = (7, 1, 0) if good[key].ndim == 3 else (7, 0)
+        ok(kinds(rec, change(key, at, up)) == (["a"]), f"回放的 {key} 差末位")
+    ok(kinds(rec, change("cmd", (3, 6), lambda v: v + 0.5)) == ["a"], "回放的命令不同")
+    aside = lambda v: v + 0.003
+    off = dict(rec, goal_pos=change("goal", (11, 0), aside)["goal"].copy() if len(rec["goal_pos"]) == 20 else np.concatenate([change("goal", (11, 0), aside)["goal"], rec["goal_pos"][20:]]))
+    ok([(s, j) for s, j, _ in wt.over_line(off)] == [(12, 0), (20, 2)] and kinds(off, change("goal", (11, 0), aside)) == ["b"], "目标真的偏了 3 毫米，不是时间差")
+    ok(kinds(rec, change("hand", (25 * 12, 1), lambda v: v + 2e-12)) == ["b"] and kinds(rec, change("hand", (25 * 12, 1), lambda v: v + 1e-13)) == [], "目标和那一刻的手，差要不到 1e-9 毫米")
+    ok(kinds(rec, change("hand", (25 * 7 - 2, 0), up)) == ["c"], "记录里的手，不是那时的手")
+    one_ = good["hand"].copy()
+    one_[25 * np.arange(1, 21) - 1], one_[25 * np.arange(1, 21) - 2] = good["hand"][25 * np.arange(1, 21) - 2], good["hand"][25 * np.arange(1, 21) - 3] + 1e-5
+    ok(kinds(rec, dict(good, hand=one_)) == ["c"], "记录里的手只早 1 个小拍")
+    ok(all(len(x) == 1 and "没有正好" in x[0] for x in (wt.timing(rec, {**good, "goal": good["goal"][:-1]})[0], wt.timing(rec, {**good, "hand": good["hand"][:-1]})[0], wt.timing(rec, {k: v for k, v in good.items() if k != "state_obj_quat"})[0])), "回放短了、缺了一样")
+    calm = play(task_of(walk_of(GOAL, 9, 3)))
+    ok(wt.over_line(calm) == [] and "没有正好" in wt.timing(calm, good)[0][0], "没有过线的，回放放不过什么")
+    edge = {"goal_pos": np.array([[0.002, 0, 0], [np.nextafter(0.002, 0), 0, 0]]), "state_eef_pos": np.zeros((3, 3)), "action_cmd": np.zeros((2, 7))}
+    ok(wt.over_line(edge) == [(1, 0, 2.0)], "正好 2 毫米算过线")
+    return bad
+
+
 BASE_ARM = {"success": True, "at": 60, "close": 20, "lift": 30, "leave": 60, "five": wt.FIVE[4], "kind": None, "fell": False, "reach": 5.0, "gap": 6.0, "bump": False, "ever": False, "pushed": None, "one": [], "two": [], "held": [], "empty": False, "narrow": False}
 BASE_WALK = {"changed": 30, "over": 60, "B1": 10, "S1": 14, "B2": 9, "S2": 12, "short close": 0.1, "short open": 0.2, "adding": 20, "full": 10, "cut": 2}
 
@@ -529,7 +581,7 @@ def whole_report(_=None):
 
 def counting(_=None):
     """数法的手算例子：一支一份，整张报表。"""
-    bad = by_hand()
+    bad = by_hand() + timing_by_hand()
     with mock.patch.object(wt, "DRAWS", 200):                       # 整张报表的例子不靠重抽多少次，少抽一点
         return bad + whole_report()
 
@@ -622,7 +674,7 @@ def data_faults():
             r["walk_raw"][at] = how(r["walk_raw"][at])
         return f
     return (*((f"第 6 步的 {c} 差末位", a, cell(f"walk_{c}", (5, 1)), LEDGER) for c in ("u", "a", "B", "w", "S")), ("策略原来的差末位", a, cell("walk_raw", (5, 0)), LEDGER), ("模型那一口差末位", a, cell("walk_chunk", (1, 2, 3)), LEDGER), ("策略原来的换成 float64", a, lambda r: r.update(walk_raw=r["walk_raw"].astype(np.float64)), LEDGER), ("永久不加差一步", a, lambda r: r["walk_over"].__setitem__(np.flatnonzero(r["walk_over"])[0], False), LEDGER),
-            ("门口抄的差末位", a, cell("walk_sent", (5, 0)), SENT), ("记下来的命令，转动差末位", a, cell("action_cmd", (5, 4)), SENT), ("控制器的目标差 2 毫米", a, cell("goal_pos", (5, 0), lambda v: v + 0.004), SENT), ("记的第几步换", a, meta(lambda m: m["walk"].update(changed=m["walk"]["changed"] + 1)), WHEN), ("记的第几步起不加", a, meta(lambda m: m["walk"].update(over=m["walk"]["over"] + 1)), WHEN), ("记的 D2 差末位", a, meta(lambda m: m["walk"]["D2"][1].__setitem__(0, float(tiny(m["walk"]["D2"][1][0])))), WHEN), ("记的开关", a, meta(lambda m: m["walk"].update(on=False)), WHEN),
+            ("门口抄的差末位", a, cell("walk_sent", (5, 0)), SENT), ("记下来的命令，转动差末位", a, cell("action_cmd", (5, 4)), SENT), ("控制器的目标差 3 毫米", a, cell("goal_pos", (5, 0), lambda v: v + 0.003), ROUGH), ("粗查过了线的那一局，别处的目标又偏了 3 毫米", walk_of(GOAL, 9, 4), cell("goal_pos", (9, 1), lambda v: v + 0.003), ROUGH), ("粗查过了线的那一局，门口抄的差末位", walk_of(GOAL, 9, 4), cell("walk_sent", (5, 0)), SENT), ("记的第几步换", a, meta(lambda m: m["walk"].update(changed=m["walk"]["changed"] + 1)), WHEN), ("记的第几步起不加", a, meta(lambda m: m["walk"].update(over=m["walk"]["over"] + 1)), WHEN), ("记的 D2 差末位", a, meta(lambda m: m["walk"]["D2"][1].__setitem__(0, float(tiny(m["walk"]["D2"][1][0])))), WHEN), ("记的开关", a, meta(lambda m: m["walk"].update(on=False)), WHEN),
             ("策略原来的有一步超过 1", a, both((-1, 0), lambda v: np.float32(1.01)), BIG), ("对准那支，策略给的有一步超过 1", again, lambda r: r["action_policy"].__setitem__((-1, 0), 1.01), BIG), ("喂的手差末位", a, cell("fed_hand", (2, 1, 0)), FEED), ("喂的标记点差末位", a, cell("fed_sites", (2, 0, 4, 1)), FEED), ("喂的摘要，朝向", a, meta(lambda m: m["feeds"][3].update(objects="x")), FEED), ("关着的，喂的设施", off, meta(lambda m: m["feeds"][1].update(fixture="x")), FEED), ("对准的，喂的东西", more, cell("fed_things", (3, 1, 2, 0)), FEED),
             ("采样以前的真历史", a, meta(lambda m: m["samples"][2].update(hist="x")), REAL), ("喂的时候的真历史", again, meta(lambda m: m["feeds"][2].update(hist="x")), REAL), ("叫模型以前的当前状态", a, meta(lambda m: m["calls"][2].update(now="x")), REAL), ("叫模型以后的真历史", off, meta(lambda m: m["calls"][-1].update({"hist after": "x"})), REAL),
             ("最后一次采样的随机流", a, meta(lambda m: m["samples"][-1].update(noise="x")), BESIDE), ("新补的对准，后面一次采样的随机流", more, meta(lambda m: m["samples"][-2].update(noise="x")), "随机流"), ("第一次采样，手那一项", a, meta(lambda m: m["feeds"][0].update(proprio="x")), BESIDE), ("采样在第几个任务步", a, meta(lambda m: m["samples"][1].update(task=10)), BESIDE),
@@ -665,7 +717,12 @@ def _pooled(real):
     return f
 
 
-COUNT_FAULTS = (("第一段多看了合爪那一步", sub("arm_hits", lambda real: lambda rec, a, b: real(rec, a, b + 1))), ("第二段从拿起来那一步就看", sub("arm_hits", lambda real: lambda rec, a, b: real(rec, a - 1 if a else a, b))), ("第二段少看了一步", sub("arm_hits", lambda real: lambda rec, a, b: real(rec, a, b - 1 if a else b))), ("手里的，从拿起来那一步就看", sub("held_hits", lambda real: lambda rec, a, b: real(rec, a - 15, b))), ("停着的步没有算进接触", sub("arm_hits", kept)),
+def _two_of(skip):
+    """三样只看两样：第 skip 样没满足，也当成满足。"""
+    return sub("timing", lambda real: lambda rec, back: (lambda bad, told: ([x for x in bad if not x.startswith(skip)], told))(*real(rec, back)))
+
+
+COUNT_FAULTS = (("2 个小拍当成 1 个", lambda: mock.patch.object(wt, "LATE", 1)), *((f"回放三样只看两样，漏了 {x}", _two_of(x)) for x in "abc"), ("目标和手差 1 毫米也算对上", lambda: mock.patch.object(wt, "EXACT", 1e-3)), ("2 毫米的线放宽了", lambda: mock.patch.object(wt, "COARSE", 0.0025)), ("第一段多看了合爪那一步", sub("arm_hits", lambda real: lambda rec, a, b: real(rec, a, b + 1))), ("第二段从拿起来那一步就看", sub("arm_hits", lambda real: lambda rec, a, b: real(rec, a - 1 if a else a, b))), ("第二段少看了一步", sub("arm_hits", lambda real: lambda rec, a, b: real(rec, a, b - 1 if a else b))), ("手里的，从拿起来那一步就看", sub("held_hits", lambda real: lambda rec, a, b: real(rec, a - 15, b))), ("停着的步没有算进接触", sub("arm_hits", kept)),
                 ("第四条数了要抓的、目的地", sub("knocked", lambda real: lambda rec: real(dict(rec, meta=dict(rec["meta"], instr=7 if rec["meta"]["instr"] != 7 else 9))))), ("碰过又回到原位的，当成没碰过", sub("knocked", lambda real: lambda rec: (real(rec)[0],) * 2)), ("没有记的写成了 0", lambda: mock.patch.dict(wt.BY_HELD, {2: wt.BY_HELD[9], 7: wt.BY_HELD[9]})),
                 ("没合、没拿起、没张重着数", sub("arm", lambda real: lambda rec, f, x=None: (lambda y: dict(y, five=wt.FIVE[2]) if y["leave"] is None and y["close"] else y)(real(rec, f, x)))), ("摆不成的编号进了分母", sub("pairs", lambda real: lambda rows, k, a, b, key="success", most=None, least=0: [(r["start"], int((r["arms"].get(a) or {}).get(key, 0)), int((r["arms"].get(b) or {}).get(key, 0))) for r in rows if r["instr"] == k and r["episode"] < (most or 10 ** 9) and a in r["arms"] and b in r["arms"]])),
                 ("某一格的分母用了 200", sub("pairs", lambda real: lambda rows, k, a, b, key="success", most=None, least=0: real(rows, k, a, b, key, 200))), ("碰线当成过", sub("passes", lambda real: lambda c, i: c["lo"] is not None and (c["hi"] <= wt.LINE[i] if i == "四" else c["lo"] >= wt.LINE[i]))), ("第四条看了下界", sub("passes", lambda real: lambda c, i: c["lo"] is not None and (c["lo"] < wt.LINE[i] if i == "四" else c["lo"] > wt.LINE[i]))), ("第一条的线拿成了第三条的", lambda: mock.patch.dict(wt.LINE, {"一": -3})),
@@ -720,7 +777,7 @@ def known(groups):
     return {"碰倒": {c: (v[0], v[1]) for c, v in bump.items()}, "碰倒合起来": tuple(sum(v[i] for v in bump.values()) for i in range(3)), "酒瓶": tuple(wine), "第二段是空的": empty, "原位·现在五类": tuple(five), "#7 第二段碰着碗": tuple(seven), "开度不够": tuple(sorted(shy))}
 
 
-SINGLE = (("两个偏差都是 0", zeros), ("手的脾气差一点", reach), ("边上的情形", edges), ("目的地被推着走", pushed), ("手被挡住", blocked), ("数法", counting))
+SINGLE = (("两个偏差都是 0", zeros), ("手的脾气差一点", reach), ("边上的情形", edges), ("目的地被推着走", pushed), ("手被挡住", blocked), ("粗查过了线的，回放", timing_by_hand), ("数法", counting))
 
 
 def do(job):
@@ -739,7 +796,7 @@ def items(jobs=None):
         by.setdefault(kind, []).append(y)
     out = []
     bad, went = [y for x, _ in by["clean"] for y in x], sum((c for _, c in by["clean"]), Counter())
-    need = ("换过", "没换过", "永久不加", "顶满被截掉", "换的那一刻正好采样", "没加完就张爪", "目的地被推过", "换过方向", "摆不成", "做成", "没做成", "碰倒又回来", "两段都碰着", "手里的碰着", "关着整局相同", "对准停过")
+    need = ("换过", "没换过", "永久不加", "顶满被截掉", "换的那一刻正好采样", "没加完就张爪", "目的地被推过", "换过方向", "摆不成", "做成", "没做成", "碰倒又回来", "两段都碰着", "手里的碰着", "关着整局相同", "对准停过", "粗查过了线、回放放过")
     out.append(("开着、关着、对准各跑一遍，照正式的核法核", not bad and all(went[x] for x in need), f"{len(IDS)} 个编号；有问题的 {len(bad)} 个 {bad[:3] or ''}。走到过的：" + "，".join(f"{x} {went[x]}" for x in need)))
     out += [(name, not y, f"{f.__doc__.strip()}有问题的 {len(y)} 个 {y[:3] or ''}") for (name, f), y in zip(SINGLE, by["single"])]
     told = lambda v: " + ".join(sorted(v)) or "没有"

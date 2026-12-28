@@ -31,6 +31,7 @@ HALF = 200                                                          # J 挪了�
 RATE, STAY, GONE = 0.27, 0.6, 0.4                                   # 多发 1 米手最后多走几米；每步留着几成没走，走掉几成
 ONE, TOP_UP, LITTLE = RATE * 0.05, 0.4, 1e-9                        # 命令 1 是几米；每步最多多发多少；还欠不到几米就不加了
 CLOSE_ENOUGH, FAR, TIGHT, COARSE = 0.001, 5.0, 1e-12, 0.002         # S 到了：米；预测 5 的线：毫米；B = S + 1.5 w 的容差；控制器的目标粗查：米
+SUB, LATE, EXACT = 25, 2, 1e-12                                     # 补充（2026-12-28，数据跑完、看成败以前加的）：一步几个小拍；记录里的手早几个小拍；目标和手差不到几米（1e-9 毫米）
 SEED_DRAW, DRAWS = 20270702, 10_000
 LINE = {"一": -5, "二": -5, "三": -3, "四": 2}                       # 四条的线，百分点
 SIDE = -15.0                                                        # 酒瓶：往 −y 挪几毫米以上单列
@@ -97,7 +98,7 @@ def by_id(lines):
 # ======================================================================
 # 核对：每条问题 = (哪一条, 说明)，说明里不带数值
 # ======================================================================
-RULES = ("长度", "整局逐位相同", "起点", "摆场景", "命令和账", "送进环境的", "什么时候换、什么时候不加", "策略原来的超过 ±1", "喂的五样", "真的历史、当前状态", "和现在比三样", "随机流", "停", "采样", "非有限数", "自己前后")
+RULES = ("长度", "整局逐位相同", "起点", "摆场景", "命令和账", "送进环境的", "控制器的目标粗查", "什么时候换、什么时候不加", "策略原来的超过 ±1", "喂的五样", "真的历史、当前状态", "和现在比三样", "随机流", "停", "采样", "非有限数", "自己前后")
 
 
 def replay(rec, on):
@@ -150,11 +151,39 @@ def ledger(rec, x, on):
     say("送进环境的", "门口抄的和记下来的命令", same(rec["walk_sent"], rec["action_cmd"]))
     say("送进环境的", "x、y 以外的五维动过", same(rec["action_cmd"][:, 2:], raw[:, 2:].astype(np.float64)))
     say("送进环境的", "超过顶满", not on or bool((np.abs(rec["walk_sent"][:, :2][x["adding"]]) <= 1).all()))
-    say("送进环境的", "控制器收到的目标差得多", bool(np.abs(rec["goal_pos"] - rec["state_eef_pos"][:-1] - 0.05 * rec["action_cmd"][:, :3]).max(initial=0) < COARSE))
+    say("控制器的目标粗查", "控制器收到的目标差得多", not over_line(rec))
     told = m["walk"]
     say("什么时候换、什么时候不加", "开关、第几步", (told["on"], told["changed"], told["over"]) == (on, x["changed"], x["over_at"]))
     say("什么时候换、什么时候不加", "两个偏差", told["D1"] == x["D1"].tolist() and told["D2"] == [v.tolist() for v in x["D2"]])
     return bad
+
+
+def over_line(rec):
+    """控制器收到的目标粗查：目标 − 出命令时记录里的手，和 0.05 × 实发的前三维，差到了 2 毫米的 → [(第几步, 第几轴, 差几毫米)]。"""
+    d = rec["goal_pos"] - rec["state_eef_pos"][:-1] - 0.05 * rec["action_cmd"][:, :3]
+    return [(int(i) + 1, int(j), 1000 * float(d[i, j])) for i, j in zip(*np.nonzero(~(np.abs(d) < COARSE)))]
+
+
+BACK = tuple(f"state_{k}" for k in ("obj_pos", "obj_quat", "site_pos", "fixture_qpos", "eef_pos", "eef_quat", "gripper_qpos"))      # 回放要和记录逐位相同的状态
+AXES = ("x", "y", "z（竖直）")
+
+
+def timing(rec, back):
+    """粗查过了线的一局，照记录的命令回放到过线那一步做完（back：{state_*，cmd 发的命令，goal 每一步控制器的目标，hand 每个小拍以前手真的在哪，最后再加做完那一刻的}）。
+    三样都满足才是时间差 → (没满足的 [说明], 要列出来的 [(第几步, 哪一轴, 差几毫米, 手最后 LATE 个小拍走了几毫米, 那一步有没有多发)])。一样不满足，后面的照样看。"""
+    far, bad, hand, same = over_line(rec), [], back["hand"], hs.same
+    n = max((s for s, *_ in far), default=0)
+    if not far or len(back["goal"]) != n or hand.shape != (SUB * n + 1, 3) or any(len(back.get(k, ())) != n + 1 for k in BACK):
+        return ["回放没有正好到过线那一步做完，或者缺了哪一样"], []
+    if not (all(same(back[k], rec[k][:n + 1]) for k in BACK) and same(back["cmd"], rec["action_cmd"][:n]) and same(back["goal"], rec["goal_pos"][:n])):
+        bad.append("a. 回放的状态、命令、目标，和记录不是逐位相同")
+    at = SUB * np.arange(n)                                         # 每一步出命令那一刻
+    if not (np.abs(back["goal"] - 0.05 * back["cmd"][:, :3] - hand[at]) < EXACT).all():
+        bad.append("b. 控制器的目标 − 0.05 × 命令，和那一刻真的手对不上")
+    if not same(rec["state_eef_pos"][1: n + 1], hand[at + SUB - LATE]):
+        bad.append(f"c. 记录里的手，不是那一步结束以前 {LATE} 个小拍的手")
+    more = lambda s: bool(rec["walk_a"][s - 1].any())
+    return bad, [(s, AXES[j], d, None if s == 1 else 1000 * float(hand[SUB * (s - 1), j] - hand[SUB * (s - 1) - LATE, j]), more(s)) for s, j, d in far]
 
 
 def feeds(rec, x, vec, names, cfg):
@@ -220,7 +249,7 @@ def same_start(a, b):
     return [("起点", k) for k in st.same_start(a, b)] + ([] if a["meta"]["placed"] == b["meta"]["placed"] else [("起点", "摆的经过")])
 
 
-COUNTS = {"整局": "整局逐位相同（局）", "起点": "起点，和同编号同场景的对准比；原位的再和现在比（对）", "摆场景": "摆场景，方向照公式另算的表（局）", "摆不成": "摆不成的说明（份）", "账": "命令和账，逐列重算（局）", "步": "命令和账（步）", "超过": "策略原来的有没有超过 ±1（局）", "采样": "喂的五样，从真的状态另拼（次采样）", "历史": "真的历史（次采样）", "叫": "叫模型以前、以后，真的历史和当前状态（次采样）",
+COUNTS = {"整局": "整局逐位相同（局）", "起点": "起点，和同编号同场景的对准比；原位的再和现在比（对）", "摆场景": "摆场景，方向照公式另算的表（局）", "摆不成": "摆不成的说明（份）", "账": "命令和账，逐列重算（局）", "步": "命令和账（步）", "粗查": "控制器收到的目标粗查（局）", "回放": "粗查过了线的，照记录的命令回放（局）", "超过": "策略原来的有没有超过 ±1（局）", "采样": "喂的五样，从真的状态另拼（次采样）", "历史": "真的历史（次采样）", "叫": "叫模型以前、以后，真的历史和当前状态（次采样）",
           "三样": "和原位·现在比三样（局）", "三样 次": "和原位·现在比三样（次采样）", "没停": "没有一步是停着的，自己前后对得上（局）", "对准": "对准的停、每次挪手的账、采样照 J 另推（局）", "随机流": "对准的随机流，和原位·现在同一次采样比（局）", "挪手": "对准每次挪手的账（次）", "坏数": "非有限数（局）", "旧": "旧记录是不是该配的那一局（局）", "逐局": "另写的脚本，逐局比（局）"}
 
 
@@ -234,7 +263,7 @@ def check(rec, x, partner, table):
     y = replay(rec, on) if mine else None
     if mine:
         bad += ledger(rec, y, on)
-        n.update({"账": 1, "步": T})
+        n.update({"账": 1, "步": T, "粗查": 1})
     if partner.get("old") is not None:
         bad += whole(rec, partner["old"], mine)
         n["整局"] += 1

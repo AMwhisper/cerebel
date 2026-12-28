@@ -44,7 +44,7 @@ def test_numbers():
     assert (wd.GAIN, wd.KEEP, wd.GET, wd.PUSH, wd.DONE, wd.UNIT, wd.REACH) == (0.27, 0.6, 0.4, 0.4, 1e-9, 0.27 * 0.05, 0.05)
     assert (wt.RATE, wt.STAY, wt.GONE, wt.TOP_UP, wt.LITTLE, wt.ONE) == (wd.GAIN, wd.KEEP, wd.GET, wd.PUSH, wd.DONE, wd.UNIT)      # 两边各写各的，数一样
     assert wt.LINE == {"一": -5, "二": -5, "三": -3, "四": 2} and (wt.SEED_DRAW, wt.DRAWS, ad.STARTS, wt.INSTR) == (20270702, 10_000, 50, (1, 2, 7, 9)) and wt.picks().shape == (10_000, 4, 50)
-    assert (wt.HALF, wt.CLOSE_ENOUGH, wt.FAR, wt.TIGHT, wt.COARSE, wt.SIDE) == (200, 0.001, 5.0, 1e-12, 0.002, -15.0) and (ad.LIFT, ad.GRIP_MIN, ad.BUMP_MM, ad.BUMP_DEG) == (0.03, 0.002, 20.0, 30.0) and wt.SCALE == {}
+    assert (wt.HALF, wt.CLOSE_ENOUGH, wt.FAR, wt.TIGHT, wt.COARSE, wt.SIDE) == (200, 0.001, 5.0, 1e-12, 0.002, -15.0) and (ad.LIFT, ad.GRIP_MIN, ad.BUMP_MM, ad.BUMP_DEG) == (0.03, 0.002, 20.0, 30.0) and wt.SCALE == {} and (wt.SUB, wt.LATE, wt.EXACT) == (25, 2, 1e-12)      # 最后三个是 2026-12-28 的补充：2 毫米的线（COARSE）没有动
     assert wt.KNOWN["碰倒"] == {"here #1": (11, 27), "here #2": (0, 0), "here #7": (24, 24), "here #9": (12, 22), "thing #1": (17, 23), "thing #2": (1, 8), "thing #7": (14, 20), "goal #7": (12, 13), "goal #9": (4, 11)}
     assert (wt.KNOWN["碰倒合起来"], wt.KNOWN["酒瓶"], wt.KNOWN["第二段是空的"], wt.KNOWN["原位·现在五类"], wt.KNOWN["#7 第二段碰着碗"]) == ((95, 148, 53), (200, 62, 38), 3, (0, 3, 77, 60, 1460), (333, 84))
 
@@ -88,7 +88,7 @@ def test_refuses_another_hand():
 
 def test_synthetic_checks():
     res = syn.items()
-    assert len(res) == 10 and not [(n, t) for n, ok, t in res if not ok]
+    assert len(res) == 11 and not [(n, t) for n, ok, t in res if not ok]
 
 
 def test_fake_batch_and_deliberate_errors(script, tmp_path):
@@ -133,6 +133,28 @@ def test_refuses_out_of_order(script, tmp_path, monkeypatch):
     monkeypatch.setattr(script, "golden_same", lambda: (False, ""))
     with pytest.raises(SystemExit, match="golden"):
         script.run("walk", 1)
+
+
+def test_the_supplement_changes_only_the_checkers(script, monkeypatch, tmp_path):
+    """补充以后只许核对用的几个文件变；gen2_walk.py 里 run、worker 变了一个字也要说出来。核对、回放看重做的合成检查，不看旧的。"""
+    now = (ROOT / "scripts/gen2_walk.py").read_text()
+    names, was = [], [now]
+    monkeypatch.setattr(script.batch, "git", lambda what, *a: "\n".join(names) if what == "diff" else was[0] if a[0].startswith("旧") else now)
+    names[:] = sorted(script.CHECKERS)
+    assert script.untouched("旧") == []
+    names.append("src/cerebel/evaluation/walk.py")
+    assert script.untouched("旧") == ["src/cerebel/evaluation/walk.py 变了"]
+    names.pop()
+    was[0] = now.replace("todo = sorted((t for t in load_json", "todo = sorted((t  for t in load_json")
+    assert was[0] != now and script.untouched("旧") == ["worker 变了"]
+    was[0] = now.replace('raise SystemExit("旧记录变了")', 'raise SystemExit("旧记录变了。")')
+    assert was[0] != now and script.untouched("旧") == ["run 变了"]
+    (tmp_path / "synth").mkdir()
+    (tmp_path / "synth/report.json").write_text(json.dumps({"passed": True, "commit": "x"}))
+    monkeypatch.setattr(script.batch, "same_code", lambda c: True)
+    for f in (script.verify, script.replay):
+        with pytest.raises(SystemExit, match="还没有过"):
+            f()
 
 
 def test_the_recount_is_written_separately():

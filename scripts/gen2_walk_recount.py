@@ -1,6 +1,6 @@
 """边走边对（N）：另写的一份重算（docs/gen2/walk.md 第 6 节第 4、8 条和登记）。只用 numpy 和标准库，不导入 cerebel：从 N、J 原始的逐步记录重算报表里的每一个数，和报表用的程序各写各的。
 
-    python scripts/gen2_walk_recount.py runs/gen2_walk      # 打印一个 JSON：{数: {名字: 数}, 支: {…逐局逐支}, 对: {…逐对的 G}}；gen2_walk.py verify 会叫它，并逐个比
+    python scripts/gen2_walk_recount.py runs/gen2_walk      # 打印一个 JSON：{数: {名字: 数}, 支: {…逐局逐支}, 对: {…逐对的 G}, 粗查: {过了线的那几局: 第几步}}；gen2_walk.py verify 会叫它，并逐个比
 事件、账都自己数：账从策略原来的命令、偏差、真的状态一步一步重算，不看记录里写的 B、S、第几步换；挪了多少照公式和试了几个方向另算；做没做成、碰没碰着都看逐步的。
 区间：每次重抽、每一格的分子分母都是整数，通分以后全是整数，排序、插值、判过不过线都不用浮点数。分数写成 [分子, 分母]。
 """
@@ -158,6 +158,15 @@ def g_of(a, x, y):
     return (d[0] * v[0] + d[1] * v[1]) / (d[0] ** 2 + d[1] ** 2)
 
 
+def rough(path):
+    """控制器收到的目标，和照记录里的手、实发的命令算的，哪几步有一轴差到了 2 毫米。"""
+    with np.load(path) as z:
+        if "goal_pos" not in z.files:
+            return []
+        G, H, C = z["goal_pos"].tolist(), z["state_eef_pos"].tolist(), z["action_cmd"].tolist()
+    return [s + 1 for s in range(len(G)) if max(abs(G[s][i] - H[s][i] - C[s][i] / 20) for i in range(3)) >= 0.002]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("root")
@@ -179,6 +188,8 @@ def main():
                 jobs[a, w, k, e] = f"{home}/steps/{a}_{w}_i{k:02d}_ep{e:03d}.npz"
     with Pool(12) as pool:
         R = dict(zip(jobs, pool.map(one, [(p, i[2]) for i, p in jobs.items()], 8)))
+        mine = sorted(p for b in ("off", "walk") for p in Path(z.root, b).rglob("*.npz"))
+        over_ = {str(p.relative_to(z.root)): v for p, v in zip(mine, pool.map(rough, mine, 16)) if v}
     turn = np.random.default_rng(20270401).random((11, 400, 2, 10)) * 2 * math.pi
     pick = np.random.default_rng(20270702).integers(0, S, (D, 4, S))
     many = np.stack([(pick == s).sum(2) for s in range(S)], 2)      # 每次重抽、每条指令，每个起点抽到几次
@@ -348,7 +359,7 @@ def main():
     word = lambda v: [v.numerator, v.denominator] if isinstance(v, F) else [word(x) for x in v] if isinstance(v, (list, tuple)) else v
     keys = ("changed", "over", "B1", "S1", "B2", "S2", "short close", "short open", "adding", "full", "cut")
     arms = {f"{a}_{w} #{k} {e}": None if v is None else [x for n, x in v[0].items() if n not in keys] + [v[0].get(n) for n in keys] for (a, w, k, e), v in R.items()}
-    print(json.dumps({"数": {n: word(v) for n, v in out.items()}, "支": arms, "对": {f"{a}_{w} #{k} {e}": v for (a, w, k, e), v in G.items()}}, ensure_ascii=False, allow_nan=False))
+    print(json.dumps({"数": {n: word(v) for n, v in out.items()}, "支": arms, "对": {f"{a}_{w} #{k} {e}": v for (a, w, k, e), v in G.items()}, "粗查": over_}, ensure_ascii=False, allow_nan=False))
 
 
 if __name__ == "__main__":

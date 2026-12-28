@@ -198,7 +198,7 @@ cerebel/
 │   ├── gen2_coast_recount.py # L：另写的一份重算（报表的数、逐局的步号、走多远、放在哪），不导入 cerebel
 │   ├── gen2_rejoin.py       # 接回去（M）：synth / run off、one → verify；不换第一口的和 L 有一个数不同就停，核对没全过不出表
 │   ├── gen2_rejoin_recount.py # M：另写的一份重算（报表的数、五支逐局放在哪、短多少、为什么用不上），不导入 cerebel
-│   ├── gen2_walk.py         # 边走边对（N）：synth / run off、again、align、walk → verify；关着的、对准重跑的和旧记录有一个数不同就停，核对没全过不出表
+│   ├── gen2_walk.py         # 边走边对（N）：synth / run off、again、align、walk → replay → verify；关着的、对准重跑的和旧记录有一个数不同就停，核对没全过不出表；replay 把控制器目标粗查过了线的几局照记录的命令回放（补充）
 │   ├── gen2_walk_recount.py # N：另写的一份重算（报表的数、逐局的步号、账、碰着什么、每一对的 G），不导入 cerebel
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
