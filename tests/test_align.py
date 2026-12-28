@@ -63,7 +63,8 @@ def test_the_class_gets_no_displacement_and_is_used_nowhere_else():
     mine = {"src/cerebel/evaluation/align.py", "src/cerebel/evaluation/align_synth.py", "src/cerebel/evaluation/align_design.py", "src/cerebel/evaluation/align_stats.py", "src/cerebel/evaluation/align_replay.py", "scripts/gen2_align.py", "scripts/gen2_align_recount.py",
             "src/cerebel/evaluation/blur.py", "src/cerebel/evaluation/blur_design.py", "src/cerebel/evaluation/blur_stats.py", "src/cerebel/evaluation/blur_synth.py", "scripts/gen2_blur.py", "scripts/gen2_blur_recount.py",      # 看偏（K）的类是它的子类
             "src/cerebel/evaluation/coast.py", "src/cerebel/evaluation/coast_stats.py", "src/cerebel/evaluation/coast_synth.py", "scripts/gen2_coast.py",      # 顺着停（L）套在 K 的类外面
-            "src/cerebel/evaluation/rejoin_stats.py", "src/cerebel/evaluation/rejoin_synth.py", "scripts/gen2_rejoin.py"}      # 接回去（M）只用 align_design 里的数
+            "src/cerebel/evaluation/rejoin_stats.py", "src/cerebel/evaluation/rejoin_synth.py", "scripts/gen2_rejoin.py",      # 接回去（M）只用 align_design 里的数
+            "src/cerebel/evaluation/walk.py", "src/cerebel/evaluation/walk_design.py", "src/cerebel/evaluation/walk_stats.py", "src/cerebel/evaluation/walk_synth.py", "scripts/gen2_walk.py"}      # 边走边对（N）：摆场景、老地方、数法照 J，对准是它的对照
     assert {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if "evaluation.align" in (t := p.read_text()) or "import align" in t} <= mine
 
 
