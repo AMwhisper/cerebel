@@ -35,6 +35,7 @@
   cerebel.evaluation.coast_design / coast_stats  顺着停（L）：只用 numpy 与标准库，离线核对不载入中间层；coast / coast_synth  同 handoff
   cerebel.evaluation.walk_design / walk_stats  边走边对（N）：只用 numpy 与标准库，离线核对不载入中间层（另拼五样的那个函数要用 torch，叫到才载入）；walk / walk_synth  同 handoff
   cerebel.evaluation.again_design / again_stats  半路又挪（P）：同 walk_design / walk_stats；again / again_synth  同 handoff
+  cerebel.evaluation.late_design / late_stats  看得晚、看得抖（Q）：同 again_design / again_stats；late / late_synth  同 handoff
   cerebel.evaluation.rejoin_design / rejoin_stats  接回去（M）：只用 numpy 与标准库，离线核对不载入中间层（另拼五样的那个函数要用 torch，叫到才载入）；rejoin / rejoin_synth  同 handoff
   cerebel.evaluation.blur_design / blur_stats  看偏（K）：只用 numpy 与标准库，离线核对不载入中间层；blur / blur_synth  同 handoff
   cerebel.evaluation.adopt_design / adopt_stats  把"放完先抬手"写进流程的核对：只用 numpy 与标准库；pickwait_flow（现在采用的流程配置）/ adopt_synth / edge_synth / refuse_synth  同 handoff
@@ -165,6 +166,10 @@ RULES = {
     "cerebel.evaluation.again_stats": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),
     "cerebel.evaluation.again": SIM + ("h5py", "rclpy", "cerebel.data"),
     "cerebel.evaluation.again_synth": SIM + ("h5py", "rclpy", "cerebel.data"),
+    "cerebel.evaluation.late_design": ENV_AND_DATA + ("torch", "scipy", "numpy", "cerebel.runtime", "cerebel.upper"),
+    "cerebel.evaluation.late_stats": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),
+    "cerebel.evaluation.late": SIM + ("h5py", "rclpy", "cerebel.data"),
+    "cerebel.evaluation.late_synth": SIM + ("h5py", "rclpy", "cerebel.data"),
     "cerebel.evaluation.rejoin_design": ENV_AND_DATA + ("torch", "scipy", "numpy", "cerebel.runtime", "cerebel.upper"),
     "cerebel.evaluation.rejoin_stats": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),
     "cerebel.evaluation.rejoin": SIM + ("h5py", "rclpy", "cerebel.data"),

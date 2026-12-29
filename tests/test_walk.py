@@ -73,7 +73,7 @@ def test_the_class_gets_no_displacement_and_is_used_nowhere_else():
     P = inspect.signature(syn.wk.Walk.__init__).parameters
     assert list(P) == ["self", "inner", "thing", "goal", "old", "on", "kw"] and P["on"].default is False
     assert not {"pause", "offset", "moved", "layout"} & set(inspect.getsource(syn.wk.Walk).replace("(", " ").replace(".", " ").split())      # 从来不喊停，也不知道挪没挪、挪了多少
-    assert {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if "evaluation.walk" in (t := p.read_text()) or "import walk" in t} <= MINE | {"src/cerebel/evaluation/again.py", "src/cerebel/evaluation/again_design.py", "src/cerebel/evaluation/again_stats.py", "src/cerebel/evaluation/again_synth.py", "scripts/gen2_again.py"}      # 半路又挪（P）：Walk 的子类，核记录、数法照 N
+    assert {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if "evaluation.walk" in (t := p.read_text()) or "import walk" in t} <= MINE | {"src/cerebel/evaluation/again.py", "src/cerebel/evaluation/again_design.py", "src/cerebel/evaluation/again_stats.py", "src/cerebel/evaluation/again_synth.py", "scripts/gen2_again.py", "src/cerebel/evaluation/late_stats.py", "src/cerebel/evaluation/late_synth.py", "scripts/gen2_late.py"}      # 半路又挪（P）：Walk 的子类，核记录、数法照 N；看得晚、看得抖（Q）：核记录、数法照 N
 
 
 def test_refuses_another_hand():

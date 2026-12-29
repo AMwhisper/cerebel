@@ -69,7 +69,7 @@ def test_the_class_knows_nothing_of_the_slide_and_is_used_nowhere_else():
     assert list(P) == ["self", "inner", "thing", "goal", "old", "on", "kw"] and P["on"].default is False and "__init__" not in vars(syn.ag.Follow)      # 收什么都照边走边对
     words = set(inspect.getsource(syn.ag.Follow).replace("(", " ").replace(".", " ").replace("[", " ").split())
     assert not {"pause", "offset", "moved", "layout", "after", "vector", "piece", "slide", "scene"} & words      # 从来不喊停，也不知道滑没滑、滑了多少、第几步滑
-    assert {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if "evaluation.again" in (t := p.read_text()) or "import again" in t} <= MINE
+    assert {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if "evaluation.again" in (t := p.read_text()) or "import again" in t} <= MINE | {"src/cerebel/evaluation/late.py", "src/cerebel/evaluation/late_design.py", "src/cerebel/evaluation/late_stats.py", "src/cerebel/evaluation/late_synth.py", "scripts/gen2_late.py"}      # 看得晚、看得抖（Q）：Follow 的子类
 
 
 def test_switched_off_is_the_old_path(monkeypatch):

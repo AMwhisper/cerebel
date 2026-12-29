@@ -67,7 +67,7 @@ def test_lists_and_numbers():
 
 def test_the_class_takes_only_the_bias_and_is_used_nowhere_else():
     assert list(inspect.signature(syn.bl.Blur.__init__).parameters) == ["self", "inner", "bias", "kw"] and [k for k in vars(syn.bl.Blur) if not k.startswith("__")] == ["seen", "measure", "dress"]
-    assert {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if "evaluation.blur" in (t := p.read_text()) or "import blur" in t} <= MINE | {"src/cerebel/evaluation/coast.py", "src/cerebel/evaluation/coast_stats.py", "src/cerebel/evaluation/coast_synth.py", "scripts/gen2_coast.py", "src/cerebel/evaluation/rejoin_stats.py", "src/cerebel/evaluation/walk_stats.py", "src/cerebel/evaluation/again_stats.py"}      # 顺着停（L）的乙套在它外面；接回去（M）、边走边对（N）、半路又挪（P）只用 blur_stats 里核记录的几样
+    assert {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if "evaluation.blur" in (t := p.read_text()) or "import blur" in t} <= MINE | {"src/cerebel/evaluation/coast.py", "src/cerebel/evaluation/coast_stats.py", "src/cerebel/evaluation/coast_synth.py", "scripts/gen2_coast.py", "src/cerebel/evaluation/rejoin_stats.py", "src/cerebel/evaluation/walk_stats.py", "src/cerebel/evaluation/again_stats.py", "src/cerebel/evaluation/late_stats.py"}      # 顺着停（L）的乙套在它外面；接回去（M）、边走边对（N）、半路又挪（P）、看得晚看得抖（Q）只用 blur_stats 里核记录的几样
 
 
 def test_synthetic_checks():
