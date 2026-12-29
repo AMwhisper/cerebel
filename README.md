@@ -100,7 +100,7 @@ Every shift is 5 cm, horizontal.
   Compared with the same method on exact, undelayed positions, success changed by −1.1 percentage
   points with nothing moved and +1.0 with a slide partway through, at 0.1 s of delay and 2 mm of
   jitter (standard deviation per axis). At 0.2 s and 5 mm the changes were −2.4 and −1.4, the first
-  of them close to the preset limit.
+  with a 95% interval reaching down to −4.4, close to the limit of −5.
 - Nothing checks for obstacles along the path yet.
 - **This correction layer is still a candidate. The default pipeline does not use it.**
 
