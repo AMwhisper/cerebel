@@ -67,9 +67,9 @@ follow a displaced object. That [fell short of the preset criteria](docs/demogen
 The second generation holds off on retraining. It adds rules and memory around the same policy
 and tests them one at a time.
 
-**Results are as of December 29, 2026. All come from simulation, with exact object positions
-and no perception delay.** Criteria and predictions were fixed before each run, and the results
-were recomputed independently from the raw logs. The full record is in
+**Results are as of December 29, 2026, and all come from simulation. Unless a line says otherwise,
+object positions are exact and arrive without delay.** Criteria and predictions were fixed before
+each run, and the results were recomputed independently from the raw logs. The full record is in
 [current status](docs/current.md) and the [project notes](docs/README.md), both in Chinese.
 
 ### Can the arm keep up when things move?
@@ -96,6 +96,11 @@ Every shift is 5 cm, horizontal.
   success drops to 111/200.
 - Position errors of 10 mm still met the criteria, while 15 mm did not. This was
   [tested](docs/gen2/blur.md) on an earlier version that [stops to align](docs/gen2/align.md).
+- Measuring again at every step also met its criteria with [delay and jitter](docs/gen2/late.md).
+  Compared with the same method on exact, undelayed positions, success changed by −1.1 percentage
+  points with nothing moved and +1.0 with a slide partway through, at 0.1 s of delay and 2 mm of
+  jitter (standard deviation per axis). At 0.2 s and 5 mm the changes were −2.4 and −1.4, the first
+  of them close to the preset limit.
 - Nothing checks for obstacles along the path yet.
 - **This correction layer is still a candidate. The default pipeline does not use it.**
 
@@ -142,8 +147,10 @@ flowchart TB
 
 ### What still needs testing
 
-The next step is **perception delay and frame-to-frame jitter**. Real pose trackers have both,
-and none of the results above account for them.
+Measuring again at every step has only been tested on one instruction at a time. Changing targets,
+pausing and resuming across several instructions remain untested. With jitter, the built-in stall
+detector missed every episode that the same rule flags on exact positions, so it needs its own test
+before anything relies on it.
 
 - **V2.0 · Assess skill outcomes.** Hand-written rules can already tell from observations alone
   whether the bowl is held securely and whether it has settled. Simulator signals still decide
