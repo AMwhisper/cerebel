@@ -36,6 +36,8 @@
   cerebel.evaluation.walk_design / walk_stats  边走边对（N）：只用 numpy 与标准库，离线核对不载入中间层（另拼五样的那个函数要用 torch，叫到才载入）；walk / walk_synth  同 handoff
   cerebel.evaluation.again_design / again_stats  半路又挪（P）：同 walk_design / walk_stats；again / again_synth  同 handoff
   cerebel.evaluation.late_design / late_stats  看得晚、看得抖（Q）：同 again_design / again_stats；late / late_synth  同 handoff
+  cerebel.runtime.follow  边走边对，每一步重新量（R）：同 cerebel.runtime，不载入评估；evaluation.follow_flow  新入口开着时用的表和数：同 handoff
+  cerebel.evaluation.inflow_design / inflow_stats  接进流程（R）：同 again_design / again_stats，后者另用 scipy；inflow / inflow_synth  同 handoff
   cerebel.evaluation.rejoin_design / rejoin_stats  接回去（M）：只用 numpy 与标准库，离线核对不载入中间层（另拼五样的那个函数要用 torch，叫到才载入）；rejoin / rejoin_synth  同 handoff
   cerebel.evaluation.blur_design / blur_stats  看偏（K）：只用 numpy 与标准库，离线核对不载入中间层；blur / blur_synth  同 handoff
   cerebel.evaluation.adopt_design / adopt_stats  把"放完先抬手"写进流程的核对：只用 numpy 与标准库；pickwait_flow（现在采用的流程配置）/ adopt_synth / edge_synth / refuse_synth  同 handoff
@@ -170,6 +172,12 @@ RULES = {
     "cerebel.evaluation.late_stats": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),
     "cerebel.evaluation.late": SIM + ("h5py", "rclpy", "cerebel.data"),
     "cerebel.evaluation.late_synth": SIM + ("h5py", "rclpy", "cerebel.data"),
+    "cerebel.runtime.follow": ENV_AND_DATA + ("cerebel.upper", "cerebel.evaluation"),
+    "cerebel.evaluation.follow_flow": SIM + ("h5py", "rclpy", "cerebel.data"),
+    "cerebel.evaluation.inflow_design": ENV_AND_DATA + ("torch", "scipy", "numpy", "cerebel.runtime", "cerebel.upper"),
+    "cerebel.evaluation.inflow_stats": ENV_AND_DATA + ("torch", "cerebel.runtime", "cerebel.upper"),      # 停住、移位的命令要逐位相同，转动用 scipy；看不到中间层
+    "cerebel.evaluation.inflow": SIM + ("h5py", "rclpy", "cerebel.data"),
+    "cerebel.evaluation.inflow_synth": SIM + ("h5py", "rclpy", "cerebel.data"),
     "cerebel.evaluation.rejoin_design": ENV_AND_DATA + ("torch", "scipy", "numpy", "cerebel.runtime", "cerebel.upper"),
     "cerebel.evaluation.rejoin_stats": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),
     "cerebel.evaluation.rejoin": SIM + ("h5py", "rclpy", "cerebel.data"),

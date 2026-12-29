@@ -66,7 +66,8 @@ def test_the_class_gets_no_displacement_and_is_used_nowhere_else():
             "src/cerebel/evaluation/rejoin_stats.py", "src/cerebel/evaluation/rejoin_synth.py", "scripts/gen2_rejoin.py",      # 接回去（M）只用 align_design 里的数
             "src/cerebel/evaluation/walk.py", "src/cerebel/evaluation/walk_design.py", "src/cerebel/evaluation/walk_stats.py", "src/cerebel/evaluation/walk_synth.py", "scripts/gen2_walk.py",      # 边走边对（N）：摆场景、老地方、数法照 J，对准是它的对照
             "src/cerebel/evaluation/again.py", "src/cerebel/evaluation/again_design.py", "src/cerebel/evaluation/again_stats.py", "src/cerebel/evaluation/again_synth.py", "scripts/gen2_again.py",      # 半路又挪（P）：同 N
-            "src/cerebel/evaluation/late.py", "src/cerebel/evaluation/late_design.py", "src/cerebel/evaluation/late_stats.py", "src/cerebel/evaluation/late_synth.py", "scripts/gen2_late.py"}      # 看得晚、看得抖（Q）：同 P
+            "src/cerebel/evaluation/late.py", "src/cerebel/evaluation/late_design.py", "src/cerebel/evaluation/late_stats.py", "src/cerebel/evaluation/late_synth.py", "scripts/gen2_late.py",      # 看得晚、看得抖（Q）：同 P
+            "src/cerebel/evaluation/follow_flow.py", "src/cerebel/evaluation/inflow.py", "src/cerebel/evaluation/inflow_design.py", "src/cerebel/evaluation/inflow_stats.py", "src/cerebel/evaluation/inflow_synth.py", "scripts/gen2_inflow.py"}      # 接进流程（R）：老地方那张表、摆场景、数法照 J
     assert {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if "evaluation.align" in (t := p.read_text()) or "import align" in t} <= mine
 
 

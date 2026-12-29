@@ -50,7 +50,7 @@ def test_table_seeds_and_lists():
 
 def test_the_switch_is_off_by_default_and_nothing_else_uses_it():
     assert syn.fl.GiveBack.on is False and (syn.fl.GiveBack.far, syn.fl.GiveBack.turn) == (0.02, 10.0)
-    mine = {"src/cerebel/evaluation/feel.py", "src/cerebel/evaluation/feel_synth.py", "scripts/gen2_feel.py", "src/cerebel/evaluation/align_synth.py"}      # align_synth：开关关着，照那时的走法造旧记录
+    mine = {"src/cerebel/evaluation/feel.py", "src/cerebel/evaluation/feel_synth.py", "scripts/gen2_feel.py", "src/cerebel/evaluation/align_synth.py", "src/cerebel/evaluation/inflow.py", "src/cerebel/evaluation/inflow_synth.py"}      # align_synth：开关关着，照那时的走法造旧记录；inflow（R）：放进那次的接线里核
     assert {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if "GiveBack" in p.read_text() or "import feel " in p.read_text()} <= mine
 
 
