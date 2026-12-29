@@ -186,6 +186,7 @@ class Run:
                         aim, seen, door, low = np.zeros(2) if gone[0] else A[i, :2] - row[2], A[i, :2], True, A[i, 2]
             a = np.zeros(2)
             if by == 0:
+                owe[s] = 1000 * far2(aim - S)                       # 发这条命令以前还欠多少：这一步开头要补的已经补了，这一步还没有走
                 chunk += self.d["follow_index"][i] == 0
                 raw = self.d["follow_chunks"][chunk][self.d["follow_index"][i]].astype(np.float64)
                 if row:
@@ -200,7 +201,6 @@ class Run:
                 B, w = S, np.zeros(2)
             B, w = B + 0.0135 * a, 0.6 * w + 0.4 * 0.0135 * a
             S = S + w
-            owe[s] = 1000 * far2(aim - S)
             if row is None or n != prev:
                 continue
             A, D, was = self.at(row[0]), self.at(row[1]), L
@@ -224,7 +224,7 @@ class Run:
             to = x["shut"] if which == "thing" else first(on & (self.g < 0), max(i, x["lift"] or 0))
             name = ROW["放到炉子" if x["word"] == "拿起碗" else x["word"]][0 if which == "thing" else 1]
             V = self.at(name)
-            done.append([which, None if to is None else owe[to - 1], any(b.startswith(NAMES_OF.get(name, name)) for b in self.touch(p + 1, i)), 1000 * far2(V[i, :2] - V[p, :2])])
+            done.append([which, None if to is None else owe[to], any(b.startswith(NAMES_OF.get(name, name)) for b in self.touch(p + 1, i)), 1000 * far2(V[i, :2] - V[p, :2])])
         return done, news, sum(i + 1 in learnt for i, *_ in mends), out
 
     def last_grip(self, s):

@@ -443,7 +443,7 @@ def verify(n_jobs=14, say=None, golden=golden_same, extra=(), save=True, regions
     use, full = [cost(x, steps[x]) for x in nd.BATCHES], [[t, f"{owed[c]:,}", f"{n[c]:,}"] for c, t in COUNTS.items()]
     far = far_table([f for r in res for f in r["far"]])
     commit, rare = plans["off"]["commit"], branches(rows)
-    text = ["# 接进流程（R）", "", f"{where}；golden {GOLDEN[1]} 对 {GOLDEN[0]}。五批、合成检查、核对、报表都在提交 {commit[:7]} 上（报表在 {batch.head()[:7]}）。", "", "## 核对（设计第 6 节、单子三；第 13、14 条是合成检查，见 synth/）", "", *item_table(items), "各核了多少：", "", *hs.table(["", "应核", "核了"], full), "和旧记录比前段，每一格：", "", *far, "实际遇到几局的分支（没遇到的由合成检查盖住）：", "", *hs.table(["分支", "几局"], rare), *ft.lines(R), "## 开销", "", *hs.table(["批", "回合", "步", "并发", "秒", "MB"], use)]
+    text = ["# 接进流程（R）", "", f"{where}；golden {GOLDEN[1]} 对 {GOLDEN[0]}。五批数据在 {commit[:7]}；合成检查、核对、报表在 {batch.head()[:7]}。", "", "## 核对（设计第 6 节、单子三；第 13、14 条是合成检查，见 synth/）", "", *item_table(items), "各核了多少：", "", *hs.table(["", "应核", "核了"], full), "和旧记录比前段，每一格：", "", *far, "实际遇到几局的分支（没遇到的由合成检查盖住）：", "", *hs.table(["分支", "几局"], rare), *ft.lines(R), "## 开销", "", *hs.table(["批", "回合", "步", "并发", "秒", "MB"], use)]
     rep = {"passed": R["ok"], "commit": commit, "report_commit": batch.head(), "where": where, "items": plain_(items), "counts": full, "front": far, "rare": rare, "report": R, "predictions": ft.predictions(R), "read": ft.reading(R), "rows": rows}
     if save:
         out = BASE / REPORT

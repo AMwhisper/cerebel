@@ -1400,14 +1400,18 @@ def arm(rec, line, x, b):
 
 
 def mended(rec, line, x, b, e):
-    """继续时补的一次 → [哪一种, 到合爪（张爪）命令以前还欠几毫米, 停着时手碰没碰着它, 停着时它净动了几毫米]。没有再合（张）的，欠多少是空的。"""
+    """继续时补的一次 → [哪一种, 到合爪（张爪）命令以前还欠几毫米, 停着时手碰没碰着它, 停着时它净动了几毫米]。没有再合（张）的，欠多少是空的。
+
+    还欠 = 补完以后、发那条命令以前，要凑到的 − 已经多走的。已经多走的是上一步末的 S；要凑到的平时也是上一步末的 aim，可是继续的头一步就发那条命令的，补量在这一步开头，上一步末的还是补以前的，要用刚补完的。"""
     s, which = e["step"], e["which"]
     y = x.marks[max(n for n, v in x.marks.items() if v["from"] <= s)]
     at = y["shut"] if which == THING else next((d["step"] for d in b["diary"] if d["what"] == "over" and d["step"] > s), None)
     row = places()[CARRIER if y["text"] == PICK else y["text"]]
     name, p = row[0] if which == THING else row[1], x.plot.pressed
     V = at_of(rec, name)
-    return [which, None if at is None else 1000 * float(flat2(b["aim"][at - 2] - b["S"][at - 2])), any(v.startswith(name) for v in touched(rec, p + 1, s)), 1000 * float(flat2(V[s][:2] - V[p][:2]))]
+    now = [np.array(d["off"]) for d in b["diary"] if d["what"] == "learn" and d["late"] and at is not None and d["step"] == at - 1]
+    aim = None if at is None else now[-1] if now else b["aim"][at - 2]
+    return [which, None if at is None else 1000 * float(flat2(aim - b["S"][at - 2])), any(v.startswith(name) for v in touched(rec, p + 1, s)), 1000 * float(flat2(V[s][:2] - V[p][:2]))]
 
 
 def row_of(line, arms):
@@ -1602,9 +1606,9 @@ def lines(R):
     add(*hs.table(["格", "报完成 开/关", "差", "曾经成立 开/关", "差", "末帧成立 开/关", "差"], [[name(c), *(x for k in ("won", "ever", "last") for x in (f"{v[k]['on']}/{v[k]['off']}", pc(v[k]["diff"])))] for c, v in R["three"].items()]))
     add(*hs.table(["几格合起来", "报完成", "曾经成立", "末帧成立"], [[f"{i}、{TOLD[i]}", *(f"{pc(v['diff'])}（{pc(v['lo'])}～{pc(v['hi'])}）" for v in (C[i], R["three groups"][i]["ever"], R["three groups"][i]["last"]))] for i in LINE if i != "五"]))
     add("## 没做成的停在哪一步", *hs.table(["格", "支", *FAILS, "后一句没启动", "放好以后没退开"], [[name(c), {"on": "开", "off": "关"}[w], *(v[w][f"停在 {k}"] for k in FAILS), v[w]["后一句没启动"], v[w]["没退开"]] for c, v in D.items() for w in (ON, OFF)]))
-    add("## 各句做成多少，整串走完多少", "说了几局、成了几局；拿起碗的“成了”是报了拿稳。")
-    say = lambda v: "；".join(f"{k.split(' ', 3)[2]} {v[k]}/{v[k.replace(' 成了', ' 说了')]}" for k in v if k.endswith(" 成了"))
-    add(*hs.table(["格", "开", "关", "整串走完 开/关", "步数中位 开/关"], [[name(c), say(v[ON]), say(v[OFF]), f"{v[ON]['整串走完']}/{v[OFF]['整串走完']}", f"{pc(v[ON]['步数'], '.0f')}/{pc(v[OFF]['步数'], '.0f')}"] for c, v in D.items()]))
+    add("## 各句做成多少，整串走完多少", "每句列成了几局 / 说了几局；拿起碗的“成了”是报了拿稳。")
+    say = lambda v: "；".join(f"{k.split(' ', 3)[3].removesuffix(' 成了')} {v[k]}/{v[k.replace(' 成了', ' 说了')]}" for k in v if k.endswith(" 成了"))
+    add(*hs.table(["格", "开", "关", "整串走完 开/关", "步数中位 开/关"], [[name(c), say(v[ON]), say(v[OFF]), f"{v[ON]['整串走完']}/{v[OFF]['整串走完']}", f"{pc(v[ON]['步数'], '.1f')}/{pc(v[OFF]['步数'], '.1f')}"] for c, v in D.items()]))
     moved = {c: v for c, v in D.items() if c.startswith("moved") and "start" not in c}
     add("## 滑了多少", *hs.table(["格", "两支都滑满", "只有开", "只有关", "都没滑满", "都滑满的：开/关/对", "按停以前就合了、张了 开/关", "两支按停以前都没合没张的对", "碰着机器人 开/关", "碰着别的 开/关", "两次平移之间自己走掉最多，毫米 开/关"], [[name(c), *(v["两支"][k] for k in ("都滑满", "只有开滑满", "只有关滑满", "都没滑满")), f"{v['都滑满的']['on']}/{v['都滑满的']['off']}/{v['都滑满的']['n']}", f"{v[ON]['停以前就合了、张了']}/{v[OFF]['停以前就合了、张了']}", v["两支"]["两支停以前都没合没张"] if v[ON]["按停 按了"] else "—", *(f"{v[ON][k]}/{v[OFF][k]}" for k in ("滑 碰着机器人", "滑 碰着别的")), f"{pc(v[ON]['滑 自己走掉最多'], '.2f')}/{pc(v[OFF]['滑 自己走掉最多'], '.2f')}"] for c, v in moved.items()]))
     stops = {c: v for c, v in D.items() if any(v[ON][f"按停 {k}"] for k in HALTED)}

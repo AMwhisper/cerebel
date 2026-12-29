@@ -149,7 +149,31 @@ def test_the_switch_is_off_and_nothing_else_uses_it():
 
 def test_synthetic_checks():
     res = syn.items(talks=60)
-    assert len(res) == 7 and not [(n, t) for n, ok, t in res if not ok]
+    assert len(res) == 8 and not [(n, t) for n, ok, t in res if not ok]
+
+
+@pytest.mark.parametrize("kind", list(syn.LATE))
+def test_what_is_still_owed_when_the_first_command_after_resuming_closes_or_opens(kind):
+    """继续的头一步就合爪（张爪）：补量在发命令以前，还欠的要照补完的算。数是手算的，见 inflow_synth 里那段；两份统计程序都要对，改回原来的读法，两份都要露出来。"""
+    now, was = ([syn.reading(w, old) for w in ("stats", "recount")] for old in (False, True))
+    assert syn.late_owed(kind, *now) == pytest.approx((50.0, 50.0), abs=1e-9)
+    assert syn.late_owed(kind, *was) == pytest.approx((3.24, 3.24), abs=1e-9)
+
+
+def said_in_the_report(d):
+    """“各句做成多少”那张表：句子是真的句子，次序是 成了 / 说了，步数中位印到一位小数，和 report.json 一个一个对；开头那句说清五批和报表各在哪个提交。"""
+    R, text = json.loads((d / "report.json").read_text()), (d / "report.md").read_text()
+    part = text[text.index("## 各句做成多少"): text.index("## 滑了多少")]
+    rows = [[y.strip() for y in x.strip("|").split("|")] for x in part.splitlines() if x.startswith("| ")][1:]
+    cells, _ = ft.table()
+    assert "每句列成了几局 / 说了几局" in part and [r[0] for r in rows] == [ft.TITLE[ft.label(c)] for c in ft.ALL]
+    for r, (b, c) in zip(rows, ft.ALL):
+        v, say = R["report"]["cells"][f"{b} {c}"], cells[b][c]["say"]
+        say = ["拿起碗", "放到炉子", "放到盘子", "打开炉子"] if c == "swap_9" else say
+        for way, told in zip(("on", "off"), r[1:3]):
+            assert told == "；".join(f"{w} {v[way][f'第 {i} 句 {w} 成了']}/{v[way][f'第 {i} 句 {w} 说了']}" for i, w in enumerate(say, 1))
+        assert r[4] == f"{v['on']['步数']:.1f}/{v['off']['步数']:.1f}"
+    assert f"五批数据在 {R['commit'][:7]}；合成检查、核对、报表在 {R['report_commit'][:7]}。" in text
 
 
 def test_fake_batch_and_deliberate_errors(script, tmp_path):
@@ -158,6 +182,7 @@ def test_fake_batch_and_deliberate_errors(script, tmp_path):
     res = script.fake(tmp_path / "small", small=True)
     assert len(res) == 2 and not [(n, t) for n, ok, t in res if not ok]
     assert look() == keep                                           # 缩小的规模用完就还原
+    said_in_the_report(tmp_path / "small/R/report")
 
 
 def test_refuses_out_of_order(script, tmp_path, monkeypatch):

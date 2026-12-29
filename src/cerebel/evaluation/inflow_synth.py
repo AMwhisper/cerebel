@@ -4,7 +4,7 @@
 真的 runtime/follow.py、装配、传话、执行器、移位器、运行循环、逐步记录，P、N、J、gen2_feel、旧入口的接线也都是真的；场景和策略是假的。旧记录也由它造。
 House   假世界：东西、炉口、柜顶、旋钮都在真的老地方附近；手照账的那套数走，可以差一点；会滑脱、拿不起来、被挡住；记录器要的那几样接口照真的来
 Walker  只照老路走的假策略：只看喂进去的手和爪子、那句话，几乎不看东西在哪；动作里有随机流取的小数，喂错一点动作就变
-检查    scenes 每一格、每种旧接线照正式的核法核；edges 边上的情形，哪一步该怎样都是手算的；chatter 随便乱说 600 局，什么都没偏，开关逐字节相同；saves 挪了的开着都成、关着都不成
+检查    scenes 每一格、每种旧接线照正式的核法核；edges 边上的情形，哪一步该怎样都是手算的；chatter 随便乱说 600 局，什么都没偏，开关逐字节相同；saves 挪了的开着都成、关着都不成；owing 继续的头一步就合爪、张爪，补完还欠多少，两份统计程序和手算的比
 弄错    MUTANTS 把源码改一处再跑，记的和跑的一致；DATA_FAULTS 是记录被改了；COUNT_FAULTS 是数法错了。每种写明该由哪一条抓住，跑到报错的不算
 """
 import atexit
@@ -917,6 +917,88 @@ def tipped():
 
 
 # ======================================================================
+# 检查五：继续的头一步就合爪（拿着东西的是张爪），补完还欠多少。两份统计程序都和手算的比
+# ======================================================================
+RECOUNT = Path(__file__).resolve().parents[3] / "scripts/gen2_inflow_recount.py"
+# 手算（毫米）：东西偏 (5.4, 0)，策略发一步，还没凑的 5.4 除以 13.5，正好多加 0.4，账上当步走 0.4 × 5.4 = 2.16；接着停一步，没走完的划掉，已经多走的是 (2.16, 0)；停着的时候东西挪到偏 (32.16, −40)；
+# 继续，先补量，要凑到的换成 (32.16, −40)，还差 (30, −40)，正好 50。读成补量以前的，就是 5.4 − 2.16 = 3.24。
+OWES, OWES_OLD = 50.0, 3.24
+LATE = {                                                            # 哪一种: (哪一格, 哪条指令, 挪的是哪样, 每一步谁发的, 每一步的爪子, 停以前是第几行)
+    "空着手，继续的头一步就合爪": (("moved", "near_1"), 1, BOWL, (0, 1, 0), (-1, 0, 1), 1),
+    "拿着东西，继续的头一步就张爪": (("moved", "held_9"), 9, PLATE, (0, 0, 1, 0), (1, 1, 0, -1), 2)}
+READ_OLD = {"stats": (ft.__file__, [("now[-1] if now else ", "")]),      # 改回原来的读法：上一步末的，还没有补
+            "recount": (RECOUNT, [("                owe[s] = 1000 * far2(aim - S) ", "                pass  "), ("            S = S + w\n", "            S = S + w\n            owe[s] = 1000 * far2(aim - S)\n"), ("owe[to]", "owe[to - 1]")])}
+
+
+def reading(which, old=False):
+    """一份统计程序，照文件现读；old：改回原来的读法。每处原文只许有一处。"""
+    file, pairs = READ_OLD[which]
+    text = Path(file).read_text()
+    for a, b in pairs if old else ():
+        if text.count(a) != 1:
+            raise RuntimeError(f"要改的那句有 {text.count(a)} 处：{a[:60]}")
+        text = text.replace(a, b)
+    m = types.ModuleType(f"读法_{which}")
+    m.__file__ = str(file)
+    exec(compile(text, f"<{which}>", "exec"), m.__dict__)
+    return m
+
+
+def late_record(kind):
+    """→ 只有几步的一份记录，每一格都是手写的。行 = 做完第几步。手在碗上方 12 厘米，门第一步就关了；拿着的那种，第一步就抬高了 44 毫米，离盘子 6.4 厘米。"""
+    _, k, moved_, who, jaw, p = LATE[kind]
+    T, (thing, goal, _, old, high) = len(who), ft.places()[TEXTS[k]]
+    O, S = np.tile([[OLD[o] for o in OBJECTS]], (T + 1, 1, 1)), np.zeros((T + 1, len(SITES), 3))
+    a, b = np.r_[old[0], high[0]], np.r_[old[1], high[1]]
+    O[:, OBJECTS.index(thing)] = a
+    if goal in OBJECTS:
+        O[:, OBJECTS.index(goal)] = b
+        O[1:, OBJECTS.index(thing)] = b + [-0.05, 0, 0.04]
+    else:
+        S[:, SITES.index(goal)] = b
+    at = O[:, OBJECTS.index(moved_)]
+    at[:p + 1] += [0.0054, 0, 0]
+    at[p + 1:] += [0.03216, -0.04, 0]
+    raw = np.zeros((T, 7), np.float32)
+    raw[:, 6] = jaw
+    ask = [i for i in range(T) if who[i] == nf.POLICY and (i == 0 or who[i - 1] != nf.POLICY)]      # 每段策略发的，从新的一口用起
+    chunks, index = np.zeros((len(ask), 8, 7), np.float32), np.zeros(T, int)
+    for n, i in enumerate(ask):
+        j = i
+        while j < T and who[j] == nf.POLICY:
+            chunks[n, j - i], index[j] = raw[j], j - i
+            j += 1
+    return {"state_eef_pos": O[:, OBJECTS.index(thing)] + [0, 0, 0.12], "state_eef_quat": np.tile([0, 0, 0, 1.0], (T + 1, 1)), "state_obj_pos": O, "state_obj_quat": np.tile([0, 0, 0, 1.0], (T + 1, len(OBJECTS), 1)), "state_site_pos": S, "state_gripper_qpos": np.tile([0.02, -0.02], (T + 1, 1)), "action_cmd": raw.astype(float), "stage": np.zeros(T, np.int8), "follow_who": np.array(who, np.int8), "follow_index": index, "follow_chunks": chunks, "follow_pred": np.zeros((T, 6), bool),
+            "follow_cap_bodies": np.array(BODIES), "follow_cap_contact_step": np.zeros(0, int), "follow_cap_contact_body": np.zeros((0, 2), int), "meta": {"state_objects": OBJECTS, "state_sites": SITES}}
+
+
+def late_owed(kind, stats, recount):
+    """→ (inflow_stats 数出来还欠几毫米, 另写的那份数出来的)。每份都只许补过一次。"""
+    key, k, _, who, jaw, p = LATE[kind]
+    rec, T = late_record(kind), len(who)
+    ask = np.cumsum([w == nf.POLICY and (i == 0 or who[i - 1] != nf.POLICY) for i, w in enumerate(who)]) - 1
+    x = types.SimpleNamespace(rows={"who": who, "mine": [True] * T, "chunk": ask.tolist(), "index": rec["follow_index"].tolist()}, resumes={T: p}, opens={1: (TEXTS[k], False)}, cmds=list(rec["action_cmd"]),
+                              marks={0: {"from": 0, "text": TEXTS[k], "shut": jaw.index(1) + 1}}, plot=types.SimpleNamespace(pressed=p))
+    b = stats.books(rec, x, stats.places())
+    (a,) = [stats.mended(rec, {}, x, b, e) for e in b["diary"] if e["what"] == "learn" and e["late"]]
+    with tempfile.TemporaryDirectory() as d:
+        np.savez(Path(d) / "a.npz", **{c: v for c, v in rec.items() if c != "meta"}, meta=np.array(json.dumps(rec["meta"])))
+        (c,), *_ = recount.Run(Path(d) / "a.npz", key, "on", None).ledger()
+    return a[1], c[1]
+
+
+def owing():
+    """→ [哪里不对]。现在的读法两份都要是 50；改回原来的读法，两份、两种都要查得出（数成 3.24）。"""
+    now, was = ([reading(w, old) for w in ("stats", "recount")] for old in (False, True))
+    close = lambda v, want: abs(v - want) < 1e-9
+    bad = []
+    for kind in LATE:
+        bad += [f"{kind}，{w}：该欠 {OWES}，数成 {v}" for w, v in zip(("stats", "recount"), late_owed(kind, *now)) if not close(v, OWES)]
+        bad += [f"{kind}，{w}：改回原来的读法没有查出来，数成 {v}" for w, v in zip(("stats", "recount"), late_owed(kind, *was)) if close(v, OWES) or not close(v, OWES_OLD)]
+    return bad
+
+
+# ======================================================================
 # 故意弄错一：源码改一处再跑，记的和跑的一致，正式的核法要抓得住
 # ======================================================================
 SOURCE = {"follow": "cerebel.runtime.follow", "flow": "cerebel.evaluation.follow_flow", "wire": "cerebel.evaluation.inflow"}
@@ -1187,7 +1269,7 @@ def items(n_jobs=14, ids=IDS, talks=600):
         A = pool.map(clean, range(ids), chunksize=1)
         B = pool.map(saves, range(12), chunksize=1)
         C = pool.map(chatter, range(talks), chunksize=4)
-        E = pool.apply(edges)
+        E, W = pool.apply(edges), pool.apply(owing)
         M, D, P_ = pool.map(mutants, MUTANTS, chunksize=1), pool.map(data_fault, DATA_FAULTS, chunksize=1), pool.apply(pair_faults)
     flat = lambda R: [y for x in R for y in x]
     a, went = flat(x for x, _ in A), total(x for _, x in A)
@@ -1200,6 +1282,7 @@ def items(n_jobs=14, ids=IDS, talks=600):
             ("挪了的，开着都做成、关着都做不成（没有毛病的世界，不看东西的策略）", not flat(B), f"12 个编号 × 15 格 × 两支；不对的 {flat(B)[:3] or 0}"),
             ("随便乱说，什么都没偏：开着和关着逐字节相同", not c and all(heard_[f"听到 {k}"] for k in ("refused", "ask", "paused", "unpaused", "cancelled", "handback", "clear", "done", "picked")), f"{talks} 局、{heard_['步']:,} 步；不同的 {c[:3] or 0}；{dict(heard_)}"),
             ("边上的情形，该怎样都是手算的", not E, f"不对的 {E[:4] or 0}"),
+            ("继续的头一步就合爪、张爪：补完还欠多少，两份统计程序都和手算的一样，改回原来的读法都查得出", not W, f"{len(LATE)} 种 × 两份；手算 {OWES:g} 毫米，原来的读法 {OWES_OLD:g}；不对的 {W[:4] or 0}"),
             ("故意弄错一：源码改一处再跑，该抓的那一条都抓住", not miss(MUTANTS, M), f"{len(MUTANTS)} 种，没抓住的 {miss(MUTANTS, M) or 0}。{told(MUTANTS, M)}"),
             ("故意弄错二：记录被改了，该抓的那一条都抓住", not miss(DATA_FAULTS, D), f"{len(DATA_FAULTS)} 种，没抓住的 {miss(DATA_FAULTS, D) or 0}。{told(DATA_FAULTS, D)}"),
             ("和旧记录比的几条、两支之间：没改过的都过，改一处都抓得住", all(ok for _, ok in P_), f"{len(P_)} 种，不对的 {[k for k, ok in P_ if not ok] or 0}")]
