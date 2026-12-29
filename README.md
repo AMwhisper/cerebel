@@ -48,7 +48,7 @@ can check progress about once a second and react to events between checks.
 - The policy uses frozen CLIP text embeddings, sets of object and site tokens, fixture joint values
   and proprioception. Training uses replayed demonstrations and counterfactual changes to
   task-irrelevant fixtures and objects. [Data pipeline](docs/data.md)
-- A scripted planner or a multimodal model via the OpenAI API selects instructions.
+- Instructions come from a scripted planner, typed commands or a multimodal model via the OpenAI API.
   The model can inspect the front camera and react to events. [Planner details](docs/upper.md)
 
 ### Interfaces
@@ -60,21 +60,67 @@ converts motion commands to the selected control mode and rejects unsupported co
 
 ## Second-generation research roadmap
 
-The current policy can put a bowl on the stove, but it has no command for “pick up the bowl
-and wait for a destination.” Can Cerebel extract that skill from full demonstrations,
-practice a sequence taught by the planner and perform it independently after a restart?
+The first-generation policy can put a bowl on the stove. It has no command for “pick up the bowl
+and wait for a destination,” and it usually fails once an object has been moved a few centimeters.
+We first expanded the training set with generated demonstrations, hoping the policy would learn to
+follow a displaced object. That [fell short of the preset criteria](docs/demogen/eval.md).
+The second generation holds off on retraining. It adds rules and memory around the same policy
+and tests them one at a time.
 
-**This is a research proposal.** V2.0–V2.5 label the planned studies.
-The [first-generation E1 evaluation](docs/demogen/eval.md) measures task success and how
-the arm follows a displaced object. After reviewing E1, we plan to keep the default
-first-generation diffusion policy and its matching control mode as the baseline.
+**Results are as of December 29, 2026. All come from simulation, with exact object positions
+and no perception delay.** Criteria and predictions were fixed before each run, and the results
+were recomputed independently from the raw logs. The full record is in
+[current status](docs/current.md) and the [project notes](docs/README.md), both in Chinese.
+
+### Can the arm keep up when things move?
+
+The policy weights stay the same. Cerebel measures how far an object has shifted and adjusts the
+arm's path to match, while the policy still sees positions it is used to. The table draws on four
+instructions: bowl on the stove, wine bottle on the cabinet, cream cheese in the bowl, and bowl on
+the plate. The first three test a moved target object and the last two a moved destination.
+Every shift is 5 cm, horizontal.
+
+| Situation | Baseline | With correction |
+|---|---|---|
+| Nothing moved | 1,376/1,600 (86%) | 1,472/1,600 (92%) |
+| Target object moved before the start | 151/598 (25%) | 493/598 (82%) |
+| Destination moved before the start | 70/400 (18%) | 349/400 (87%) |
+| Target object slides while the arm reaches for it | 145/598 (24%) | 505/598 (84%) |
+| Destination slides while the object is carried | 73/400 (18%) | 360/400 (90%) |
+
+- The first three rows compare the default behavior with [correcting while moving](docs/gen2/walk.md),
+  which measures positions once at the start and once after pickup. The last two compare that
+  version with [measuring again at every step](docs/gen2/again.md).
+- With nothing moved, most of the gain comes from putting the cream cheese in the bowl.
+- The later an object slides, the harder it is to follow. In the hardest case, bowl on the plate,
+  success drops to 111/200.
+- Position errors of 10 mm still met the criteria, while 15 mm did not. This was
+  [tested](docs/gen2/blur.md) on an earlier version that [stops to align](docs/gen2/align.md).
+- Nothing checks for obstacles along the path yet.
+- **This correction layer is still a candidate. The default pipeline does not use it.**
+
+### Holding, pausing and remembering
+
+| Ability | Result |
+|---|---|
+| [Pick up and wait](docs/gen2/pick_wait.md) | Say “pick up the bowl,” wait 4 seconds, then name a place. For 167 of 200 pickups, the stove, cabinet top and plate all succeeded from the same grasp |
+| [Pause and resume](docs/gen2/stop_go.md) | Across 11 instructions, pause for 4 seconds partway through, then continue. 793 of 967 succeeded, against 807 for the same episodes without a pause |
+| [Teach once, keep after a restart](docs/gen2/skill_memory.md) | Cerebel places the bowl and turns on the stove in the order it was taught. Out of 200 matched pairs, 188 succeeded in both orders |
+| [Lift before moving on](docs/gen2/retreat.md) | For placing the bowl on the cabinet and then turning on the stove, full-sequence success rose from 338/400 to 352/400 |
+| [Tell when the bowl has settled](docs/gen2/confirm_results.md) | Uses observations only, with no simulator signal. The first “settled” report is better timed, but full task chains [showed no difference](docs/gen2/handoff.md) |
+
+Ideas that missed their criteria are documented too, and none is in use:
+[using less force while repositioning](docs/gen2/reposition_cap.md),
+[restoring the pre-pause view on resume](docs/gen2/resume_feel.md),
+[coasting to a stop](docs/gen2/coast.md) and [rejoining the original motion](docs/gen2/rejoin.md).
 
 ### Proposed architecture for skill learning
 
 The planner specifies the goal and object, judges final success and can take over.
 Cerebel uses numeric scene state from fast perception and proprioception to assess each
-skill and decide whether to continue, switch, stop or request help. Dotted arrows show
-how demonstrations and practice inform learning.
+skill and decide whether to continue, switch, stop or request help. Most of the solid arrows
+now have a first version built from hand-written rules. Dotted arrows show how demonstrations
+and practice would inform learning. That part, and requesting help, have not started.
 
 ```mermaid
 flowchart TB
@@ -94,46 +140,42 @@ flowchart TB
     A -. Practice outcomes .-> C
 ```
 
-### Research stages
+### What still needs testing
 
-- **V2.0 · Assess skill outcomes.** Use existing task-chain logs to test whether observation
-  history alone reveals an open drawer, a secure grasp or a bowl resting inside the drawer.
-  Measure premature stops, missed completions and delay. The simulator would still supply
-  poses, with its completion signals reserved for labeling and scoring.
-- **V2.1 · Learn when to switch skills.** Freeze the motion policy for the first simulation
-  experiment. From the same point in a drawer pull, switch to bowl placement immediately
-  or pull a little farther. Give both branches the same step budget and score the final placement.
-  If the better choice depends on observable cues that simple rules miss, teach the selector
-  to imitate the planner. Then compare learning through practice against two baselines,
-  further imitation on an equal budget and a tuned rule. If a fixed opening threshold suffices
-  or the benefit is unclear, prioritize bowl pickup.
-- **V2.2 · Discover and reuse actions.** This study can proceed independently. Start with
-  demonstrations of placing a bowl on the stove, cabinet top or plate. First split each
-  demonstration at events such as the gripper closing and the bowl starting to move with the
-  hand. Test whether the resulting pickup skill works on its own. Then look for recurring
-  patterns of relative motion without task IDs or phase labels. Compare automatic segmentation
-  with fixed-length and event-based splits under the same conditions.
-- **V2.3 · Learn when to request help.** Predict risk while letting each attempt run to see
-  how often a warning would interrupt a successful recovery. Then compare independent success
-  across all attempts, unnecessary handoffs and steps saved under the same takeover budget.
-- **V2.4 · Learn from missed placements.** First check that the policy can accept an explicit
-  target and that controlled releases yield a range of predictable landing positions. Relabel
-  a training copy with the actual resting position, excluding slips and bounces. Keep the
-  original failure on record. At execution time, use only the requested target and observations
-  available so far. Test transfer to the middle drawer before any practice there, then measure
-  adaptation separately.
-- **V2.5 · Retain skills.** Verify each skill from new starting states before recording its
-  preconditions, expected effect and limits. After a restart, test new combinations and
-  recheck existing skills. Restore the earlier policy to see whether the gains disappear.
+The next step is **perception delay and frame-to-frame jitter**. Real pose trackers have both,
+and none of the results above account for them.
+
+- **V2.0 · Assess skill outcomes.** Hand-written rules can already tell from observations alone
+  whether the bowl is held securely and whether it has settled. Simulator signals still decide
+  whether a drawer is open and whether an instruction is complete.
+- **V2.1 · Learn when to switch skills.** Not started. The plan is to freeze the motion policy and,
+  from the same point in a drawer pull, compare switching to bowl placement immediately with
+  pulling a little farther. If the better choice depends on observable cues that simple rules miss,
+  Cerebel would learn to choose. If a fixed opening threshold suffices, there is nothing to learn.
+- **V2.2 · Discover and reuse actions.** By borrowing a full pick-and-place instruction, Cerebel can
+  already stop once the bowl is secure and change the destination. The policy still has no separate
+  pickup skill. The search for recurring segments has not started. It would run without task IDs or
+  phase labels and be compared with fixed-length and event-based splits under the same conditions.
+- **V2.3 · Learn when to request help.** Not started. First predict risk while letting each attempt
+  run, to see how often a warning would interrupt a successful recovery. Then compare independent
+  success, unnecessary handoffs and steps saved under the same takeover budget.
+- **V2.4 · Learn from missed placements.** Not started. First check that landing positions are
+  predictable and varied enough, and that the policy can accept an explicit target. Then relabel a
+  training copy with the actual resting position and keep the original failure on record.
+- **V2.5 · Retain skills.** A taught sequence can be saved as a card and followed after a restart.
+  Teaching currently means filling in a form. No language model is involved yet, and motions learned
+  through practice are not saved.
 
 ### Two independent demonstrations
 
-1. **Reuse a skill.** Say “pick up the bowl” without specifying a destination. Once Cerebel
-   reports a secure grasp, wait a random interval. From the same state, ask for the plate
-   in one trial and the stove in another. Verify both placements without a second grasp.
-2. **Retain a routine.** After a restart, say “put the bowl in the top drawer” once.
+1. **Reuse a skill: a basic version works in simulation.** Say “pick up the bowl.” After a secure
+   grasp, wait 1, 4 or 10 seconds, then place it on the stove, cabinet top and plate from that same
+   state. All three placements succeeded for 164 to 168 of 200 pickups at each wait. The waits were
+   fixed, not yet random.
+2. **Retain a routine: not done yet.** After a restart, say “put the bowl in the top drawer” once.
    Start with the drawer open in one trial and closed in another. Give no further guidance.
    Count requests for help and planner takeovers separately from independent success.
+   So far this works only for a shorter routine, placing the bowl and turning on the stove.
 
 Once both tests pass, replace the original bowl-placement step with the newly extracted skills
 and retest the full sequence. A later test will pair each of two observed bottle grasps
@@ -203,6 +245,7 @@ python -u scripts/eval_libero.py --ckpt runs/libero/names_aug_objaug/ep0100.pt  
 ```bash
 python -m cerebel.runtime                # runtime self-check (fake environment + fake policy)
 python -u scripts/run_chain.py --ckpt runs/libero/names_aug_objaug/ep0100.pt --chain C3 --reposition   # scripted high level issues two instructions in turn
+python -u scripts/chat_entry.py          # type commands while the arm is moving, including stop; offline, no LLM (--no_show: no window)
 
 export OPENAI_API_KEY=...
 python -m cerebel.upper                  # high-level self-check (offline)
@@ -211,6 +254,9 @@ python -u scripts/chat_upper.py          # interactive mode: type goals in the t
 ```
 
 `--reposition` moves the arm to the next skill's start region before switching skills. In interactive mode the scene keeps its state between goals; commands are `/reset [n]`, `/state`, `/help`, `/quit`. It raises LIBERO's step limit and is for demos only.
+
+`chat_entry.py` runs offline and calls no language model. You can type while the arm is moving to stop, cancel, resume or change the destination.
+After picking up the bowl it holds still and asks where to put it. It understands a fixed set of Chinese phrases; the [runtime notes](docs/runtime.md) (in Chinese) list them along with the limits.
 
 ## Observation and actions
 
@@ -241,18 +287,18 @@ cerebel/
 ├── src/cerebel/
 │   ├── protocols.py        # data types and protocols: Scene, Planner, MiddleLayer
 │   ├── control.py          # control adapter: motion command → environment control command
-│   ├── runtime/            # middle layer Cerebel, stall detection, repositioning, run loop
-│   ├── upper/              # high level: scripted (ScriptedPlanner) and LLM (LLMPlanner), model clients, the high level's camera view
+│   ├── runtime/            # middle layer Cerebel, stall detection, repositioning, run loop; pick-up-and-hold, skill cards, pause / resume / switch / cancel
+│   ├── upper/              # high level: scripted (ScriptedPlanner) and LLM (LLMPlanner), model clients, the high level's camera view, the relay for typed commands
 │   ├── obs/                # observation definition (shared by the runtime and the training data)
 │   ├── policies/           # Transformer diffusion policy and its normalizer; rebuilding a policy from a checkpoint
 │   ├── data/               # training datasets (LIBERO-Goal; Push-T, legacy)
 │   ├── demogen/            # demonstration generation, replay and validation
-│   ├── evaluation/         # task-chain definitions, diagnostic observation transforms, evaluation metrics, failure classification
+│   ├── evaluation/         # task-chain definitions, diagnostic observation transforms, evaluation metrics, failure classification; wiring, statistics and checks for the second-generation studies
 │   ├── interface/          # any sensor modality → tokens
 │   └── envs/
 │       ├── libero/         # LIBERO-Goal scene (Scene implementation), object tables, fixture placement, offline-tool entry point
 │       └── render.py       # video recording
-├── scripts/                # data pipeline, training, evaluation, task chains, LLM high level, interactive mode, analysis; refactor/ holds the verification tools for code changes
+├── scripts/                # data pipeline, training, evaluation, task chains, LLM high level, interactive mode, analysis; gen2_*.py run the second-generation studies; refactor/ holds the verification tools for code changes
 ├── docs/                   # architecture, experiments and verification notes (Chinese)
 ├── tests/                  # unit tests: python tests/<file>.py or pytest tests/
 ├── runs/                   # checkpoints and logs, not tracked by git
@@ -277,4 +323,5 @@ The Push-T parts — `cerebel/data/pusht.py`, `cerebel/policies/diffusion/unet.p
 
 - Keep the core independent of ROS by running the ROS 2 bridge in a separate process.
 - Compare providing only the planner's chosen object and target with providing all objects.
-- Test perception noise, paraphrased instructions and skill–object combinations unseen in training.
+- Test paraphrased instructions and skill–object combinations unseen in training.
+- Test continuously moving objects, orientation errors and a real pose tracker.
