@@ -101,6 +101,12 @@ Every shift is 5 cm, horizontal.
   points with nothing moved and +1.0 with a slide partway through, at 0.1 s of delay and 2 mm of
   jitter (standard deviation per axis). At 0.2 s and 5 mm the changes were −2.4 and −1.4, the first
   with a 95% interval reaching down to −4.4, close to the limit of −5.
+- In [tests of waiting, switching targets, resuming after a pause and chaining
+  instructions](docs/gen2/in_flow.md), turning the correction on raised completion rates by 38.5 to
+  62.3 percentage points across five groups with a planned 5 cm shift, and by 3.9 points without
+  one. One criterion was not met: the share of runs ending with another object displaced or tilted
+  changed by an estimated +1.25 points (95% interval −0.23 to +2.81), and the upper bound had to
+  stay below +2.
 - Nothing checks for obstacles along the path yet.
 - **This correction layer is still a candidate. The default pipeline does not use it.**
 
@@ -147,10 +153,11 @@ flowchart TB
 
 ### What still needs testing
 
-Measuring again at every step has only been tested on one instruction at a time. Changing targets,
-pausing and resuming across several instructions remain untested. With jitter, the built-in stall
-detector missed every episode that the same rule flags on exact positions, so it needs its own test
-before anything relies on it.
+When a bowl task followed bottle placement, the hand moved toward the next task without first
+withdrawing. Of 553 runs where the robot reported placing the bottle on the cabinet, 251 no longer
+met that condition at the end. This happened both with and without the correction. We plan to study
+how the hand can withdraw. With jitter, the built-in stall detector missed every episode that the
+same rule flags on exact positions, so it needs its own test before anything relies on it.
 
 - **V2.0 · Assess skill outcomes.** Hand-written rules can already tell from observations alone
   whether the bowl is held securely and whether it has settled. Simulator signals still decide
