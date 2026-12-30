@@ -155,9 +155,14 @@ flowchart TB
 
 When a bowl task followed bottle placement, the hand moved toward the next task without first
 withdrawing. Of 553 runs where the robot reported placing the bottle on the cabinet, 251 no longer
-met that condition at the end. This happened both with and without the correction. We plan to study
-how the hand can withdraw. With jitter, the built-in stall detector missed every episode that the
-same rule flags on exact positions, so it needs its own test before anything relies on it.
+met that condition at the end. This happened both with and without the correction. In a [follow-up
+test](docs/gen2/leave.md) with 800 matched pairs across four sequences, opening the gripper and
+lifting before moving sideways increased the number of runs ending with the bottle on the cabinet
+from 373 to 681. Full-sequence successes rose from 239 to 410. The hand finished repositioning
+within 30 mm of the next starting point in 426 runs versus 438 at baseline. This missed the required
+improvement, so the default flow remains unchanged. With jitter, the built-in stall detector missed
+every episode that the same rule flags on exact positions, so it needs its own test before anything
+relies on it.
 
 - **V2.0 · Assess skill outcomes.** Hand-written rules can already tell from observations alone
   whether the bowl is held securely and whether it has settled. Simulator signals still decide
