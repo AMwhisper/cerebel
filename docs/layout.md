@@ -21,6 +21,7 @@ cerebel/
 │   │   ├── pickwait.py      # 拿起、停住、等着，再接着做：HoldMiddle（Cerebel 的子类）、SlotMiddle（照带空位的卡片做）、LiftOff（放完先抬手的配置，默认不用）；不从 __init__ 导出
 │   │   ├── pause.py         # 停、继续、换、取消：套在执行器外面的一层 Pausable，默认不装，现在没有入口用它；不从 __init__ 导出（设计见 gen2/stop_go.md）
 │   │   ├── follow.py        # 边走边对，每一步重新量：套在执行器外面的一层 Follow（Pausable 的子类）和只算账的 Ledger，不认物体、不认句子，表和数由外面给；默认不装，没有入口用它；不从 __init__ 导出（设计见 gen2/in_flow.md）
+│   │   ├── leave.py         # 放完先退开：移位器的子类 LeaveFirst（横着走以前先松手、直着往上离开）和中间层的子类 LeaveMiddle（什么时候算走过了、没退开当步交还），不认物体、不认句子，数由外面给；默认不装，没有入口用它；不从 __init__ 导出（设计见 gen2/leave.md）
 │   │   ├── stall.py         # StallDetector 与停滞检测的默认参数
 │   │   ├── reposition.py    # Repositioner：移到起始区域的固定末端增量动作（EefDelta，米 / 弧度）
 │   │   └── loop.py          # run_episode：上层、中间层、控制适配层、环境的同步循环；循环持有环境最新返回的状态
@@ -159,6 +160,11 @@ cerebel/
 │   │   ├── inflow.py        # R 的接线：说话的剧本（Script）、滑的那一层（Glide）、看这一步是谁发的（Eye）、多记的几列；甲把新的那层放进 P、gen2_feel、旧入口的接线里
 │   │   ├── inflow_stats.py  # R 的核对（清单从设计原文读；照新入口的规矩另写的一台状态机 Story，从状态、整口动作、说的话正着推；账另推）、数法、七条和第六条、预测、报表；不导入中间层，转动用 scipy
 │   │   ├── inflow_synth.py  # R 的合成检查：接口照真的来的假世界，旧记录由旧的接线造；边上的情形照手算、随便乱说、源码改一处再跑、记录被改了：python -m cerebel.evaluation.inflow_synth
+│   │   ├── leave_flow.py    # 放完先退开（S）四支的数（现在、退开、只松手、抬 6 厘米）、怎么装、装的时候查什么：middle(支) 交给 entry_rig.assemble 的 middle；默认不装，没有别处用
+│   │   ├── leave_design.py  # S：每一格的剧本、两批清单、开局平移 0 的是哪几样、封存清单，都是跑批这边用的（设计见 gen2/leave.md）
+│   │   ├── leave.py         # S 的接线：只多记东西的中间层（Seen）、多记的几列（LeaveLog）、有一格要等 80 步的剧本；说话、看谁发的、摆场景照 R
+│   │   ├── leave_stats.py   # S 的核对（清单、规矩里的数从设计原文和登记读；R 那台状态机的一份拷贝，移位照登记另写）、数法、五条、预测、报表；不导入中间层，转动用 scipy
+│   │   ├── leave_synth.py   # S 的合成检查：R 的假世界加抽屉、酒架、够不着；边上的情形和取值时刻照手算，随便乱说，源码改一处再跑，记录被改了：python -m cerebel.evaluation.leave_synth
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
@@ -220,6 +226,8 @@ cerebel/
 │   ├── gen2_late_recount.py # Q：另写的一份重算（报表的数、逐局的账、门、认、响应、推的、碰着什么，准和外面的参照也数），转动自己写，不导入 cerebel
 │   ├── gen2_inflow.py       # 接进流程（R）：synth / run off、single、apart、calm、moved → verify；甲三批和旧记录有一个数不同就停，核对没全过不出表
 │   ├── gen2_inflow_recount.py # R：另写的一份重算（报表的数、逐局的每一项，停住和移位的命令），转动自己写，不导入 cerebel
+│   ├── gen2_leave.py        # 放完先退开（S）：synth / run check、main → verify；甲和 R 的旧记录有一个数不同就停，核对没全过不出表
+│   ├── gen2_leave_recount.py # S：另写的一份重算，每一段移位从状态自己推，转动自己写，不导入 cerebel
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示
