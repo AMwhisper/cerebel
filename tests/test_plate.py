@@ -69,9 +69,10 @@ def test_hand_worked_cases():
 
 def test_every_deliberate_error_is_caught():
     got = syn.faults(3)
-    assert [(a, b) for a, b, ok in got if not ok] == [] and sum("什么都没弄错" in a for a, _, _ in got) == 9
+    assert [(a, b) for a, b, ok in got if not ok] == [] and sum("什么都没弄错" in a for a, _, _ in got) == 10
     said = [a for a, _, _ in got]
     assert {"图没翻正", "上下少半格", "左右少半格", "深度没换成米", "深度画了 site", "图晚一步", "圈的是碗", "最大面积重找时清掉了", "沿用的当新鲜", "超过 4 步还算", "关门那一步也算", "拿真值当眼睛的数", "后面的帧漏进来", "编号错位"} <= set(said)      # 设计第 8 节第 8 条的每一种，加小克补的那一种
+    assert {f"修订那一条：{x}" for x in ("彩色差 2 级", "证据放成相邻那一帧的图")} <= set(said)
 
 
 def test_the_layers_are_named_alike():
@@ -135,6 +136,23 @@ def test_only_the_finder_may_change(script, monkeypatch):
     for diff, ok in (("", True), (head + "-FINDER = None  # a\n+FINDER = \"owl\"  # a\n", True), (head + "-FINDER = None  # a\n+FINDER = \"sam\"  # a\n", False), (head + "-WAIT = 10\n+WAIT = 9\n", False), (head + "-FINDER = None  # a\n+FINDER = \"owl\"  # a\n+x = 1\n", False)):
         said["diff"] = diff
         assert script.but_finder("a") is ok, diff
+
+
+def test_the_amendment_is_only_that(script):
+    """修订：放行的正好是写下的 8 帧；数据跑完以后许改的文件、动过的函数都写死；补的第 6 条原文没有动。"""
+    text = (ROOT / pd.DOC).read_text()
+    assert pt.let_through() == [("here", 127, 45), ("moved", 21, 15), ("moved", 35, 29), ("moved", 62, 50), ("moved", 127, 42), ("moved", 127, 45), ("slide", 12, 74), ("slide", 127, 45)]
+    assert set(script.CHECKERS) == {"scripts/gen2_plate.py", "src/cerebel/evaluation/plate_stats.py", "src/cerebel/evaluation/plate_synth.py", "tests/test_plate.py"} and all(f"`{p}`" in text for p in script.CHECKERS) and script.RETOLD == {"twins", "let_through", "apart", "proof"} and script.AFRESH == "synth_b"
+    assert "所以圈好档那一趟重新画，每帧彩色、深度的摘要必须和名字档的相同，有一帧不同就停。" in text.split("# 修订：")[0]
+    a = "x = 1\n\n\ndef f():\n    return 1\n\n\ndef twins():\n    return 2\n"
+    assert script.pieces(a) == {"x = 1": "x = 1", "f": "def f():\n    return 1", "twins": "def twins():\n    return 2"}
+    old = pt.load
+    two = np.zeros((2, 8, 8, 3), np.uint8)
+    two[1, 3, 4, 2] = 1
+    shas, outline = tuple(pl.digest(x) for x in two), np.zeros((8, 8), bool)
+    assert pt.proof(two, shas, outline) == ([], 1, 1, 0) and pt.proof(two[::-1], shas, outline)[0] == [] and pt.load is old
+    outline[3, 4] = True
+    assert pt.proof(two, shas, outline)[3] == 1 and pt.proof(two, (shas[0], "0" * 16), outline)[0] and pt.proof(two[[0, 0]], shas, outline)[0] and pt.proof(two * 2, tuple(pl.digest(x) for x in two * 2), outline)[0] == ["差 2 级"]
 
 
 def test_picks_for_the_figures(script):

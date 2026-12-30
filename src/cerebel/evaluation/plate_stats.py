@@ -195,8 +195,31 @@ def sourced(rec, x, plan, num):
 
 
 def twins(a, b):
-    """名字档、圈好档是同一批图：每帧彩色、深度的摘要，真轮廓、真盘子都逐位相同 → 问题。"""
-    return [w for k, w in (("rgb_sha", "彩色"), ("depth_sha", "深度"), ("truth", "真轮廓"), ("plate", "真盘子")) if not np.array_equal(a[k], b[k])]
+    """名字档、圈好档是同一批图：每帧深度的摘要，真轮廓、真盘子都逐位相同 → 问题。彩色照修订那一条另核，见 apart、proof。"""
+    return [w for k, w in (("depth_sha", "深度"), ("truth", "真轮廓"), ("plate", "真盘子")) if not np.array_equal(a[k], b[k])] + ([] if len(a["rgb_sha"]) == len(b["rgb_sha"]) else ["帧数"])
+
+
+def let_through():
+    """修订里放行的那几帧，从文档读 → [(格, 编号, 第几帧)]。"""
+    after = text().split("# 修订：“同一批图”那一条", 1)[1]
+    return sorted((c, int(e), int(n)) for c, e, ns in re.findall(r"^   - (here|moved|slide) (\d{3})：第 ([\d、]+) 帧$", after, re.M) for n in ns.split("、"))
+
+
+def apart(a, b):
+    """两份里彩色摘要不同的是哪几帧。"""
+    return np.flatnonzero(a["rgb_sha"] != b["rgb_sha"]).tolist()
+
+
+def proof(two, shas, outline):
+    """修订第 3 条：两张重画的图自己作证。摘要现算，一张等于名字档存的、一张等于圈好档存的；再直接比 → (问题, 最多差几级, 几个像素不同, 其中几个在真轮廓里)。"""
+    two = np.asarray(two)
+    if two.dtype != np.uint8 or two.ndim != 4 or two.shape[0] != 2 or two.shape[1:3] != outline.shape or two.shape[3] != 3:
+        return ["不是两张图"], None, None, None
+    said = [sha_of(f"{p.dtype.str}{p.shape}".encode() + np.ascontiguousarray(p).tobytes())[:16] for p in two]
+    gap = np.abs(two[0].astype(int) - two[1])
+    where = gap.any(-1)
+    bad = [] if sorted(said) == sorted(map(str, shas)) and len(set(said)) == 2 else ["两张图的摘要对不上两档存的"]
+    return bad + ([] if gap.max() <= 1 else [f"差 {gap.max()} 级"]), int(gap.max()), int(where.sum()), int((where & outline).sum())
 
 
 EYE = ("n", "pos", "of", "fresh", "why", "score", "count", "area", "big", "big_of", "spot", "looked", "found", "box", "box_score", "ring", "inside_n")      # 眼睛报的，不含耗时

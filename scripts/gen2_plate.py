@@ -7,6 +7,7 @@
     python scripts/gen2_plate.py pick          # 照登记 h 从开发里定用哪一个认名字的；只印结论，改 plate_design.FINDER 要另外提交
     python scripts/gen2_plate.py run name      # 正式：名字档 359 局，单进程，计时
     python scripts/gen2_plate.py run true|none|gone|peek      # 圈好档、没有盘子、拿走又放回、没有偷看那 6 局
+    python scripts/gen2_plate.py twins         # 修订那一条：放行的那 8 帧各把两种样子重画出来，存 twins/
     python scripts/gen2_plate.py verify        # 从头核，出三条判据和全部报表 → report/
     python scripts/gen2_plate.py figs          # 照登记写死的次序挑 8 张图 → report/figs/
     （golden 用 scripts/refactor/run_golden.sh runs/refactor_golden/gen2_plate/<哪一次>，动手以前和每次提交以后各录一次；verify 会核）
@@ -37,7 +38,10 @@ from cerebel.evaluation.batch import load_json
 from cerebel.perception.look import FILES, WEIGHTS
 
 BASE = Path(pd.OUT)
-GOLDEN, GOLDENS = "runs/refactor_golden/ref", [f"runs/refactor_golden/gen2_plate/{x}" for x in ("before", "registered", "code", "finder")]
+GOLDEN, GOLDENS = "runs/refactor_golden/ref", [f"runs/refactor_golden/gen2_plate/{x}" for x in ("before", "registered", "code", "finder", "amended", "amended_code")]
+AFRESH = "synth_b"                                                  # 修订以后重做的合成检查；原来的 synth/ 不动
+CHECKERS = ("scripts/gen2_plate.py", "src/cerebel/evaluation/plate_stats.py", "src/cerebel/evaluation/plate_synth.py", "tests/test_plate.py")      # 数据跑完以后只许改这四个，名字写死
+RETOLD = {"twins", "let_through", "apart", "proof"}                 # plate_stats.py 里改过的、新加的函数，只有这几个
 ELSE = Path(__file__).with_name("gen2_plate_recount.py")
 dump = lambda x: json.dumps(tame(x), ensure_ascii=False, indent=1, allow_nan=False) + "\n"
 
@@ -99,6 +103,22 @@ def but_finder(commit, now="HEAD"):
     diff = subprocess.run(["git", "diff", "-U0", commit, now, "--", "src", "scripts"], capture_output=True, text=True, check=True).stdout.splitlines()
     lines = [x for x in diff if x[:1] in "+-" and not x.startswith(("+++", "---"))]
     return all(re.match(r'^[+-]FINDER = (None|"gdino"|"owl")\s', x) for x in lines) and len(lines) in (0, 2)
+
+
+def pieces(text):
+    """源码里最外一层的每一样 → {名字或者那一句: 原文}。"""
+    import ast
+    return {getattr(k, "name", None) or ast.unparse(k): ast.get_source_segment(text, k) for k in ast.parse(text).body}
+
+
+def code_since(data):
+    """跑批那个提交以后改了什么：只有核对用的那四个文件；plate_stats.py 里除了比两份的，别的一字没变；重做的合成检查就是现在的代码 → (对不对, 说明)。"""
+    names = subprocess.run(["git", "diff", "--name-only", data, "HEAD", "--", "src", "scripts", "tests"], capture_output=True, text=True, check=True).stdout.split()
+    p = CHECKERS[1]
+    a, b = pieces(subprocess.run(["git", "show", f"{data}:{p}"], capture_output=True, text=True, check=True).stdout), pieces(Path(p).read_text())
+    moved = {k for k in {*a, *b} if a.get(k) != b.get(k)}
+    r = load_json(BASE / AFRESH / "report.json")
+    return set(names) <= set(CHECKERS) and moved == RETOLD and r["passed"] and batch.same_code(r["commit"]), f"{data[:7]} 以后改了 {'、'.join(names)}；plate_stats.py 里动过的只有 {'、'.join(sorted(moved))}；{AFRESH} 在 {r['commit'][:7]}"
 
 
 def needs(*what):
@@ -384,7 +404,7 @@ def check(n_jobs):
 # 从头核
 # ======================================================================
 RULES = (("齐全", "9. 齐全：照登记的清单，每个文件都在；编号、旧记录、提交、模型、权重的版本"), ("摆回去", "1. 画的时候每一帧再核：设施、整份状态、四样东西的世界位置、真盘子"), ("送过什么", "5. 真值没漏：送给眼睛的只有图、深度、标定、名字，真轮廓只有圈好档第 0 帧一次；它的进程里没有不该有的模块"),
-         ("整张图", "存了整张图的那几局：摘要、圈里的深度、真轮廓和逐帧记的相同"), ("同一批图", "5. 圈好档重画的和名字档逐帧相同：彩色、深度的摘要，真轮廓，真盘子"), ("没有偷看", "4. 没有偷看：从选好的那一帧起换成乱码，前面的一个数不变（耗时不算）"))
+         ("整张图", "存了整张图的那几局：摘要、圈里的深度、真轮廓和逐帧记的相同"), ("同一批图", "5. 圈好档重画的和名字档逐帧逐位相同：深度的摘要，真轮廓，真盘子（彩色照修订另核，见下一条）"), ("没有偷看", "4. 没有偷看：从选好的那一帧起换成乱码，前面的一个数不变（耗时不算）"))
 
 
 def check_one(plans, x):
@@ -411,7 +431,7 @@ def check_one(plans, x):
         got = pt.twins(rec, pt.load(other)) if other.exists() else ["名字档那一份没有"]
         bad += [("同一批图", name, w) for w in got]
         n["同一批图 帧"] += len(rec["n"])
-    return {"n": n, "owed": owed, "bad": bad, "row": pt.brief(rec, x, old, num)}
+    return {"n": n, "owed": owed, "bad": bad, "row": pt.brief(rec, x, old, num) | ({"apart": pt.apart(pt.load(other), rec)} if twin and other.exists() else {})}
 
 
 def audit(X, n_jobs):
@@ -489,10 +509,68 @@ def peeks():
     return bad, len(pd.PEEK), frames
 
 
+def evidence(cell, e, n):
+    return BASE / f"twins/{cell}_ep{e:03d}_n{n:03d}.npz"
+
+
+def paired(rows):
+    """修订那一条：彩色摘要不同的正好是放行的那几帧；每一帧两张图现算、现比 → (过没有, 说明, 逐帧的)。"""
+    want, got, bad, each = pt.let_through(), sorted((r["cell"], r["episode"], n) for r in rows if r["part"] == "true" for n in r.get("apart", ())), [], []
+    bad += [f"多出来的 {x}" for x in got if x not in want] + [f"少了的 {x}" for x in want if x not in got]
+    for c, e, n in want:
+        p, (a, b) = evidence(c, e, n), (pt.load(BASE / f"main/steps/{c}_{t}_ep{e:03d}.npz") for t in ("name", "true"))
+        if not p.exists():
+            bad.append(f"{p.name} 没有证据")
+            continue
+        with np.load(p) as z:
+            w, most, many, on = pt.proof(z["two"], (a["rgb_sha"][n], b["rgb_sha"][n]), pt.rings(a, "truth", [n])[0])
+        bad += [f"{p.name} {x}" for x in w]
+        each.append([c, e, n, most, many, on])
+    ok = not bad and len(each) == len(want) == 8
+    return ok, f"{len(got)} 帧；最多差 {max((x[3] or 0 for x in each), default=None)} 级，最多 {max((x[4] or 0 for x in each), default=None)} 个像素，落在盘子真轮廓里的 {sum(x[5] or 0 for x in each)} 个 {bad[:3] or ''}", each
+
+
+def redraw(job):
+    """把放行的一帧反复重画，两种样子都画出来为止 → 名字档那一张、圈好档那一张（没画出来是 None），画了几次。"""
+    (c, e, n), shas, most = job
+    from cerebel.evaluation import plate as pl
+    stage, got, k = HELD["stage"], {}, 0
+    while len(got) < 2 and k < most:
+        if k % 100 == 0:
+            stage.open({"cell": c, "source": pd.source(c, e)})
+        stage.put(max(n - 1, 0) if k % 2 else n)
+        if k % 2:
+            stage.scene.render(pd.CAMERA, pd.SIZE)
+        else:
+            im = stage.shoot(n)["rgb"]
+            if pl.digest(im) in shas:
+                got.setdefault(pl.digest(im), im)
+        k += 1
+    return got, k
+
+
+def twin_pictures(n_jobs):
+    from multiprocessing import get_context
+    batch.need_clean()
+    lines = [(c, e, n, *(str(pt.load(BASE / f"main/steps/{c}_{t}_ep{e:03d}.npz")["rgb_sha"][n]) for t in ("name", "true"))) for c, e, n in pt.let_through()]
+    with get_context("spawn").Pool(n_jobs, set_stage) as pool:
+        for c, e, n, a, b in lines:
+            t0, got = time.time(), {}
+            while len(got) < 2 and time.time() - t0 < 600:
+                for g, _ in pool.map(redraw, [((c, e, n), (a, b), 2000)] * n_jobs, chunksize=1):
+                    got.update(g)
+            if len(got) < 2:
+                raise SystemExit(f"{c} {e:03d} 第 {n} 帧十分钟没有把两种样子都画出来：停")
+            batch.save_once(evidence(c, e, n), {"two": np.stack([got[a], got[b]]), "meta": np.array(json.dumps({"cell": c, "episode": e, "n": n, "git_commit": batch.head()}))}, 0)
+            print(evidence(c, e, n).name, flush=True)
+    return True
+
+
 def verify(n_jobs):
     """每一条都核完再一起看，有一条不过就停、不写报表。"""
     batch.need_clean()
-    needs("synth", "check")
+    if not (BASE / AFRESH / "report.json").exists():
+        raise SystemExit("合成检查还没有过，不能往下")
     before, many = sealed()
     X, num = pt.registered(), pt.rules()
     bad, n, owed, rows = audit(X, n_jobs)
@@ -514,7 +592,9 @@ def verify(n_jobs):
     mine = {c: sorted([r["episode"], r["c"], r["last"]] for r in rows if r["part"] == "name" and r["cell"] == c) for c in pt.CELLS}
     after, _ = sealed()
     gold, gold_say = golden_same()
-    first, synth = load_json(BASE / "check/report.json"), load_json(BASE / "synth/report.json")
+    first, synth = load_json(BASE / "check/report.json"), load_json(BASE / AFRESH / "report.json")
+    twin_ok, twin_say, twin_each = paired(rows)
+    since, since_say = code_since(next(iter(commits)))
     pick = load_json(BASE / "dev/pick.json")
     lone = [json.loads(x) for x in (BASE / "main/queue_name.jsonl").read_text().splitlines()]
     short = [f"{k} 应核 {owed[k]:,}，核了 {n[k]:,}" for k in owed if owed[k] != n[k]]
@@ -523,11 +603,14 @@ def verify(n_jobs):
         mine_ = [b for b in bad if b[0] == rule]
         counted = "、".join(f"{v:,} {k.split()[1]}" for k, v in n.items() if k.split()[0] == rule)
         items.append([say, not mine_ and not any(s.startswith(rule) for s in short) and bool(counted) and all(v > 0 for k, v in n.items() if k.split()[0] == rule), f"{counted}{f'（{frames} 帧）' if rule == '没有偷看' else ''} {sorted({f'{p} {w}' for _, p, w in mine_})[:3] or ''}"])
+        if rule == "同一批图":
+            items.append(["5. 圈好档重画的彩色（修订）：摘要不同的正好是登记的 8 帧；每帧两张图现算摘要、各对得上，直接比最多差 1 级", twin_ok, twin_say])
     items += [["6. P 的规矩再核一遍", not p_bad and p_many == 499, f"{p_many} 局"],
               ["主窗：三格一共几步，只有一步的是哪两局，和设计写的相同；另写的脚本逐局相同", windows == num.steps and single == num.single and other is not None and {c: sorted(other["主窗"][c]) for c in pt.CELLS} == mine, f"{'、'.join(f'{v:,}' for v in windows.values())} 步；{single}"],
               ["7. 另写的脚本逐帧重算：位置、点数、面积、历史最大和来源、新鲜没有、为什么、什么时候找、手上的数", other is not None and not other["逐帧"]["不同"] and (other["逐帧"]["局"], other["逐帧"]["帧"]) == (len(X), owed["摆回去 帧"]), err or f"{other['逐帧']['局']:,} 份、{other['逐帧']['帧']:,} 帧 {other['逐帧']['不同'][:3] or ''}"],
               ["7. 另写的脚本重算报表里的每一个数和三条判据", not diff and compared > 0, f"{compared:,} 个 {[d for d in diff[:3]] or ''}"],
-              ["8. 合成检查：手算例，假批次，故意弄错的每一种都查得出", synth["passed"], f"{len(synth['items'])} 项全过，弄错 {synth['mutants']} 种"],
+              ["8. 合成检查（修订以后重做）：手算例，假批次，故意弄错的每一种都查得出", synth["passed"], f"{len(synth['items'])} 项全过，弄错 {synth['mutants']} 种"],
+              ["9. 跑批的提交以后，只改过核对用的那四个文件；数法、判据一字没变", since, since_say],
               ["9. 没有多出来的文件；几批同一个提交，和开发、核对、合成检查的只差选模型那一个常数", there == listed and same, f"{len(there):,} 个文件；提交 {'、'.join(c[:7] for c in commits)}"],
               ["开发定的模型就是正式用的；计时那一批单进程，开跑时显卡上除了系统的桌面程序，没有别的计算程序", pick["finder"] == plans["name"]["finder"] and all(q["jobs"] == 1 and all(any(d in x for d in DESKTOP) for x in q["card before"]) for q in lone), f"{plans['name']['finder']}；{len(lone)} 次跑完；开跑时有 {[x.split(', ', 1)[1] for q in lone for x in q['card before']] or '没有'}"],
               ["设计原文没有变", pt.sha_of(pt.design()) == pt.SHA, f"{pt.BYTES:,} 字节"], ["旧记录、权重：用以后再核一遍", not before and not after and not weights() and many == 11107, f"{many:,} 个文件"], ["golden 10 组不变", gold, gold_say], ["输出不到 20 GB", room() < pd.FULL_DISK, f"{room() / 1e9:.2f} GB"]]
@@ -537,8 +620,8 @@ def verify(n_jobs):
         print("\n有问题的（前 12 条）：", *[f"- {b[0]} {b[1]} {b[2]}" for b in bad[:12]], *short, *([] if not diff else [f"- 数不同的 {len(diff)} 个：{diff[:12]}"]), "核对没有全过：停。没有写报表", sep="\n")
         return False
     out = BASE / "report"
-    batch.write_new({out / "report.json": dump({"R": R, "items": items, "finder": plans["name"]["finder"], "dev": pick, "commit": next(iter(commits)), "report commit": batch.head(), "predictions": pt.predictions(R), "queue": {p: [json.loads(x) for x in (BASE / pd.DIR[p] / f"queue_{p}.jsonl").read_text().splitlines()] for p in (*pd.PARTS, "peek")}}),
-                     out / "rows.json": dump([{k: v for k, v in r.items() if k not in ("sec", "tracked", "looked")} for r in rows]), out / "report.md": page(R, items, pick, plans["name"]["finder"], rows)})
+    batch.write_new({out / "report.json": dump({"R": R, "items": items, "finder": plans["name"]["finder"], "dev": pick, "commit": next(iter(commits)), "report commit": batch.head(), "predictions": pt.predictions(R), "twins": twin_each, "queue": {p: [json.loads(x) for x in (BASE / pd.DIR[p] / f"queue_{p}.jsonl").read_text().splitlines()] for p in (*pd.PARTS, "peek")}}),
+                     out / "rows.json": dump([{k: v for k, v in r.items() if k not in ("sec", "tracked", "looked")} for r in rows]), out / "report.md": page(R, items, pick, plans["name"]["finder"], twin_each)})
     print(f"\n核对 {len(items)} 项全过。报表写在 {out}/")
     return True
 
@@ -546,7 +629,7 @@ def verify(n_jobs):
 # ======================================================================
 # 报表的样子
 # ======================================================================
-def page(R, items, dev, finder, rows):
+def page(R, items, dev, finder, pairs):
     V, f = R["判"], lambda v, k=2: "—" if v is None else f"{v:.{k}f}"
     yes = lambda b: "过" if b else "**没过**"
     three = {(t, c): R["三格"][f"{pt.SAY[t]} {pt.SAY[c]}"] for t in ("name", "true") for c in pt.CELLS}
@@ -575,6 +658,7 @@ def page(R, items, dev, finder, rows):
     P = pt.predictions(R)
     L += ["", "## 预测", "", f"成立 {sum(p[4] for p in P)}/{len(P)}：Claude {sum(p[4] for p in P if p[0] == 'Claude')}/7，Astra {sum(p[4] for p in P if p[0] == 'Astra')}/7。", ""] + hs.table(["谁", "第几条", "说的", "实际", "成立"], [[a, b, c, d, "是" if e else "否"] for a, b, c, d, e in P])
     L += ["", "## 开发：选认名字的", ""] + hs.table(["", "40 份第一帧认错", "没有盘子的 20 局误报"], [[k, dev["wrong"][k], dev["false"][k]] for k in ("gdino", "owl")]) + ["", f"照登记的次序用 {finder}。"]
+    L += ["", "## 圈好档另画的画面，彩色和名字档不同的那几帧", "", "36,455 帧里只有这几帧；深度、真轮廓、真盘子全部逐位相同。", ""] + hs.table(["格", "编号", "第几帧", "最多差几级", "几个像素", "落在盘子真轮廓里的"], [[pt.SAY[c], f"{e:03d}", *v] for c, e, *v in pairs])
     return "\n".join(L + ["", "## 核对", ""] + hs.table(["项", "结果", "说明"], [[a, "通过" if ok else "**不通过**", c] for a, ok, c in items])) + "\n"
 
 
@@ -642,18 +726,18 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out", default=pd.OUT)
     p.add_argument("--jobs", type=int, default=None)
-    p.add_argument("what", choices=["fetch", "synth", "check", "run", "pick", "verify", "figs", "worker"])
+    p.add_argument("what", choices=["fetch", "synth", "check", "run", "pick", "twins", "verify", "figs", "worker"])
     p.add_argument("rest", nargs="*")
     a = p.parse_args()
     BASE = Path(a.out)
     if a.what == "synth":
         from cerebel.evaluation import plate_synth
-        ok = plate_synth.main(BASE / "synth", sys.modules["__main__"])
+        ok = plate_synth.main(BASE / AFRESH, sys.modules["__main__"])
     elif a.what == "worker":
         worker(a.rest[0], int(a.rest[1]), int(a.rest[2]))
         ok = True
     elif a.what == "run":
         ok = run(a.rest[0], a.jobs or pd.JOBS)
     else:
-        ok = {"fetch": lambda n: fetch(), "check": check, "pick": pick_finder, "verify": verify, "figs": figs}[a.what](a.jobs or {"check": 6}.get(a.what, 14))
+        ok = {"fetch": lambda n: fetch(), "check": check, "pick": pick_finder, "twins": twin_pictures, "verify": verify, "figs": figs}[a.what](a.jobs or {"check": 6, "twins": 8}.get(a.what, 14))
     sys.exit(0 if ok else 1)

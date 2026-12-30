@@ -467,7 +467,20 @@ def faults(n_jobs=14):
         a, b = one(name("slide", 10))[0], poke(one(name("slide", 10, "true"))[0], f)
         return {"5. 同一批图"} if pt.twins(b, a) else set()
     add("什么都没弄错（9）：圈好档和名字档是同一批图，不许响", lambda: two(lambda r: None), None)
-    add("改记录：圈好档有一帧彩色不同", lambda: two(lambda r: r["rgb_sha"].__setitem__(50, "0" * 16)), "5.")
+    add("改记录：圈好档有一帧深度不同", lambda: two(lambda r: r["depth_sha"].__setitem__(50, "0" * 16)), "5.")
+
+    def shown(by=1, n=74, shift=0, sha=None, drop=False):
+        """修订那一条：slide 012 第 74 帧，两张图自己作证。"""
+        w, z = World(), Shaky({74}, 1 if by == 0 else by)
+        for v in (w, z):
+            v.open({"cell": "slide", "source": pd.source("slide", 12)})
+        a, b = w.shoot(74), z.shoot(74)
+        two = [w.shoot(n + shift)["rgb"], z.shoot(n)["rgb"] if not shift else shaken(w.shoot(n + shift)["rgb"])]
+        two = two[:1] if drop else two[:1] * 2 if by == 0 else two
+        return {"5. 圈好档重画的彩色"} if pt.proof(np.stack(two), sha or (pl.digest(a["rgb"]), pl.digest(b["rgb"])), a["who"] == 0)[0] else set()
+    add("什么都没弄错（10）：放行的一帧，两张图都对得上、差 1 级，不许响", shown, None)
+    for what, kw in (("彩色差 2 级", {"by": 2}), ("证据放成相邻那一帧的图", {"shift": 1}), ("两张放的是同一张图", {"by": 0}), ("只有一张图", {"drop": True}), ("摘要对不上存的", {"sha": ("0" * 16, "1" * 16)})):
+        add(f"修订那一条：{what}", lambda kw=kw: shown(**kw), "5.")
     add("改记录：圈好档有一帧真轮廓不同", lambda: two(lambda r: r["truth"].__setitem__((50, 0), 1)), "5.")
     with get_context("fork").Pool(n_jobs) as pool:
         return pool.map(tried, range(len(TODO)), chunksize=1)
@@ -511,10 +524,43 @@ def poke(rec, f):
 # 假批次：照登记的清单从头走
 # ======================================================================
 WORLD = {}
+SPOT = (213, 414, 2)                                                # 假的抖动：这个像素的第三层差几级，假眼睛看不到它
+
+
+class Shaky(World):
+    """有几帧的彩色差一点，像显卡画彩色时的抖动。"""
+
+    def __init__(self, frames, by=1):
+        super().__init__()
+        self.frames, self.by = set(frames), by
+
+    def shoot(self, n):
+        s = super().shoot(n)
+        if n in self.frames:
+            s["rgb"][SPOT] = shaken(s["rgb"], self.by)[SPOT]
+        return s
+
+
+def shaken(rgb, by=1):
+    out = np.array(rgb)
+    out[SPOT] = out[SPOT] + by if out[SPOT] < 128 else out[SPOT] - by
+    return out
+
+
+def fake_twins(base, c, e, n, by=1, shift=0):
+    """假的证据：两种样子各一张。shift：放成旁边哪一帧的。"""
+    w = World()
+    w.open({"cell": c, "source": pd.source(c, e)})
+    rgb = w.shoot(n + shift)["rgb"]
+    p = Path(base) / f"twins/{c}_ep{e:03d}_n{n:03d}.npz"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(p, two=np.stack([rgb, shaken(rgb, by)]))
 
 
 def fake_one(base, commit, t):
-    world = WORLD.setdefault("w", World())
+    world, shaky = WORLD.setdefault("w", World()), [n for c, e, n in pt.let_through() if t["tier"] == pd.TRUE and t["part"] == pd.TRUE and (c, e) == (t["cell"], t["episode"])]
+    if shaky:
+        world = Shaky(shaky)
     rec, whole = one(t, world, Fake(t["finder"], pid={"peek": 2}.get(t["part"], 1), fool=t["episode"] % 5 != 0), who=stamp(commit))
     p = Path(base) / pd.path(t)
     if whole is not None:
@@ -527,13 +573,13 @@ def fake_one(base, commit, t):
 
 def whole_batch(run, n_jobs=14):
     """run：入口脚本那个模块。→ [(项, 过没有, 说明)]。"""
-    keep, out = {k: getattr(run, k) for k in ("BASE", "needs", "golden_same", "weights", "but_finder")}, []
+    keep, out = {k: getattr(run, k) for k in ("BASE", "needs", "golden_same", "weights", "but_finder", "code_since")}, []
     clean, finder = run.batch.need_clean, pd.FINDER
     commit = "假" * 40
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
         try:
-            run.BASE, run.needs, run.golden_same, run.weights, run.but_finder, run.batch.need_clean, pd.FINDER = base, lambda *a: None, lambda: (True, "假的"), lambda: [], lambda *a: True, lambda: None, "gdino"
+            run.BASE, run.needs, run.golden_same, run.weights, run.but_finder, run.code_since, run.batch.need_clean, pd.FINDER = base, lambda *a: None, lambda: (True, "假的"), lambda: [], lambda *a: True, lambda *a: (True, "假的"), lambda: None, "gdino"
             jobs = [t for p in (*pd.PARTS, "peek") for t in pd.tasks(p)]
             for p in (*pd.PARTS, "peek"):
                 d = base / pd.DIR[p]
@@ -546,7 +592,9 @@ def whole_batch(run, n_jobs=14):
             for t in pd.tasks("live"):                              # 只看清单齐不齐
                 (base / pd.path(t)).parent.mkdir(parents=True, exist_ok=True)
                 (base / pd.path(t)).write_bytes(b"")
-            for d in ("check", "synth"):
+            for c, e, n in pt.let_through():
+                fake_twins(tmp, c, e, n)
+            for d in ("check", "synth", run.AFRESH):
                 (base / d).mkdir()
                 (base / d / "report.json").write_text(json.dumps({"passed": True, "commit": commit, "items": [], "mutants": 0}))
             said = io.StringIO()
@@ -589,6 +637,29 @@ def whole_batch(run, n_jobs=14):
                     r["count"][60] += 1
                     np.savez_compressed(c, **{k: v for k, v in r.items() if k != "meta"}, meta=np.array(json.dumps(r["meta"], ensure_ascii=False)))
                 broken("一帧的点数加 1", tamper, lambda: shutil.move(away, c), "7.")
+                # 修订那一条：彩色差 2 级、没有证据、证据放成相邻那一帧的、多一帧
+                (c1, e1, n1), good = pt.let_through()[0], base / "good.npz"
+                proof_, true_ = base / f"twins/{c1}_ep{e1:03d}_n{n1:03d}.npz", base / f"main/steps/{c1}_true_ep{e1:03d}.npz"
+
+                def resha(path, n, sha):
+                    r = pt.load(path)
+                    r["rgb_sha"][n] = sha
+                    np.savez_compressed(path, **{k: v for k, v in r.items() if k != "meta"}, meta=np.array(json.dumps(r["meta"], ensure_ascii=False)))
+
+                def two_levels():
+                    shutil.copy(proof_, good)
+                    shutil.copy(true_, away)
+                    fake_twins(tmp, c1, e1, n1, by=2)
+                    with np.load(proof_) as z:
+                        resha(true_, n1, pl.digest(z["two"][1]))
+
+                def undo_two():
+                    shutil.move(good, proof_)
+                    shutil.move(away, true_)
+                broken("放行的一帧彩色差 2 级，摘要都对得上", two_levels, undo_two, "5. 圈好档重画的彩色")
+                broken("放行的一帧没有证据", lambda: proof_.rename(good), lambda: good.rename(proof_), "5. 圈好档重画的彩色")
+                broken("证据放成相邻那一帧的图", lambda: (shutil.copy(proof_, good), fake_twins(tmp, c1, e1, n1, shift=1)), lambda: shutil.move(good, proof_), "5. 圈好档重画的彩色")
+                broken("名单以外多一帧彩色不同", lambda: (shutil.copy(true_, away), resha(true_, n1 + 1, "0" * 16)), lambda: shutil.move(away, true_), "5. 圈好档重画的彩色")
                 was = pt.brief
                 broken("报表那边把过期的算成对", lambda: setattr(pt, "brief", twisted(pt, "w - of[w] > num.keep", "w - of[w] > 99").brief), lambda: setattr(pt, "brief", was), "7. 另写的脚本重算报表")
         finally:
