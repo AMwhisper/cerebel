@@ -135,7 +135,7 @@ def test_new_names_do_not_hide_the_old_ones():
 def test_nothing_else_uses_it():
     """默认不装：入口、流程、演示都没有用到；四支走同一份代码，外面套的是现在那层，边走边对关着。"""
     used = {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if re.search(r"runtime\.leave|leave_flow|import leave|evaluation\.leave|gen2_leave", p.read_text())}
-    assert used <= MINE | {"scripts/gen2_leave_recount.py"} and inspect.signature(rg.assemble).parameters["middle"].default is pickwait.HoldMiddle
+    assert used <= MINE | {"scripts/gen2_leave_recount.py", "src/cerebel/runtime/glance.py", *(f"src/cerebel/evaluation/{x}.py" for x in ("elbow_flow", "elbow", "elbow_design", "elbow_stats", "elbow_synth"))} and inspect.signature(rg.assemble).parameters["middle"].default is pickwait.HoldMiddle
     flow = inspect.getsource(lv.flow)
     assert "middle=middle(t[\"way\"], Seen), layer=Waiting" in flow and "follow" not in flow.replace("follow_chunks", "")
 

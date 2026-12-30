@@ -143,7 +143,7 @@ def test_new_names_do_not_hide_the_old_ones():
 def test_the_switch_is_off_and_nothing_else_uses_it():
     """默认关：入口、流程、演示都没有用到它；关着的那支套的就是原来的那层。"""
     used = {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if re.search(r"runtime\.follow|follow_flow|import inflow|evaluation\.inflow|gen2_inflow", p.read_text())}
-    assert used <= MINE | {"scripts/gen2_inflow_recount.py", "src/cerebel/evaluation/leave.py", "src/cerebel/evaluation/leave_design.py", "src/cerebel/evaluation/leave_stats.py", "src/cerebel/evaluation/leave_synth.py"} and inspect.signature(rg.assemble).parameters["layer"].default is rg.Waiting
+    assert used <= MINE | {"scripts/gen2_inflow_recount.py", "src/cerebel/evaluation/leave.py", "src/cerebel/evaluation/leave_design.py", "src/cerebel/evaluation/leave_stats.py", "src/cerebel/evaluation/leave_synth.py", "src/cerebel/evaluation/elbow.py", "src/cerebel/evaluation/elbow_stats.py", "src/cerebel/evaluation/elbow_synth.py"} and inspect.signature(rg.assemble).parameters["layer"].default is rg.Waiting
     assert "layer(kit, scene) if t[\"way\"] == nd.ON else Waiting" in inspect.getsource(nf.flow) and "Waiting, init" in inspect.getsource(nf.again)
 
 

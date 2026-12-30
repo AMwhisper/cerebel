@@ -22,6 +22,7 @@ cerebel/
 │   │   ├── pause.py         # 停、继续、换、取消：套在执行器外面的一层 Pausable，默认不装，现在没有入口用它；不从 __init__ 导出（设计见 gen2/stop_go.md）
 │   │   ├── follow.py        # 边走边对，每一步重新量：套在执行器外面的一层 Follow（Pausable 的子类）和只算账的 Ledger，不认物体、不认句子，表和数由外面给；默认不装，没有入口用它；不从 __init__ 导出（设计见 gen2/in_flow.md）
 │   │   ├── leave.py         # 放完先退开：移位器的子类 LeaveFirst（横着走以前先松手、直着往上离开）和中间层的子类 LeaveMiddle（什么时候算走过了、没退开当步交还），不认物体、不认句子，数由外面给；默认不装，没有入口用它；不从 __init__ 导出（设计见 gen2/leave.md）
+│   │   ├── glance.py        # 看一眼肘：LeaveFirst 的子类 GlanceFirst（往上抬第一次升够时看一次余量，够就走）和 LeaveMiddle 的子类 GlanceMiddle（报的事多那一眼），不认物体、不认句子、不认是哪台臂，数由外面给；默认不装，没有入口用它；不从 __init__ 导出（设计见 gen2/elbow.md）
 │   │   ├── stall.py         # StallDetector 与停滞检测的默认参数
 │   │   ├── reposition.py    # Repositioner：移到起始区域的固定末端增量动作（EefDelta，米 / 弧度）
 │   │   └── loop.py          # run_episode：上层、中间层、控制适配层、环境的同步循环；循环持有环境最新返回的状态
@@ -165,12 +166,18 @@ cerebel/
 │   │   ├── leave.py         # S 的接线：只多记东西的中间层（Seen）、多记的几列（LeaveLog）、有一格要等 80 步的剧本；说话、看谁发的、摆场景照 R
 │   │   ├── leave_stats.py   # S 的核对（清单、规矩里的数从设计原文和登记读；R 那台状态机的一份拷贝，移位照登记另写）、数法、五条、预测、报表；不导入中间层，转动用 scipy
 │   │   ├── leave_synth.py   # S 的合成检查：R 的假世界加抽屉、酒架、够不着；边上的情形和取值时刻照手算，随便乱说，源码改一处再跑，记录被改了：python -m cerebel.evaluation.leave_synth
+│   │   ├── elbow_flow.py    # 看一眼肘（T）五支的数（现在、退开、够 8 就走、看一眼、读不到肘）、怎么装、装的时候查什么：middle(支) 交给 entry_rig.assemble 的 middle；默认不装，没有别处用
+│   │   ├── elbow_design.py  # T：两批清单、种子、旧记录的封存清单，都是跑批这边用的；格子和剧本照 S（设计见 gen2/elbow.md）
+│   │   ├── elbow.py         # T 的接线：会数数的状态（中间层读了那两个数几次）、只多记东西的中间层、多记的几列；剧本、摆场景照 S
+│   │   ├── elbow_stats.py   # T 的核对（清单、那一眼的数从设计原文和登记读；S 那台状态机的子类，往上那一段照登记另写）、数法、七条、提议哪一支、岔口表、预测、报表；不导入中间层
+│   │   ├── elbow_synth.py   # T 的合成检查：S 的假世界加一条会翻的肘；正好的边、边上的情形、取值时刻都照手算，随便乱说，源码改一处再跑，记录被改了：python -m cerebel.evaluation.elbow_synth
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
 │       │   ├── scene.py     # LiberoGoalScene（reset / step / state / render / check、state_spec / control_spec、horizon）、read_state、逐步摘要 CEREBEL_TRACE
 │       │   ├── specs.py     # 物体 / 标记点 / 设施关节的名字与顺序、任务 3 的切分常量、11 条原子指令的完成谓词（instruction_specs）
 │       │   ├── fixtures.py  # 设施摆放：从示教的 model_file 读出、放回
+│       │   ├── slack.py     # 手臂离伸直还差多少（肘的余量），由机器人这边报：包在场景外面，状态多两个键；只有 T 用，默认不装；不载入 LIBERO
 │       │   ├── physics.py   # LIBERO / MuJoCo 专用离线工具的入口（scene.physics）：提取、增强、接触统计用
 │       │   ├── probes.py    # 评估方的只读记录：机械臂–设施接触、把手、目标抽屉、路线几何、抓取判断
 │       │   ├── steplog.py   # 逐步记录器（默认关，eval_libero.py --record_steps）：State、三层命令、接触掩码、判谓词那一刻的几何，每回合一个 npz
@@ -228,6 +235,8 @@ cerebel/
 │   ├── gen2_inflow_recount.py # R：另写的一份重算（报表的数、逐局的每一项，停住和移位的命令），转动自己写，不导入 cerebel
 │   ├── gen2_leave.py        # 放完先退开（S）：synth / run check、main → verify；甲和 R 的旧记录有一个数不同就停，核对没全过不出表
 │   ├── gen2_leave_recount.py # S：另写的一份重算，每一段移位从状态自己推，转动自己写，不导入 cerebel
+│   ├── gen2_elbow.py        # 看一眼肘（T）：synth / run check、main → verify；甲和 S 的旧记录有一个数不同就停，核对没全过不出表；另出一份岔口表 forks.json
+│   ├── gen2_elbow_recount.py # T：另写的一份重算，那一眼、每一段移位、岔口表都从状态自己推，不导入 cerebel
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示
