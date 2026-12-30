@@ -18,7 +18,7 @@ HERE, MOVED, SLIDE, NONE, GONE = "here", "moved", "slide", "none", "gone"
 THREE = (HERE, MOVED, SLIDE)
 NAME, TRUE = "name", "true"
 FINDERS = ("gdino", "owl")
-FINDER = None                                                       # 名字档正式用哪一个认名字的：照登记 h 从开发里定，单独提交一次
+FINDER = "gdino"                                                     # 名字档正式用哪一个认名字的：照登记 h 从开发里定，单独提交一次
 NAMES, TARGET = ("black bowl", "cream cheese", "wine bottle", "plate", "stove", "cabinet", "wine rack"), "plate"
 THING, TASK, CAMERA, SIZE = "plate_1", 8, "agentview", 512
 DEEP, AWAY, BACK = 5.0, 5, 25                                       # 拿走 = 往下挪几米；第几帧拿走；第几帧放回
