@@ -69,7 +69,8 @@ def test_the_class_gets_no_displacement_and_is_used_nowhere_else():
             "src/cerebel/evaluation/late.py", "src/cerebel/evaluation/late_design.py", "src/cerebel/evaluation/late_stats.py", "src/cerebel/evaluation/late_synth.py", "scripts/gen2_late.py",      # 看得晚、看得抖（Q）：同 P
             "src/cerebel/evaluation/follow_flow.py", "src/cerebel/evaluation/inflow.py", "src/cerebel/evaluation/inflow_design.py", "src/cerebel/evaluation/inflow_stats.py", "src/cerebel/evaluation/inflow_synth.py", "scripts/gen2_inflow.py",      # 接进流程（R）：老地方那张表、摆场景、数法照 J
             "src/cerebel/evaluation/leave.py", "src/cerebel/evaluation/leave_design.py", "src/cerebel/evaluation/leave_stats.py", "scripts/gen2_leave.py",      # 放完先退开（S）：摆场景、种子、起点照 J
-            "src/cerebel/evaluation/elbow.py", "src/cerebel/evaluation/elbow_design.py", "src/cerebel/evaluation/elbow_stats.py", "src/cerebel/evaluation/elbow_synth.py", "scripts/gen2_elbow.py"}      # 看一眼肘（T）：同 S
+            "src/cerebel/evaluation/elbow.py", "src/cerebel/evaluation/elbow_design.py", "src/cerebel/evaluation/elbow_stats.py", "src/cerebel/evaluation/elbow_synth.py", "scripts/gen2_elbow.py",      # 看一眼肘（T）：同 S
+            "src/cerebel/evaluation/plate.py"}      # 看图认盘子（V）：当场拍要照当年的清单真跑
     assert {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if "evaluation.align" in (t := p.read_text()) or "import align" in t} <= mine
 
 

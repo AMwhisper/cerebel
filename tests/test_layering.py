@@ -42,6 +42,9 @@
   cerebel.evaluation.leave_design / leave_stats  放完先退开（S）：同 inflow_design / inflow_stats；leave / leave_synth  同 handoff
   cerebel.runtime.glance  看一眼肘（T）：同 cerebel.runtime，不载入评估；evaluation.elbow_flow  五支的数和怎么装：同 handoff；envs.libero.slack  肘的余量，包在场景外面：什么都不载入
   cerebel.evaluation.elbow_design / elbow_stats  看一眼肘（T）：同 leave_design / leave_stats；elbow / elbow_synth  同 handoff
+  cerebel.perception  快感知的第一小块（V）：place 只用 numpy；look 可以用 torch、transformers；都不载入 LIBERO、MuJoCo、环境、训练数据、评估、中间层、上层
+  cerebel.envs.libero.camera  固定相机拍一张（V）：导入时不载入 LIBERO、MuJoCo，用到才载入
+  cerebel.evaluation.plate_design / plate_stats  看图认盘子（V）：同 again_design / again_stats；plate / plate_synth  同 handoff
   cerebel.evaluation.rejoin_design / rejoin_stats  接回去（M）：只用 numpy 与标准库，离线核对不载入中间层（另拼五样的那个函数要用 torch，叫到才载入）；rejoin / rejoin_synth  同 handoff
   cerebel.evaluation.blur_design / blur_stats  看偏（K）：只用 numpy 与标准库，离线核对不载入中间层；blur / blur_synth  同 handoff
   cerebel.evaluation.adopt_design / adopt_stats  把"放完先抬手"写进流程的核对：只用 numpy 与标准库；pickwait_flow（现在采用的流程配置）/ adopt_synth / edge_synth / refuse_synth  同 handoff
@@ -195,6 +198,14 @@ RULES = {
     "cerebel.evaluation.elbow_stats": ENV_AND_DATA + ("torch", "cerebel.runtime", "cerebel.upper"),      # 命令要逐位相同，转动用 scipy；看不到中间层
     "cerebel.evaluation.elbow": SIM + ("h5py", "rclpy", "cerebel.data"),
     "cerebel.evaluation.elbow_synth": SIM + ("h5py", "rclpy", "cerebel.data"),
+    "cerebel.perception": ENV_AND_DATA + ("torch", "transformers", "scipy", "cerebel.runtime", "cerebel.upper", "cerebel.evaluation"),
+    "cerebel.perception.place": ENV_AND_DATA + ("torch", "transformers", "scipy", "cerebel.runtime", "cerebel.upper", "cerebel.evaluation"),
+    "cerebel.perception.look": ENV_AND_DATA + ("cerebel.runtime", "cerebel.upper", "cerebel.evaluation"),      # 看图的：可以用 torch、transformers
+    "cerebel.envs.libero.camera": SIM + ("torch", "scipy", "h5py", "rclpy", "cerebel.data", "cerebel.runtime", "cerebel.upper", "cerebel.evaluation"),
+    "cerebel.evaluation.plate_design": ENV_AND_DATA + ("torch", "scipy", "numpy", "cerebel.runtime", "cerebel.upper"),
+    "cerebel.evaluation.plate_stats": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper", "cerebel.perception"),      # 看不到眼睛
+    "cerebel.evaluation.plate": SIM + ("h5py", "rclpy", "cerebel.data", "transformers"),
+    "cerebel.evaluation.plate_synth": SIM + ("h5py", "rclpy", "cerebel.data", "transformers"),
     "cerebel.evaluation.rejoin_design": ENV_AND_DATA + ("torch", "scipy", "numpy", "cerebel.runtime", "cerebel.upper"),
     "cerebel.evaluation.rejoin_stats": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper"),
     "cerebel.evaluation.rejoin": SIM + ("h5py", "rclpy", "cerebel.data"),

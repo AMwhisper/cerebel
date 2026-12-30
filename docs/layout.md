@@ -29,6 +29,7 @@ cerebel/
 │   ├── upper/               # 上层（满足 Planner）：scripted.py（写死的 ScriptedPlanner：前置条件、超时后重下）、LLMPlanner、模型客户端（OpenAI / 脚本 / 回放）、eyes.py（Eyes：上层的画面）、phrases.py（口令 → 技能名，只说口令的上层；不从 __init__ 导出）、waiting.py（按规定时刻回话的脚本上层 WaitPlanner；不从 __init__ 导出）、relay.py（新入口的传话上层 Relay：把人打的字变成命令；不从 __init__ 导出）；python -m cerebel.upper 自检
 │   ├── obs/
 │   │   └── libero_goal.py   # 观测定义（运行时与训练数据共用）：四元数→6D、72 维 build_obs、token_specs / split_obs / token_obs、ObsHistory、元素名字、mean_quat
+│   ├── perception/          # 快感知的第一小块（V，只量，默认没有入口用）：place.py（换算、有效、什么时候找、手上的数、管道，只用 numpy）、look.py（两个认名字的、SAM 2.1，另起进程）；配套的有 envs/libero/camera.py（拍一张，只读）、evaluation/plate{_design,,_stats,_synth}.py、scripts/gen2_plate.py 和另写的重算 gen2_plate_recount.py（设计见 gen2/plate.md）
 │   ├── interface/           # 导出 ModalitySpec
 │   │   └── modality.py      # ModalitySpec（含 normalize / min_range / norm_dims）+ 各模态 tokenizer（lowdim / image / set）→ token 序列与 padding mask
 │   ├── policies/
