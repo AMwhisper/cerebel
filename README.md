@@ -160,9 +160,16 @@ test](docs/gen2/leave.md) with 800 matched pairs across four sequences, opening 
 lifting before moving sideways increased the number of runs ending with the bottle on the cabinet
 from 373 to 681. Full-sequence successes rose from 239 to 410. The hand finished repositioning
 within 30 mm of the next starting point in 426 runs versus 438 at baseline. This missed the required
-improvement, so the default flow remains unchanged. With jitter, the built-in stall detector missed
-every episode that the same rule flags on exact positions, so it needs its own test before anything
-relies on it.
+improvement. A [second test](docs/gen2/elbow.md) added one check. Once the hand has risen 8 cm, the
+robot reads how much its elbow can still open before the arm is fully straight: with at least 0.1
+rad left it moves on at once, otherwise it keeps rising. The same four sequences were run on new
+random seeds, giving 800 pairs matched against the default flow. Full-sequence successes rose from
+248 to 670, and the bottle ended on the cabinet in 700 runs versus 363. The hand finished within 30
+mm of the next starting point in 702 runs, versus 470 for the default flow, 581 when always moving
+on at 8 cm, and 441 when always continuing to rise. All preset criteria were met. This is one model
+in simulation, and the default flow is unchanged for now. With jitter, the built-in stall detector
+missed every episode that the same rule flags on exact positions, so it needs its own test before
+anything relies on it.
 
 - **V2.0 · Assess skill outcomes.** Hand-written rules can already tell from observations alone
   whether the bowl is held securely and whether it has settled. Simulator signals still decide
