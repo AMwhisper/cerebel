@@ -169,7 +169,7 @@ def estimate():
     mean = lambda k, other: sum(each[k]) / len(each[k]) if each.get(k) else other
     new = mean("new", NEW_USD)
     total = told["usd"] / 1e6 + left["new"] * new + left["old"] * mean("old", OLD_USD)
-    return {"usd": round(total, 3), "spent": round(told["usd"] / 1e6, 3), "left": {k: round(v, 1) for k, v in left.items()}, "new each": round(new, 5), "old each": round(mean("old", OLD_USD), 5), "calls": told["calls"]}
+    return {"usd": total, "spent": told["usd"] / 1e6, "left": dict(left), "new each": new, "old each": mean("old", OLD_USD), "calls": told["calls"]}      # 都是原值：和停线比以前不许舍入
 
 
 # ======================================================================
@@ -243,7 +243,7 @@ def run(part, n_jobs):
         x = estimate()
         with open(BASE / "till/estimates.jsonl", "a") as f:
             f.write(json.dumps({"before": part, **x}) + "\n")
-        print(f"花了约 {x['spent']} 美元，照写死的算式估到底约 {x['usd']} 美元", flush=True)
+        print(f"花了约 {x['spent']:.3f} 美元，照写死的算式估到底约 {x['usd']:.3f} 美元", flush=True)
         if x["usd"] > plan_usd():
             raise SystemExit("估出来过了停线：停下来报，不接着跑")
         if till().told()["stops"]:
@@ -729,7 +729,7 @@ def verify(gates, n_jobs=JOBS, golden=golden_same, extra=(), save=True):
 # ======================================================================
 SMALL = {800: 10, 100: 10, 50: 10, 30: 5, 20: 5, 15: 5, 7: 2}       # 故意弄错时用缩小的规模；5 个起点，重抽 300 次
 INFO = {"git_dirty": False, "ckpt_sha256": "x", "ema": "y", "ema_after": "y", "draw": False}
-FEW = 4                                                             # 合成检查开几个进程
+FEW = 4                                                             # 合成检查开几个进程，--jobs 可以改
 
 
 def threads():
@@ -929,7 +929,7 @@ def spoils(ok, X):
 def synth():
     from cerebel.evaluation import upper_synth as syn
     batch.need_clean()
-    items = syn.items()
+    items = syn.items(n_jobs=FEW)
     with tempfile.TemporaryDirectory() as d:
         items += fake(Path(d) / "small", small=True)
     with tempfile.TemporaryDirectory() as d:
@@ -948,13 +948,14 @@ def right_package():
 
 
 def main():
-    global BASE
+    global BASE, FEW
     right_package()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     parsers = {c: sub.add_parser(c) for c in ("synth", "speed", "run", "probe", "gate", "verify", "till", "worker")}
     for p in parsers.values():
         p.add_argument("--out", default=plan.OUT)
+    parsers["synth"].add_argument("--jobs", type=int, default=FEW)
     for c in ("speed", "run"):
         parsers[c].add_argument("--jobs", type=int, default=JOBS)
     parsers["run"].add_argument("part", choices=[p for g in GATE for p in GATE[g]])
@@ -969,6 +970,8 @@ def main():
     BASE = Path(a.out)
     if a.cmd == "worker":
         return worker(a.part, a.i, a.n)
+    if a.cmd == "synth":
+        FEW = a.jobs
     if a.cmd == "till":
         if a.lift:
             till().lift(a.lift)

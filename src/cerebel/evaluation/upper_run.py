@@ -42,7 +42,7 @@ from cerebel.protocols import CONTINUE, Command, EefDelta, PolicyAction
 from cerebel.runtime import TICK_EVERY, Cerebel, Repositioner, StallDetector, run_episode
 from cerebel.upper import LLMPlanner
 from cerebel.upper.clients import ScriptedClient
-from cerebel.upper.director import CAUGHT, COMMA, FREE, LIFT, PAUSED, REST, RUN, Director
+from cerebel.upper.director import CAUGHT, COMMA, EMPTY, LIFT, PAUSED, REST, RUN, Director
 from cerebel.upper.eyes import Eyes
 from cerebel.upper.relay import Relay
 
@@ -145,7 +145,7 @@ class Person:
         if x is None or x.when == plan.DONE or self.said("cut"):
             return
         text, took = up.took(step)
-        if text == TEXT_OF[x.when] and took == x.step and (not x.empty or up.look().hand in FREE):
+        if text == TEXT_OF[x.when] and took == x.step and (not x.empty or up.look().hand == EMPTY):      # 不知道的（先做过别的整句、合过爪）不算空着
             self.say(up, step, "cut", self.t["cut"][0])
             if self.t["cut"][1] is not None:
                 self.at["second"] = step + plan.LATER

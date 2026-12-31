@@ -969,7 +969,7 @@ class Runs(Closes):
             del self.due[what]
             self.speak(x, s, what, self.line["cut"][1] if what == "second" else self.line["words"][1])
         b, m = self.book, x.marks.get(x.last_n)
-        if b is not None and b["when"] != "done" and not self.did("cut") and m is not None and m["text"] == b["when"] and m["took"] == b["step"] and (not b["empty"] or x.hand_ in ("empty", "unknown")):
+        if b is not None and b["when"] != "done" and not self.did("cut") and m is not None and m["text"] == b["when"] and m["took"] == b["step"] and (not b["empty"] or x.hand_ == "empty"):
             self.speak(x, s, "cut", self.line["cut"][0])
             if self.line["cut"][1] is not None:
                 self.due["second"] = s + x.nums["later"]

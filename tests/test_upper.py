@@ -276,23 +276,24 @@ def test_money_is_estimated_as_registered(script, tmp_path, monkeypatch):
     x = script.estimate()
     assert x["new each"] == 0.02
     left = {"new": 6 * 100 * 3.3 + 100 * 4.4 + 50 * 4.2 + 120 * 5.0, "old": 200 * 3.2}
-    assert x["left"] == {k: round(v, 1) for k, v in left.items()} and x["spent"] == 0 and x["old each"] == 0.0124
+    assert x["left"] == pytest.approx(left) and x["spent"] == 0 and x["old each"] == 0.0124
     book = script.till()
     no = book.book("a", "old")
     book.paid(no, {"in": 1000, "out": 100, "cached": 0, "thought": 0}, "m")
     no = book.book("b", "new")
     book.paid(no, {"in": 2000, "out": 100, "cached": 0, "thought": 0}, "m")
     y = script.estimate()
-    assert y["old each"] == 0.012 and y["new each"] == 0.02 and y["usd"] == pytest.approx(0.032 + left["new"] * 0.02 + left["old"] * 0.012, abs=1e-3)
+    assert y["old each"] == 0.012 and y["new each"] == 0.02 and y["usd"] == pytest.approx(0.032 + left["new"] * 0.02 + left["old"] * 0.012, abs=1e-9)
     (tmp_path / "synth").mkdir()
     (tmp_path / "synth/report.json").write_text('{"passed": true, "commit": "x"}')
     monkeypatch.setattr(script.batch, "same_code", lambda c: True)
     monkeypatch.setattr(script, "ready", lambda part: None)
     monkeypatch.setattr(script, "sealed", lambda: ([], 0))
     monkeypatch.setattr(script, "golden_same", lambda: (True, ""))
-    monkeypatch.setattr(script, "estimate", lambda: {"usd": 85.01, "spent": 1.0, "left": {}, "calls": 2})
-    with pytest.raises(SystemExit, match="停线"):
-        script.run("first", 1)
+    for usd, why in ((85.0004, "停线"), (85.0, "提速还没有量过")):      # 拿原值比：多一点点也停；正好 85 不算过
+        monkeypatch.setattr(script, "estimate", lambda usd=usd: {"usd": usd, "spent": 1.0, "left": {}, "calls": 2})
+        with pytest.raises(SystemExit, match=why):
+            script.run("first", 1)
 
 
 def test_which_way_to_draw(script):

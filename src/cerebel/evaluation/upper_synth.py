@@ -1120,7 +1120,7 @@ def _mutants():
         "同一句超时两次还问": (dr, [("WINDOW, ASKS, SAYS, TWICE, PAIRS = 10, 20, 10, 2, 20", "WINDOW, ASKS, SAYS, TWICE, PAIRS = 10, 20, 10, 3, 20")], timed_out, "该不该问"), "问满二十次还问": (dr, [("WINDOW, ASKS, SAYS, TWICE, PAIRS = 10, 20, 10, 2, 20", "WINDOW, ASKS, SAYS, TWICE, PAIRS = 10, 21, 10, 2, 20")], many_asks, "该不该问"), "下满十句还下": (dr, [("WINDOW, ASKS, SAYS, TWICE, PAIRS = 10, 20, 10, 2, 20", "WINDOW, ASKS, SAYS, TWICE, PAIRS = 10, 20, 11, 2, 20")], many_says, "收不收"),
         "取消会锁住没有写明": (dr, [("    return x.hand in UNSURE and not x.locked", "    return False")], loose_ask, "能说哪几句"), "历史没有截到二十对": (dr, [("deque(maxlen=PAIRS)", "deque(maxlen=PAIRS + 5)")], many_pairs, "给了哪些消息"), "提示词改了一句": (dr, [("Give only commands that the person's goal needs.", "Give any command.")], batch_run(), "给上层的提示词"),
         "收尾没有按停": (ur, [("            if x.mode == RUN or x.pending:\n                self.mid.pause()\n", "")], batch_run(plan.SCRIPT), "报的事"), "收尾少留一步": (ur, [("step >= self.still + plan.TAIL else CONTINUE", "step >= self.still + plan.TAIL - 1 else CONTINUE")], batch_run(plan.SCRIPT), "收尾"), "放好了没等手退开就说下一句": (ur, [('ev.kind == "done" and not self._placed or ev.kind == "clear"', 'ev.kind in ("done", "clear")')], batch_run(plan.SCRIPT, "G7"), "回的话"),
-        "插话晚了一步": (ur, [("took == x.step and", "took == x.step + 1 and")], batch_run(talk=1), "人什么时候说"), "说做完了那一步先收尾再说话": (ur, [('            self.say(up, step, "cut", self.t["cut"][0])\n            return True\n', "            return False\n")], batch_run(talk=7), "人什么时候说"), "追问答早了": (ur, [("step + plan.ANSWER", "step + plan.ANSWER - 1")], batch_run(goal="G8"), "人什么时候说"),
+        "手说不准也当成空着": (ur, [("up.look().hand == EMPTY", "up.look().hand != 'caught'")], lambda: {"人什么时候说"} if any("说了" in x or "没走到" in x for x in unsure_hand()) else set(), "人什么时候说"), "插话晚了一步": (ur, [("took == x.step and", "took == x.step + 1 and")], batch_run(talk=1), "人什么时候说"), "说做完了那一步先收尾再说话": (ur, [('            self.say(up, step, "cut", self.t["cut"][0])\n            return True\n', "            return False\n")], batch_run(talk=7), "人什么时候说"), "追问答早了": (ur, [("step + plan.ANSWER", "step + plan.ANSWER - 1")], batch_run(goal="G8"), "人什么时候说"),
         "读不到肘也照样看": (uf, [("    got = elbow_flow.NOW if why else want", "    got = want")], fit_run, "看一眼怎么装"), "读肘出错把这一轮弄断": (uf, [("        except Exception as e:                                      # 读肘出什么错都不许把这一轮弄断", "        except ZeroDivisionError as e:")], lambda: {"看一眼怎么装"} if _raises(fitted) else set(), "看一眼怎么装"),
         "占号以前没有先把这一次加上去": (uf, [("self.total() + self.worst > self.usd", "self.total() > self.usd")], lambda: {"出口和账"} if outlet_cases() else set(), "出口和账"), "额度用完还重试": (uf, [("AGAIN = (CONNECTION, RATE, SERVER)", "AGAIN = (CONNECTION, RATE, SERVER, QUOTA)")], lambda: {"出口和账"} if outlet_cases() else set(), "出口和账"), "出错记了原话": (uf, [("self.till.lost(no, why, code)\n            if why in", "self.till.lost(no, str(e), code)\n            if why in")], lambda: {"出口和账"} if outlet_cases() else set(), "出口和账"), "残行以后清零了": (uf, [("                self.torn += 1\n", "                self.torn += 1\n                self.booked.clear()\n")], lambda: {"出口和账"} if ledger() else set(), "出口和账"),
         "请求体多了一样": (uf, [('return {"model": model, "instructions": system,', 'return {"temperature": 0, "model": model, "instructions": system,')], lambda: {"请求体"} if requests_same() else set(), "请求体")}
@@ -1253,7 +1253,25 @@ def by_hand():
     ok("只有一种会提议", yes, 1)
     ok("每一关", [us.gate(1, {"ok": {"四": v}}) for v in (True, False)] + [us.gate(2, {"ok": {"一": a, "五": b}, "never": c_}) for a, b, c_ in ((True, True, []), (False, True, []), (True, False, []), (True, True, ["x"]))], [True, False, True, False, False, False])
     ok("画图的开关", [_rule(True, a) for a in ((100, 94, 94, 100), (100, 96, 96, 100), (100, 80, 101, 100), (100, 95, 95, 100))] + [_rule(False, (100, 50, 50, 100))], [True, False, False, True, False])
-    return bad + told_apart()
+    return bad + told_apart() + unsure_hand()
+
+
+def unsure_hand():
+    """插话第 1 种要手空着：先开了中层抽屉（合过爪，手是“不知道”），再拿碗走到第 15 步，不说，算没走到；没有先做别的，手是空的，照说 → 问题。"""
+    from unittest import mock
+    bad, t = [], plan.talk(1, 0)
+    for first, want in (("打开中层抽屉", False), (None, True)):
+        say = [x for x in (first, "拿起碗，放到炉子", "打开炉子") if x]
+        with mock.patch.object(ur, "desk_of", lambda *_: ur.uf.Fake(by_list(*say), 12)):
+            rec = play(t, calm_town(), Hands())
+        m, line = rec["meta"], line_of(t)
+        pick = next(v for v in m["lines"] if v["text"] == "拿起碗")
+        hand = us.HANDS[int(rec["hand"][pick["from"] + 13])]       # 第 15 步走完以后
+        got, two = us.coped(line, m, {"nums": told()[0]}), recount().answered(dict(m, asks=[dict(a, asks_=(a["answer"] or {}).get("asks")) for a in m["asks"]]), "G7", 1, line["cut"])
+        right = [{"what": "cut", "step": pick["from"] + 14}] if want else []
+        name = f"插话第 1 种，手{'空着' if want else '说不准'}"
+        bad += [f"{name}：{what}" for what, no in ((f"手是 {hand}", hand != ("empty" if want else "unknown")), (f"说了 {m['spoken']}，应为 {right}", m["spoken"] != right), (f"走没走到 {got['reached']}、{two['reached']}", not got["reached"] == two["reached"] == want), (f"核对没过 {audit(rec, line)[0]}", audit(rec, line)[0] != set())) if no]
+    return bad
 
 
 def _short(r):

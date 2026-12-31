@@ -53,7 +53,7 @@ class Talk(NamedTuple):
     when: str                                                       # 哪一段：手在做的那一句；done = 它说做完了的那一步
     step: int                                                       # 那一段里策略实发的第几步
     words: tuple                                                    # 附录丙的五种；第 4 种是（先说的，停 60 步以后说的）
-    empty: bool = False                                             # 要手还空着才说；只有第 1 种写了
+    empty: bool = False                                             # 要手还空着才说，说不准的不算；只有第 1 种写了
 
 
 PICKING, PUTTING, BOTTLING, FIRING, DONE = "拿起碗", "放到炉子", TOP_, FIRE, "done"
