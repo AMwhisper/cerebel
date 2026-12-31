@@ -262,3 +262,7 @@ docs/current.md 同步。提交到本地，不推送。然后停下，报告等�
 ## 只加新文件，另动几处旧文件
 
 新的：`src/cerebel/perception/still.py`，`src/cerebel/evaluation/` 的 `see_design.py`、`see.py`、`see_stats.py`、`see_synth.py`，`scripts/gen2_see.py`、`scripts/gen2_see_recount.py`，`tests/test_see.py`。旧的只动测试里的名单（只加名字，断言不松）、`docs/layout.md` 和 `docs/architecture.md` 各一行、索引和当前进度。V、P、N、Q 的文件，`protocols.py`、`runtime/`、`upper/`、`scene.py` 一个字不动。
+
+## 藏盘子的地方（写代码时定死，正式跑以前）
+
+(0.05, 0.0, 0.0026) 米，桌子底下的地上，朝向不变，写死在 `see_design.py` 的 `UNDER`。照单子验过一次（`python scripts/gen2_see.py spot`）：固定场景（起点 0，种子 309000），不叫策略，物理照走 320 步。落稳以后在 (0.0500, 0.0000, 0.002506)；头 20 步动了 0.09 毫米，以后 300 步一动没动；从头到尾只碰着地面；第 1、20、320 步拍的画面里都是 0 个像素；别的三样东西没有动。正式跑的时候不再试。
