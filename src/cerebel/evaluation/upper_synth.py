@@ -1020,6 +1020,14 @@ def left_waiting():
     return talked_at({(30, "tick", 0): ["放哪儿我再想想"]}, by_list("拿起碗，放到炉子"), 90)
 
 
+def refused_late():
+    """人说继续、没有活可接，回音到以前，上层先记着的去处自动接上了。"""
+    asked = next(s for s, k in moments("一路") if k == "ask")
+    plan_, desk = base_of("一路")
+    rec, up, P = chat({**plan_, (asked - 1, "tick", 0): ["继续"]}, desk(), 420, calm_town())
+    return audit(rec, free_line(), plot=Plan(P, 420))[0] | loud(rec, up.too_late)
+
+
 def slippery():
     """半路停下，碗正在手里滑：不满 10 步就让换，就换错了。"""
     w = calm_town()
@@ -1081,7 +1089,7 @@ def _mutants():
         "人开口没先停": (dr, [("            self._hold(i)\n            return", "            return"), ("            if self.owed and self._open:\n                self._hold()\n", "")], mind_changed, "喊得住"), "继续还在等停满的时候改口，没有再按一次停": (dr, [("or x.mode == PAUSED and x.pending\n", "\n")], lambda: talked_at({(30, "tick", 0): ["停", "继续"], (35, "tick", 0): ["算了，别弄了"]}, by_list("拿起碗，放到炉子", "取消")), "喊得住"),
         "先记着的去处没作废": (dr, [("            self._void()\n            self._hold(i)", "            self._hold(i)")], left_waiting, "回的话"), "说了取消旧回报又把上层叫起来": (dr, [("            if self.quiet:\n                self.missed = True\n            else:\n                self.want = True", "            self.want = True")], stopped_as_done, "该不该问"), "说了停以后上层又开口": (dr, [("            if self.quiet:\n                self.missed = True\n            else:\n                self.want = True", "            self.want = True")], stopped_as_done, "喊得住"),
         "重来被后面的话冲掉": (dr, [("        keep = [v for v in self._line if v[1] in LEAVING]", "        keep = []")], restarted, "重来、退出"), "停不满 10 步就问": (dr, [("x.held < WINDOW", "x.held < 1")], slippery, "该不该问"), "停不满 10 步就让换": ((dr, uf), ([("x.held < WINDOW", "x.held < 1")], [("firm=len(seen) >= WINDOW and all(list(seen)[-WINDOW:])", "firm=all(list(seen)[-WINDOW:])")]), slippery, "能说哪几句"),
-        "停经过了上层": (dr, [('STOPS = frozenset(("停", "停下",', 'STOPS = frozenset(("停下",')], lambda: talked_at({(30, "tick", 0): ["停"]}, by_list("拿起碗，放到炉子", "继续")), "该不该问"), "最后一帧不是此刻的": (uf, [("for s, v in [*old, (step, self._draw())]]", "for s, v in [*old, (step - 1, self._draw())]]")], usual(), "给的画面"), "旧图不够旧": (uf, [("if s <= step - EVERY][-1:]", "if s <= step][-1:]")], usual(), "给的画面"),
+        "人说的继续被拒，算到上层头上": (dr, [('self.doer = self.sent.get(info.get("asked"), False)', "self.doer = True")], refused_late, "情形号"), "停经过了上层": (dr, [('STOPS = frozenset(("停", "停下",', 'STOPS = frozenset(("停下",')], lambda: talked_at({(30, "tick", 0): ["停"]}, by_list("拿起碗，放到炉子", "继续")), "该不该问"), "最后一帧不是此刻的": (uf, [("for s, v in [*old, (step, self._draw())]]", "for s, v in [*old, (step - 1, self._draw())]]")], usual(), "给的画面"), "旧图不够旧": (uf, [("if s <= step - EVERY][-1:]", "if s <= step][-1:]")], usual(), "给的画面"),
         "不合格式的没有带着原因再问": (dr, [("                self.wrong = wrong\n", "                self.want = False\n")], lambda: talked_at({}, lambda q: "不是 JSON" if q.no == 0 else ur.Parrot.answer("拿起碗", "working")), "该不该问"), "连不上还接着问": (dr, [('            row.update(fate="failed", why=r.error)\n            self.want = False\n', '            row.update(fate="failed", why=r.error)\n')], lambda: talked_at({}, lambda q: (None, "connection") if q.no == 0 else ur.Parrot.answer("拿起碗", "working")), "该不该问"),
         "同一句超时两次还问": (dr, [("WINDOW, ASKS, SAYS, TWICE, PAIRS = 10, 20, 10, 2, 20", "WINDOW, ASKS, SAYS, TWICE, PAIRS = 10, 20, 10, 3, 20")], timed_out, "该不该问"), "问满二十次还问": (dr, [("WINDOW, ASKS, SAYS, TWICE, PAIRS = 10, 20, 10, 2, 20", "WINDOW, ASKS, SAYS, TWICE, PAIRS = 10, 21, 10, 2, 20")], many_asks, "该不该问"), "下满十句还下": (dr, [("WINDOW, ASKS, SAYS, TWICE, PAIRS = 10, 20, 10, 2, 20", "WINDOW, ASKS, SAYS, TWICE, PAIRS = 10, 20, 11, 2, 20")], many_says, "收不收"),
         "取消会锁住没有写明": (dr, [("    return x.hand in UNSURE and not x.locked", "    return False")], loose_ask, "能说哪几句"), "历史没有截到二十对": (dr, [("deque(maxlen=PAIRS)", "deque(maxlen=PAIRS + 5)")], many_pairs, "给了哪些消息"), "提示词改了一句": (dr, [("Give only commands that the person's goal needs.", "Give any command.")], batch_run(), "给上层的提示词"),

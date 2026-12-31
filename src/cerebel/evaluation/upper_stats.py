@@ -220,7 +220,7 @@ class Saga(et.Tale):
         self.queue_, self.early, self.keep, self.stuck_lock = deque(), None, None, False      # 排着的话；先记着的去处；说之前先记着的；传话那边知道锁住了
         self.whos, self.begun, self.steps_in, self.last_n = [], [], 0, -1      # 每句话是谁说的、第几步；真的下给中间层的；走完几步；刚走完的这一步是第几件
         # 上层那一层
-        self.own, self.doer, self.number, self.news, self.talked = set(), False, 0, [], []
+        self.own, self.by_upper, self.answering, self.number, self.news, self.talked = set(), {"unpause": False, "switch": False}, False, 0, [], []
         self.want = self.owed = self.quiet = self.missed = False
         self.wrong = self.out = self.spent = self.stuck = None      # 上一次哪里不合格式；在外面的那次问；超时两次的；程序说了停在这儿的原因
         self.asked_, self.voice, self.halts, self.calls, self.said_, self.late_ = [], [], [], 0, 0, Counter()
@@ -236,8 +236,10 @@ class Saga(et.Tale):
             s += 1
             self.one(s)
         self.steps = s
-        if self.finish is not None:                                 # 收尾：最后一步也结清，没报完的全取走
+        if self.finish is not None:                                 # 收尾：最后一步也结清，没报完的全取走。这时才扔掉的动作，逐步记录已经收了，看不到，不算
+            seen = len(self.dropped)
             self.boundary(s)
+            del self.dropped[seen:]
             self.events += [*self.left_out, *self.queue]
 
     def leave_(self):
@@ -585,7 +587,8 @@ class Saga(et.Tale):
 
     def do(self, item):
         i, kind, x = item
-        self.doer = i in self.own
+        if kind in ("go", "swap"):
+            self.by_upper[{"go": "unpause", "swap": "switch"}[kind]] = i in self.own
         if kind == "go":
             self.tell("sent", "好，继续" if self.rp else "继续", i)
             return "unpause", None
@@ -638,7 +641,7 @@ class Saga(et.Tale):
             self.tell("cancelled", ("早就取消了" if info["already"] else f"取消了。做完的：{some(info['finished'])}；没做的：{some(info['undone'])}") + (f"。{LOCKED}" if self.stuck_lock else ""))
             self.pend = pressed()
         elif kind == "refused":
-            why = info["why"]
+            why, self.answering = info["why"], self.by_upper.get(info["asked"], False)      # 回的是哪一句继续、换，照说的时候是谁说的算
             if info["asked"] == "unpause":
                 if self.stuck_lock:
                     self.tell("locked", LOCKED)
@@ -653,6 +656,7 @@ class Saga(et.Tale):
                 if self.snap is not None:
                     self.r, self.early, self.snap, self.keep = self.snap, self.keep, None, None
                 self.tell("no", f"不接：{info['text']}", i)
+            self.answering = False
         elif kind == "done":
             self.void(words=False)
             self.r, self.placed = dict(fresh), e["instruction"] in PUT
@@ -693,7 +697,7 @@ class Saga(et.Tale):
     # ---------------- 上层那一层 ----------------
     def upper_told(self, kind, text, word):
         self.news.append(("下", text))
-        mine = self.doer if word is None else word in self.own
+        mine = self.answering if word is None else word in self.own
         refused = kind in ("no", "unknown", "whole", "hint", "stale", "locked")
         self.blocked += mine and refused
         waits = kind == "ask" and self.early is not None or kind == "done" and self.placed      # 去处先说好了；等手退开

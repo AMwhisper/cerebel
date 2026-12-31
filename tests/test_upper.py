@@ -113,7 +113,7 @@ def names(c):
 
 
 def test_new_names_do_not_hide_the_old_ones():
-    assert names(director.Director) & names(relay.Relay) == {"start", "on_tick", "_do", "_press", "_tell", "_on_handback", "_line", "_step"}      # 改写的，和本来就要改的两样
+    assert names(director.Director) & names(relay.Relay) == {"start", "on_tick", "_do", "_press", "_tell", "_on_handback", "_on_refused", "_line", "_step"}      # 改写的，和本来就要改的两样
     assert names(ur.Played) & (names(director.Director) | names(relay.Relay)) == {"on_tick", "_taken", "_step", "want", "owed", "out_q"} and names(ur.Ender) & (names(director.Director) | names(relay.Relay)) == {"_s", "_step"}
     assert names(ur.Reader) & names(relay.Relay) == {"on_event", "on_tick"}
 

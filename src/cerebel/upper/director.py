@@ -200,7 +200,7 @@ class Director(Relay):
         self.said, self.put, self.desk, self.frames, self.voice = dict(said), [f"放到{k}" for k in words.places], desk, frames, voice
         self.system, self.look = system_prompt(self.said), None
         self.asks, self.voiced, self.halts, self.later = [], [], [], []
-        self.own, self.number, self.out_q, self.doer = set(), 0, None, False      # 上层说的是第几句；情形号；在外面的问题；正在办的那句是不是上层说的
+        self.own, self.number, self.out_q, self.sent, self.doer = set(), 0, None, {}, False      # 上层说的是第几句；情形号；在外面的问题；最近说出去的继续、换各是不是上层说的；正在回的这一声是不是回上层的
         self._fresh()
 
     def _fresh(self):
@@ -311,8 +311,15 @@ class Director(Relay):
         return super()._on_handback(ev, info)
 
     def _do(self, item):
-        self.doer = item[0] in self.own
+        if item[1] in ("go", "swap"):                               # 回音要到下一步才来，中间可能又办了别的一句：记下这一句是谁说的
+            self.sent["unpause" if item[1] == "go" else "switch"] = item[0] in self.own
         return super()._do(item)
+
+    def _on_refused(self, ev, info):
+        self.doer = self.sent.get(info.get("asked"), False)
+        out = super()._on_refused(ev, info)
+        self.doer = False
+        return out
 
     # ---------------- 问 ----------------
     def _ready(self, step):
