@@ -296,3 +296,10 @@ docs/current.md 同步。提交到本地，不推送。然后停下，报告等�
 ## 只加新文件，另动几处旧文件
 
 新的：`src/cerebel/perception/shape.py`、`shape_look.py`，`src/cerebel/evaluation/` 的 `shape_design.py`、`shape_run.py`、`shape_stats.py`、`shape_synth.py`、`shape_table.json`，`scripts/gen2_shape.py`、`gen2_shape_recount.py`，`tests/test_shape.py`。旧的只动测试里的名单（只加名字，断言不松）、`docs/layout.md` 和 `docs/architecture.md` 各一行、索引和当前进度。W、V、P、N、Q 的文件，`protocols.py`、`runtime/`、`upper/`、`scene.py` 一个字不动。
+
+## 写代码时核过的（正式跑以前，没有用显卡）
+
+- **和小克的参考逐张比**：`perception/shape.py` 在 W 的原位看图 200～209 上离线对一遍，圈、圈里的深度、存在分数、面积都用存下的。10 局 933 张，对没对上一张不差，位置最多差 4×10⁻¹² 毫米，线是 0.001。参考是 `Agents/audit_20261225/` 里 `shape.py` 存的那一份，只读。
+- **五种状态和重找的钟**，参考里没有，另外核：复算那份（`scripts/gen2_shape_recount.py`）另写一种算法，朝向用奇异值分解，每一轮用带阻尼的最小二乘。同样 933 张，状态、什么时候找、从头对过没有、走了几轮全部相同，位置最多差 4×10⁻¹² 毫米。这 10 局全对上了，一次都不用找；没对上、到第 10 张去找、找回来再从头对，由手算例和假批次来考。
+- **事先知道的反例**，照实记：只露平底中间一小块（半径 2 厘米），盘子真的横挪 8 毫米，它原地对上、报的一点没挪。这是误收，不算没过，也不能说这一套拒得了这种。
+- 对一张中位 1.4 毫秒，最慢 2.1；做一次模板 7.6 毫秒（合成的图，同时在跑别的，只是个大概）。

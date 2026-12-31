@@ -79,6 +79,7 @@
   训练数据 `cerebel.data`、环境 `cerebel.envs`。策略不依赖任何数据模块：归一化器是策略自己的（`policies/normalizer.py`）。
 - `perception`（快感知，现在只有 V 那一小块，没有入口用）：`place` 只用 numpy，`look` 可以用 torch、transformers；都不载入 LIBERO / MuJoCo、`cerebel.envs`、`cerebel.data`、`cerebel.evaluation`、中间层和上层。眼睛另起进程，只收图、深度、标定、名字。
 - W（照眼睛走，`evaluation.see`）在 P 的 `Follow` 外面套一层，把状态里盘子那一行换成眼睛报的，“放好了”接规则乙；中间层照旧只收数值状态，不收图。谓词、接触只给外面的裁判。没有入口用。
+- X（认整个形状，`evaluation.shape_run`）是 W 的第二版，只换眼睛里的一条规矩：`perception.shape` 拿开局看全的整个形状去对看得见的那些点，对得上才改位置、才算看清楚了；对形状在眼睛那个进程里做，不多收东西。没有入口用。
 - `runtime` 只有中间层和运行循环，不载入上层 `cerebel.upper`；写死的上层 `upper.scripted` 只依赖 protocols，连 torch 都不载入。
   （`python -m cerebel.runtime` 的自检用 ScriptedPlanner 驱动循环，自检脚本可以同时用两层。）
 - `cerebel.envs.libero`：导入包不载入 LIBERO（场景按需加载，PEP 562），整个包不依赖 `cerebel.data`。
