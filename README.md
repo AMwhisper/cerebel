@@ -28,7 +28,14 @@ flowchart LR
 The vision-language planner can inspect camera images. **Cerebel never receives raw images.**
 Fast perception supplies the spatial information needed to guide motion, a design
 inspired by the dorsal visual stream. The simulator currently supplies this state
-directly. The design targets pose updates at 10 Hz or faster, while the planner
+directly. In a [first offline test](docs/gen2/plate.md), pretrained vision models that
+were not fine-tuned here found the plate by name in images redrawn from recorded runs,
+then tracked it. In 355 of 359 runs, every step from pickup until the robot stops
+updating the plate's position had a reading at most 4 steps old with a horizontal error
+within 10 mm. Routine tracking took a median of about 16 ms per frame on an RTX 4090,
+not counting image capture, transfer, or the first and later searches by name. The arm
+did not act on these readings.
+The design targets pose updates at 10 Hz or faster, while the planner
 can check progress about once a second and react to events between checks.
 
 ### Design principles
