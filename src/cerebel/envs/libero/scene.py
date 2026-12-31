@@ -74,15 +74,17 @@ class LiberoGoalScene:
     settle_steps：reset 后"保持"落稳的步数（默认 10，两种模式相同；reset(settle=...) 可以单次改）。挪动物体之后的落稳用 hold(n)。
     substeps：子步接触记录器（默认关；或设环境变量 CEREBEL_SUBSTEPS）。开了之后 scene.substeps 是 SubstepRecorder，
       每次 reset 清空并挂到新的仿真上（见 substeps.py）；只读 sim.data，不改变轨迹。
+    draw_every_step：环境每走一步要不要自动画 image_size 的相机图（默认要，和以前完全一样）。给 False 就不画，image() 用不了；
+      离屏画图的本事留着，render() 照常。只有 scripts/gen2_upper.py 的跑批关掉它。
     """
     CAMERAS = ("agentview", "robot0_eye_in_hand")
 
-    def __init__(self, task_id, image_size=128, settle_steps=10, horizon=None, control="delta", substeps=False):
+    def __init__(self, task_id, image_size=128, settle_steps=10, horizon=None, control="delta", substeps=False, draw_every_step=True):
         assert control in ("delta", "absolute"), control
         self.control = control
         suite = benchmark.get_benchmark_dict()["libero_goal"]()
         self.task = suite.get_task(task_id)
-        self.env = OffScreenRenderEnv(bddl_file_name=bddl_path(self.task), camera_heights=image_size, camera_widths=image_size)
+        self.env = OffScreenRenderEnv(bddl_file_name=bddl_path(self.task), camera_heights=image_size, camera_widths=image_size, **({} if draw_every_step else {"use_camera_obs": False}))
         self.env.seed(0)
         self.env.reset()
         if control == "absolute":                               # hard reset 时按 robot_configs 重建机械臂与控制器

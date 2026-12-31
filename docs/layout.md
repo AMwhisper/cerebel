@@ -26,7 +26,7 @@ cerebel/
 │   │   ├── stall.py         # StallDetector 与停滞检测的默认参数
 │   │   ├── reposition.py    # Repositioner：移到起始区域的固定末端增量动作（EefDelta，米 / 弧度）
 │   │   └── loop.py          # run_episode：上层、中间层、控制适配层、环境的同步循环；循环持有环境最新返回的状态
-│   ├── upper/               # 上层（满足 Planner）：scripted.py（写死的 ScriptedPlanner：前置条件、超时后重下）、LLMPlanner、模型客户端（OpenAI / 脚本 / 回放）、eyes.py（Eyes：上层的画面）、phrases.py（口令 → 技能名，只说口令的上层；不从 __init__ 导出）、waiting.py（按规定时刻回话的脚本上层 WaitPlanner；不从 __init__ 导出）、relay.py（新入口的传话上层 Relay：把人打的字变成命令；不从 __init__ 导出）；python -m cerebel.upper 自检
+│   ├── upper/               # 上层（满足 Planner）：scripted.py（写死的 ScriptedPlanner：前置条件、超时后重下）、LLMPlanner、模型客户端（OpenAI / 脚本 / 回放）、eyes.py（Eyes：上层的画面）、phrases.py（口令 → 技能名，只说口令的上层；不从 __init__ 导出）、waiting.py（按规定时刻回话的脚本上层 WaitPlanner；不从 __init__ 导出）、relay.py（新入口的传话上层 Relay：把人打的字变成命令；不从 __init__ 导出）、director.py（上层模型坐到打字的人的位置上，Relay 的子类 Director：什么时候问、能说哪几句、旧主意不算数、人一开口手先停；提示词 v3；不从 __init__ 导出）；python -m cerebel.upper 自检
 │   ├── obs/
 │   │   └── libero_goal.py   # 观测定义（运行时与训练数据共用）：四元数→6D、72 维 build_obs、token_specs / split_obs / token_obs、ObsHistory、元素名字、mean_quat
 │   ├── perception/          # 快感知的第一小块（V，只量，默认没有入口用）：place.py（换算、有效、什么时候找、手上的数、管道，只用 numpy）、look.py（两个认名字的、SAM 2.1，另起进程）；配套的有 envs/libero/camera.py（拍一张，只读）、evaluation/plate{_design,,_stats,_synth}.py、scripts/gen2_plate.py 和另写的重算 gen2_plate_recount.py（设计见 gen2/plate.md）
@@ -174,6 +174,11 @@ cerebel/
 │   │   ├── elbow.py         # T 的接线：会数数的状态（中间层读了那两个数几次）、只多记东西的中间层、多记的几列；剧本、摆场景照 S
 │   │   ├── elbow_stats.py   # T 的核对（清单、那一眼的数从设计原文和登记读；S 那台状态机的子类，往上那一段照登记另写）、数法、七条、提议哪一支、岔口表、预测、报表；不导入中间层
 │   │   ├── elbow_synth.py   # T 的合成检查：S 的假世界加一条会翻的肘；正好的边、边上的情形、取值时刻都照手算，随便乱说，源码改一处再跑，记录被改了：python -m cerebel.evaluation.elbow_synth
+│   │   ├── upper_flow.py    # 上层直接指挥（U）的装配（看一眼默认关，核四样，不对就退回去）、只兜住读肘那一下的 SoftSlack、给上层看的样子 look_of、画面、怎么叫模型（真的、假的、重放、另开线程）、唯一的出口 Outlet、几个进程共用的账 Till（设计见 gen2/upper_direct.md）
+│   │   ├── upper_plan.py    # U：八个目标、四种说法、八种插话、各段的清单和分组，都是跑批这边用的
+│   │   ├── upper_run.py     # U 跑一局：照剧本的 Reader、上层指挥的 Played 和剧本里的人 Person、收尾；老的那支照 chat_upper.py 装；多记的几列、分段记时
+│   │   ├── upper_stats.py   # U 的核对（清单从设计原文和登记读；T 那台状态机往上接停、继续、换、取消、传话和上层那一层）、喊得住、插话算不算应对、五条、停点、提议、每一关、预测、报表；不导入中间层、上层
+│   │   ├── upper_synth.py   # U 的合成检查：随便乱说、对准了撞、重来和退出、真线程慢服务器、请求体、账、手算例，源码改一处再跑：python -m cerebel.evaluation.upper_synth
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
@@ -216,6 +221,7 @@ cerebel/
 │   ├── gen2_entry.py        # 新入口 · 甲：synth / run same → verify same → run top、side → verify main；核对没全过不出表
 │   ├── gen2_entry_recount.py # 新入口 · 甲：另写的一份重算，不导入 cerebel，从原始记录重算报表里的每一个数
 │   ├── chat_entry.py        # 新入口：在终端打字，手在动的时候也能说停、取消；不联网，不调用大模型（用法见 runtime.md）
+│   ├── chat_model.py        # 用平常的话指挥：上层模型听懂了一句句指挥新的中间层，手在动的时候也能说；联网叫模型，每发一次记账；--fake 不联网，--look 看一眼肘（默认关）
 │   ├── gen2_entry_b.py      # 新入口 · 乙：synth / run replay、cut → typed（另开 chat_entry.py 喂字）→ strike（真的给它发 Ctrl+C）→ verify；核对没全过不出表
 │   ├── gen2_entry_b_recount.py # 新入口 · 乙：另写的一份重算，不导入 cerebel
 │   ├── gen2_feel.py         # 继续时把手感还回去（I）：synth / run old、a → alive → run cde、zero → replay → verify；核对没全过不出表
@@ -240,6 +246,8 @@ cerebel/
 │   ├── gen2_leave_recount.py # S：另写的一份重算，每一段移位从状态自己推，转动自己写，不导入 cerebel
 │   ├── gen2_elbow.py        # 看一眼肘（T）：synth / run check、main → verify；甲和 S 的旧记录有一个数不同就停，核对没全过不出表；另出一份岔口表 forks.json
 │   ├── gen2_elbow_recount.py # T：另写的一份重算，那一眼、每一段移位、岔口表都从状态自己推，不导入 cerebel
+│   ├── gen2_upper.py        # 上层直接指挥（U）：synth / speed / run（一段一段）/ probe / gate 1、2、3 / verify / till；分三关花钱，哪一关没过就停，核对没全过不出表
+│   ├── gen2_upper_recount.py # U：另写的一份重算（逐局的每一项、报表的数、停住的命令、账），不导入 cerebel
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示

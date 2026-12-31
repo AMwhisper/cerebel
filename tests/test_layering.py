@@ -42,6 +42,8 @@
   cerebel.evaluation.leave_design / leave_stats  放完先退开（S）：同 inflow_design / inflow_stats；leave / leave_synth  同 handoff
   cerebel.runtime.glance  看一眼肘（T）：同 cerebel.runtime，不载入评估；evaluation.elbow_flow  五支的数和怎么装：同 handoff；envs.libero.slack  肘的余量，包在场景外面：什么都不载入
   cerebel.evaluation.elbow_design / elbow_stats  看一眼肘（T）：同 leave_design / leave_stats；elbow / elbow_synth  同 handoff
+  cerebel.upper.director  上层直接指挥（U）：传话那一层的子类，同 upper.scripted，只依赖 protocols 和 relay；evaluation.upper_flow  装配、出口、账：同 handoff，openai、cv2 用到才载入
+  cerebel.evaluation.upper_plan / upper_stats  上层直接指挥（U）：同 elbow_design / elbow_stats；upper_run / upper_synth  同 handoff
   cerebel.perception  快感知的第一小块（V）：place 只用 numpy；look 可以用 torch、transformers；都不载入 LIBERO、MuJoCo、环境、训练数据、评估、中间层、上层
   cerebel.perception.still  脚印、相容、钟（W）：同 place，只用 numpy
   cerebel.evaluation.see_design / see_stats  照眼睛走（W）：同 plate_design / plate_stats；see / see_synth  同 handoff
@@ -202,6 +204,12 @@ RULES = {
     "cerebel.evaluation.elbow_stats": ENV_AND_DATA + ("torch", "cerebel.runtime", "cerebel.upper"),      # 命令要逐位相同，转动用 scipy；看不到中间层
     "cerebel.evaluation.elbow": SIM + ("h5py", "rclpy", "cerebel.data"),
     "cerebel.evaluation.elbow_synth": SIM + ("h5py", "rclpy", "cerebel.data"),
+    "cerebel.upper.director": ENV_AND_DATA + ("torch", "scipy", "openai", "cv2", "cerebel.runtime", "cerebel.evaluation"),
+    "cerebel.evaluation.upper_flow": SIM + ("h5py", "rclpy", "cerebel.data", "openai", "cv2"),
+    "cerebel.evaluation.upper_plan": ENV_AND_DATA + ("torch", "scipy", "numpy", "cerebel.runtime", "cerebel.upper"),
+    "cerebel.evaluation.upper_stats": ENV_AND_DATA + ("torch", "cerebel.runtime", "cerebel.upper"),      # 命令要逐位相同，转动用 scipy；看不到上层、中间层
+    "cerebel.evaluation.upper_run": SIM + ("h5py", "rclpy", "cerebel.data", "openai", "cv2"),
+    "cerebel.evaluation.upper_synth": SIM + ("h5py", "rclpy", "cerebel.data", "openai", "cv2"),
     "cerebel.perception": ENV_AND_DATA + ("torch", "transformers", "scipy", "cerebel.runtime", "cerebel.upper", "cerebel.evaluation"),
     "cerebel.perception.place": ENV_AND_DATA + ("torch", "transformers", "scipy", "cerebel.runtime", "cerebel.upper", "cerebel.evaluation"),
     "cerebel.perception.still": ENV_AND_DATA + ("torch", "transformers", "scipy", "cerebel.runtime", "cerebel.upper", "cerebel.evaluation"),

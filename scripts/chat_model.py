@@ -1,0 +1,196 @@
+"""用平常的话指挥机械臂：上层模型听懂了，一句一句指挥新的中间层去做。手在动的时候也能打字，一开口手先停。要联网叫模型。
+
+    python -u scripts/chat_model.py                    # 开实时窗口，录像
+    python -u scripts/chat_model.py --no_show          # 不开窗口（比如通过 SSH 登录、没有显示器）
+    python -u scripts/chat_model.py --look             # 放完先退开的时候看一眼肘。默认关
+    python -u scripts/chat_model.py --fake             # 不联网，用假的上层走一遍，看看这一套通不通
+
+随便说，中文英文都行，比如“把酒收到柜顶，然后碗搁灶上”。整句就是下面这几个词的不经过上层，当场管用：
+  停（停下、停一下、停住、别动、先别动、等一下、等等、stop、wait）    取消    继续    重来    退出
+别的话都交给上层：听到的那一刻手先停住，上层想两三秒，再说接着做、换一样，还是取消。上层问“放到哪儿”就接着回答它。
+“重来”= 场景复位，起点不变，种子加 1000。Ctrl+D = 说“退出”。Ctrl+C：停、取消按过的等真的停下，最多再走几步，这一轮存好再走；还没回来的问题直接作废；再按一次硬断，这一轮不存。
+连不上、次数用满、锁住了，程序会自己说。能做的只有 12 句，见 docs/gen2/upper_direct.md 第 3.1 节；怎么听话、有什么限制见 docs/runtime.md 和那一份专题。
+
+API key 只由 openai 库从环境变量 OPENAI_API_KEY 读，不打印、不记。每发一次都记在同一本账上（--till），照官方单价估，到了停线就不再发。发出去的只有说的话、中间层回的话和仿真画面。
+录像的每一帧都留在内存里，两个相机一分钟约 450 MiB，到这一轮结束才写盘；玩得久就加 --no_video。
+记录：runs/interactive/<时间>_model/：session.jsonl 每轮一行（听到的、回的、上层每次怎么问怎么答、下达的、报的事）；round<n>.npz 逐步的命令和手的位置；videos/ 每轮一段录像；memory/ 口令和卡片。
+"""
+import argparse
+import json
+import os
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+
+from cerebel.evaluation import upper_flow as uf
+from cerebel.evaluation.entry_rig import Steps, drive, quit_first, teach
+from cerebel.evaluation.upper_plan import OUT
+from cerebel.upper.director import AGAIN, QUIT, Director
+
+CJK_FONTS = ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf")
+CAMS = ("agentview", "robot0_eye_in_hand")
+THINK = 1.5                                                         # 假的上层想几秒
+
+
+class Viewer:
+    """实时窗口：正面和腕部相机，叠几行字。没有显示器、没有中文字体都照样能用。关掉窗口不影响继续做。照 chat_entry.py。"""
+
+    def __init__(self, enabled, size):
+        self.size, self.opened, self.enabled, self.font = size, False, enabled and bool(os.environ.get("DISPLAY")), None
+        if enabled and not self.enabled:
+            print("（没有检测到显示器，不开窗口）", flush=True)
+        if self.enabled:
+            import cv2
+            from PIL import ImageFont
+            path = next((f for f in CJK_FONTS if os.path.exists(f)), None)
+            self.cv2, self.font = cv2, ImageFont.truetype(path, 16) if path else None
+
+    def show(self, scene, lines):
+        if not self.enabled:
+            return
+        if self.opened and self.cv2.getWindowProperty("Cerebel", self.cv2.WND_PROP_VISIBLE) < 1:
+            self.enabled = False
+            print("（窗口关了，之后不再显示）", flush=True)
+            return
+        from PIL import Image, ImageDraw
+        pil = Image.fromarray(np.concatenate([scene.render(c, self.size) for c in CAMS], axis=1))
+        draw = ImageDraw.Draw(pil)
+        for i, line in enumerate(lines):
+            draw.text((8, 6 + 22 * i), line if self.font else line.encode("ascii", "replace").decode(), font=self.font, fill=(255, 255, 255), stroke_width=2, stroke_fill=(0, 0, 0))
+        self.cv2.imshow("Cerebel", self.cv2.cvtColor(np.asarray(pil), self.cv2.COLOR_RGB2BGR))
+        self.cv2.waitKey(1)
+        self.opened = True
+
+    def close(self):
+        if self.enabled and self.opened:
+            self.cv2.destroyAllWindows()
+
+
+def reader(up, lines):
+    """读字的线程：控制词当场按，别的话先让手停住，再交给上层。"""
+    line = ""
+    for line in lines:
+        if line.strip():
+            up.hear(line.rstrip("\n"))
+    if up.understand(line) != "quit":
+        up.hear(QUIT)                                               # Ctrl+D，或者输入关了
+
+
+class Stub:
+    """--fake：假的上层，只会照最简单的意思答，看这一套通不通用的。"""
+
+    def ask(self, system, history, text, images, schema, tag):
+        time.sleep(THINK)
+        can = schema["properties"]["say"]["enum"]
+        want = "继续" if "继续" in can else "放到炉子" if "放到炉子" in can else "拿起碗，放到炉子" if "拿起碗，放到炉子" in can and "手退开了" not in text else ""
+        a = {"say": want, "state": "working" if want else "done", "asks": "nothing", "to_person": "（假的上层）" + (want or "碗在炉子上了")}
+        return uf.Answer(json.dumps(a, ensure_ascii=False), None, THINK, 0.0, ())
+
+
+def session(scene, kit, outlet, lines, out, *, init=0, seed=0, look=False, hz=20.0, viewer=None, video=True, info=None, horizon=100_000, catch=True):
+    """一轮接一轮，直到退出。lines：人打的字，一行一行给。scene：真场景，这里包上报肘的那层。→ 走了几轮。"""
+    sc, root, desk, last = uf.SoftSlack(scene), teach(out / "memory"), uf.Phone(outlet, "demo"), {"text": ""}
+
+    def show(r):
+        """中间层回的一句 → 屏幕上一行。"""
+        last["text"] = r["text"]
+        print(f"[{r['step']:>5} 步] {r['text']}", flush=True)
+
+    def voice(r):
+        last["text"] = f"{r['who']}：{r['text']}"
+        print(f"[{r['step']:>5} 步] {r['who']}说：{r['text']}", flush=True)
+    up, n, marks = None, 0, (0, 0, 0, 0, 0)                         # marks：听到的、回的、问的、说给人的、按停的，写到第几条了
+    while True:
+        s = seed + 1000 * n
+        n += 1
+        state = sc.reset(scene.init_states[init % len(scene.init_states)], seed=s)
+        rig, fit = uf.assemble(kit, sc, root, lambda t: sc.check(kit.goals[t]), state, look=look)
+        frames = uf.Frames(sc)
+        if up is None:                                              # 只有一个，一直用到退出：没轮到的话不丢
+            up = Director(rig.words, uf.SAID, desk, frames, out=show, voice=voice)
+            if catch:
+                signal.signal(signal.SIGINT, quit_first(up))
+            threading.Thread(target=reader, args=(up, lines), daemon=True).start()
+        up.look, up.frames = lambda r=rig: uf.look_of(r), frames
+        desk.drop()                                                 # 上一轮还没回来的问题不等了
+        frames.tick(0)
+        steps, rec, due = Steps(rig, state), None, [time.monotonic()]
+        if video:
+            from cerebel.envs.render import VideoRecorder
+            rec = VideoRecorder(sc, cameras=CAMS)
+        print(f"\n——第 {n} 轮：初始状态 {init % len(scene.init_states)}，种子 {s}；放完先退开{'，看一眼肘' if fit['got'] == uf.elbow_flow.LOOK else '：照现在的走法'}" + (f"（要看，可是{uf.WHY[fit['why']]}）" if fit["why"] else "") + "。说吧——", flush=True)
+
+        def on_step(k, now):
+            steps.add(now)
+            frames.tick(k)
+            if rec is not None:
+                w = rig.mid.ex.where()
+                rec.capture([f"round {n}  step {k}", f"doing: {(w['doing'] or '-').encode('ascii', 'replace').decode()}  {rig.mid.mode}"])
+            if viewer is not None:
+                viewer.show(sc, [f"第 {n} 轮  第 {k} 步" + ("  上层在想" if up.out_q is not None else ""), last["text"]])
+            due[0] = max(due[0] + 1 / hz, time.monotonic())
+            time.sleep(max(0.0, due[0] - time.monotonic()))
+
+        r = drive(rig, up, sc, state, s, on_step=on_step, max_steps=horizon - 20)
+        old, marks = marks, (*up.so_far(), len(up.asks), len(up.voiced), len(up.halts))
+        some = {k: v[a:b] for k, v, a, b in zip(("heard", "told", "asks", "voiced", "halts"), (up.heard, up.told, up.asks, up.voiced, up.halts), old, marks)}
+        row = {"round": n, "seed": s, "init": init, "fit": fit, **some, **{k: r[k] for k in ("commands", "events", "layer", "issued", "steps", "finish", "lock", "lifts", "start_checks")}, "slack_failed": sc.slack_failed, "hz": hz, **{k: (info or {}).get(k) for k in ("git_commit", "git_dirty", "ckpt_sha256", "ema")}}
+        steps.save(out / f"round{n}.npz")
+        with open(out / "session.jsonl", "a") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        if rec is not None and r["steps"]:
+            rec.save(str(out / "videos" / f"round{n}.mp4"))
+        if r["finish"] != AGAIN:
+            return n
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--task_id", type=int, default=None)            # 用哪个任务的官方初始状态（布局都相同），默认和打字的入口同一个
+    ap.add_argument("--init", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--look", action="store_true")
+    ap.add_argument("--fake", action="store_true")
+    ap.add_argument("--hz", type=float, default=20.0)
+    ap.add_argument("--horizon", type=int, default=100_000)         # 仿真的步数上限（官方是 1,000 步，走到会报错）
+    ap.add_argument("--no_show", action="store_true")
+    ap.add_argument("--no_video", action="store_true")
+    ap.add_argument("--show_size", type=int, default=384)
+    ap.add_argument("--till", default=f"{OUT}/till")
+    ap.add_argument("--out", default=None)
+    a = ap.parse_args()
+    import cerebel
+    if Path(cerebel.__file__).resolve().parents[2] != Path(__file__).resolve().parents[1]:
+        raise SystemExit("导入的 cerebel 不是这个工作树里的：先设 PYTHONPATH=这里的 src")
+    if not a.fake and not os.environ.get("OPENAI_API_KEY"):
+        raise SystemExit("请先设置环境变量 OPENAI_API_KEY（不要写进代码或提交），或者加 --fake 不联网走一遍")
+    out = Path(a.out or f"runs/interactive/{time.strftime('%Y%m%d_%H%M%S')}_model")
+    if (out / "session.jsonl").exists():
+        raise SystemExit(f"{out} 里已经有记录，不覆盖")
+    out.mkdir(parents=True, exist_ok=True)
+    from cerebel.envs.libero import LiberoGoalScene
+    from cerebel.evaluation import batch
+    from cerebel.evaluation.pickwait_design import SCENE
+    till = None if a.fake else uf.Till(a.till)
+    outlet = Stub() if a.fake else uf.Outlet(till, "demo")
+    kit, specs, info = batch.rig()
+    scene = LiberoGoalScene(specs[SCENE if a.task_id is None else a.task_id]["task_id"], horizon=a.horizon)
+    viewer = Viewer(not a.no_show, a.show_size)
+    try:
+        session(scene, kit, outlet, sys.stdin, out, init=a.init, seed=a.seed, look=a.look, hz=a.hz, viewer=viewer, video=not a.no_video, info=info, horizon=a.horizon)
+    except KeyboardInterrupt:
+        print("\n硬断了，这一轮没有存", flush=True)
+    viewer.close()
+    scene.close()
+    if till is not None:
+        x = till.told()
+        print(f"账上一共发了 {x['calls']} 次，估 {x['usd'] / 1e6:.2f} 美元" + (f"；停住了：{x['stops']}" if x["stops"] else ""), flush=True)
+    print(f"结束，记录在 {out}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

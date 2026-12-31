@@ -28,6 +28,7 @@ from cerebel.runtime import leave as rl
 
 ROOT = Path(__file__).resolve().parents[1]
 MINE = {"src/cerebel/runtime/glance.py", "src/cerebel/envs/libero/slack.py", *(f"src/cerebel/evaluation/{x}.py" for x in ("elbow_flow", "elbow", "elbow_design", "elbow_stats", "elbow_synth")), "scripts/gen2_elbow.py", "scripts/gen2_elbow_recount.py"}
+UPPER = {"scripts/gen2_upper.py", "scripts/chat_model.py", *(f"src/cerebel/evaluation/upper_{x}.py" for x in ("flow", "plan", "run", "stats", "synth"))}      # 上层直接指挥（U）装的是看一眼，默认关
 parts = lambda a, b: (lambda text: text[text.index(a): text.index(b)])(et.DOC.read_text())
 
 
@@ -128,7 +129,8 @@ def test_the_layer_knows_no_object_no_sentence_and_no_arm():
 def test_the_two_numbers_are_added_on_the_robots_side_only():
     """四处返回的状态都多两个键，别的原样；协议没有改。"""
     from cerebel import protocols
-    assert "arm_slack" not in inspect.getsource(protocols) and not [p for p in (ROOT / "src/cerebel").rglob("*.py") if "arm_slack" in p.read_text() and str(p.relative_to(ROOT)) not in MINE]
+    code = ast.unparse(ast.parse(inspect.getsource(protocols)))      # 只看程序：U 在注释里写明这两个是可以有的键
+    assert "arm_slack" not in code and not [p for p in (ROOT / "src/cerebel").rglob("*.py") if "arm_slack" in p.read_text() and str(p.relative_to(ROOT)) not in MINE | UPPER | {"src/cerebel/protocols.py"}]
     w = syn.Limb(1, plain=True)
     s = slack.ArmSlack(w)
     first = s.reset(0, seed=3)
@@ -151,7 +153,7 @@ def test_new_names_do_not_hide_the_old_ones():
 def test_nothing_else_uses_it():
     """默认不装：入口、流程、演示都没有用到；五支走同一份代码，外面套的是现在那层，边走边对关着。"""
     used = {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if re.search(r"runtime\.glance|import glance|elbow_(?:flow|design|stats|synth)|evaluation import elbow|gen2_elbow|libero\.slack|ArmSlack", p.read_text())}
-    assert used <= MINE and inspect.signature(rg.assemble).parameters["middle"].default is pickwait.HoldMiddle
+    assert used <= MINE | UPPER and inspect.signature(rg.assemble).parameters["middle"].default is pickwait.HoldMiddle
     flow = inspect.getsource(eb.flow)
     assert "middle=middle(t[\"way\"], Seen), layer=Waiting" in flow and "follow" not in flow.replace("follow_chunks", "")
 

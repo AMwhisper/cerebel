@@ -36,6 +36,8 @@ class State(TypedDict):
     eef_pos: np.ndarray       # (3,)         末端位置，米
     eef_quat: np.ndarray      # (4,)         末端朝向，xyzw
     gripper_qpos: np.ndarray  # (2,)         夹爪两指位置，米
+    # 可以有的键：arm_slack     手臂离伸直还差多少，弧度，带符号：正的还没到，负的已经翻过去。由机器人那边报（envs/libero/slack.py）
+    # 可以有的键：arm_slack_ok  上面那个数读得到没有（真假）；没有这两个键，或者读不到，都不影响别的（runtime/glance.py）
 
 
 @dataclass(frozen=True)
