@@ -6,6 +6,7 @@
 一步里的先后：策略出命令 → 真跑走一步 → 裁判读 → 镜像抄过去、拍、眼睛看两样 → 照写死的钟处理到手的 → 换好的状态交给中间层，规则乙在里面判，看的是没补过的那一份 → 外面看要不要停。
 Feed     手上的数。碗、盘子 = 到手最新那一份里最近一次对上的；拿在手里的，碗照手从那一张到现在怎么动跟着搬。别的东西填老地方，手自己的照真的。看真值的几支原样转交
 Perfect  完美的眼睛：位置、歪从环境那一步的状态读，别的和看图那支走同一份代码
+第二版（Y2，docs/gen2/pair2.md）的两个开关默认都关：清单里那一项写着 near，报的那一步自己也要在区域里（Near）；Rig.eye 的 whole，眼睛那边换打分
 “拿起来”有两个：真的那个是场景自己认的（P 的 Slide），管滑、藏、裁判；中间层认的是 mid.changed，管补、停、换目标。Feed、眼睛、中间层都拿不到真的那个
 """
 import json
@@ -126,6 +127,13 @@ class Perfect:
         return {"a": self.clock.take(False), "things": [{"pos": np.array(P[r], float), "axis": now @ was.T @ UP, "of": n, "kind": FIT} for r, now, was in zip(self.at, R, self.first)]}
 
 
+class Near(se.Rule):
+    """规则乙多一样：报的那一步，给它的碗和盘子自己也要在区域里。不在就这一步不报，数照旧。"""
+
+    def push(self, state, grip, new, good):
+        return super().push(state, grip, new, good and self.near(state))
+
+
 # ======================================================================
 # 走一局：真跑、重放共用
 # ======================================================================
@@ -133,6 +141,8 @@ def play(kit, t, env, spec, ctl, text, places, raw_rule=False):
     """env：start() → 状态，step(命令, 停的第几步, 策略给的, 是不是刚采样) → 状态，look(n, 状态) → 第 n 张的报告或者 None。写法照 W 的 play。raw_rule：故意弄错用的，规则乙去读换以前的状态。"""
     state, by_eye, rows = env.start(), t["arm"] in yd.BY_EYE, [spec.objects.index(o) for o in BOTH]
     feed, rule, tap, perfect = Feed(by_eye, rows, places), se.Rule(*rows), wk.Tap(kit.policy), Perfect(rows) if t["arm"] == yd.IDEAL else None
+    if t.get("near"):
+        rule = Near(*rows)
     out = {"event": None, "feed": feed, "rule": rule, "mid": None, "tap": tap, "sent": [], "changed": None, "others": [], "opened": None}
 
     def look(n, state):
@@ -255,11 +265,11 @@ class Mirror(se.Mirror):
 
 
 class Link(pl.Link):
-    """新的眼睛的进程；怎么送、怎么收照 V 的。share：图的编码两样共用一份没有。"""
+    """新的眼睛的进程；怎么送、怎么收照 V 的。share：图的编码两样共用一份没有。whole：打分的开关，默认关。"""
 
-    def __init__(self, log, share):
+    def __init__(self, log, share, whole=False):
         env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", PYTHONNOUSERSITE="1")
-        self.proc = subprocess.Popen([sys.executable, "-u", "-m", "cerebel.perception.pair_look", "--find", "gdino", "--share", "yes" if share else "no"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env)
+        self.proc = subprocess.Popen([sys.executable, "-u", "-m", "cerebel.perception.pair_look", "--find", "gdino", "--share", "yes" if share else "no", *(["--whole"] if whole else [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env)
         self.hello, _ = get(self.proc.stdout)
         self.finder = "gdino"
 
@@ -321,8 +331,8 @@ def report_of(things, a):
 
 
 class Rig(se.Rig):
-    def eye(self, log, share, centres=None):
-        self.eyes = Eyes(Mirror(), Link(log, share), yd.places()["c"] if centres is None else centres)
+    def eye(self, log, share, centres=None, whole=False):
+        self.eyes = Eyes(Mirror(), Link(log, share, whole) if whole else Link(log, share), yd.places()["c"] if centres is None else centres)
 
 
 class Real(se.Real):

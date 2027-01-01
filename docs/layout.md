@@ -33,6 +33,7 @@ cerebel/
 │   │                        #   照眼睛走（W，手真的照着走，默认没有入口用）另加 still.py（脚印、相容、写死的钟）；配套的有 evaluation/see{_design,,_stats,_synth}.py、scripts/gen2_see.py 和另写的重算 gen2_see_recount.py（设计见 gen2/see.md）
 │   │                        #   认整个形状（X，W 的第二版，默认没有入口用）另加 shape.py（拿开局看全的整个形状去对，只用 numpy）、shape_look.py（V 的眼睛各写一个子类）；配套的有 evaluation/shape_{design,run,stats,synth}.py、shape_table.json、scripts/gen2_shape.py 和另写的重算 gen2_shape_recount.py（设计见 gen2/shape.md）
 │   │                        #   碗也靠看（Y，默认没有入口用）另加 pair.py（去掉手自己的点、对、参考点、歪、拿在手里怎么补，只用 numpy）、pair_look.py（一个进程看两样）；配套的有 evaluation/pair_{design,run,stats,synth}.py、pair_table.json（方向）、pair_hand.json（手的外框）、pair_places.json（从示教量的三张表）、scripts/gen2_pair.py 和另写的重算 gen2_pair_recount.py（设计见 gen2/pair.md）
+│   │                        #   碗也靠看第二版（Y2，默认没有入口用）只给 pair.py、pair_look.py、pair_run.py 各加默认关着的开关；evaluation/pair2_own.py 把 Y 的模块另载一份、换掉写死的几处，pair2_{design,run,stats,synth}.py 照它来，方向在 pair2_table.json，入口 scripts/gen2_pair2.py 和另写的重算 gen2_pair2_recount.py（设计见 gen2/pair2.md）
 │   ├── interface/           # 导出 ModalitySpec
 │   │   └── modality.py      # ModalitySpec（含 normalize / min_range / norm_dims）+ 各模态 tokenizer（lowdim / image / set）→ token 序列与 padding mask
 │   ├── policies/

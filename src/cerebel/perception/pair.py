@@ -7,6 +7,7 @@
     carried(p, axis, was, now)                      # 拿在手里的：照手从那一张到现在怎么动，跟着搬
     Clock().take(looked)                            # 写死的钟：平常 40 毫秒，要找的那张 160
 对形状照 X（perception/shape.py 的 Template），改的：最多 60 轮，转角的阻尼 3000，停得早一点，最多 400 个点；开局没见过的那一面不算对不上；多一个跟着手动的起点。
+第二版（Y2，docs/gen2/pair2.md）多一个开关 whole，默认关：开着，对得上几成 = 对得上的 ÷ 取出来的全部，没见过的也在分母里。
 报的位置 = o + t + R·c，三维都用。朝向只给竖轴 R·z：歪多少。绕竖轴转了多少看不出来，不给。不认东西是什么，也不问它在不在手里。
 """
 import numpy as np
@@ -66,6 +67,7 @@ class Hand:
 
 class Mould(Template):
     """第 0 张的样子照 X 存；对的时候多认一样：没见过的。"""
+    whole = False                                                   # 打分的开关，默认关
 
     def land(self, q, t, R):
         """q：现在的点减 o → (搬回去以后减 o, 差 e，没有对应的是空值, 落到的那个像素的朝向, 是不是没见过的)。没见过的：落在模板的圈里，离那个像素的点不少于 NEAR，又比它离相机远。"""
@@ -85,9 +87,11 @@ class Mould(Template):
         return x, np.where(ok & (far < NEAR ** 2), (gap * facing).sum(1), np.nan), facing, ok & (far >= NEAR ** 2) & behind
 
     def score(self, q, t, R):
-        """→ (对得上几成：对得上的 ÷ 见过的；对得上的连全部的 SOME 都不到，记 0, 没见过的占几成)。"""
+        """→ (对得上几成：对得上的 ÷ 见过的；对得上的连全部的 SOME 都不到，记 0, 没见过的占几成)。whole 开着：对得上的 ÷ 全部，照实给。"""
         _, e, _, unseen = self.land(q, t, R)
         hit = int((np.abs(e[np.isfinite(e)]) < HIT).sum())
+        if self.whole:
+            return hit / len(q), float(unseen.mean())
         return hit / int((~unseen).sum()) if hit >= SOME * len(q) else 0.0, float(unseen.mean())
 
     def fit(self, q, t, R):
@@ -125,8 +129,8 @@ NOTHING = {"fit": NAN, "unseen": NAN, "move": [NAN] * 3, "turn": [[NAN] * 3] * 3
 class One:
     """一局里记着的：模板，上一次对上的姿态、位置和那一张的手。模板一局只做一次，按名字找回来也不重做。"""
 
-    def __init__(self, lens, hand, c):
-        self.lens, self.hand, self.c, self.model = lens, hand, np.asarray(c, float), None
+    def __init__(self, lens, hand, c, whole=False):
+        self.lens, self.hand, self.c, self.model, self.whole = lens, hand, np.asarray(c, float), None, whole
         self.t, self.R, self.at, self.pos = np.zeros(3), np.eye(3), None, np.full(3, np.nan)
 
     def clean(self, ring, depth, pose):
@@ -148,6 +152,7 @@ class One:
             return {"kind": why} | NOTHING
         if n == 0:
             self.model = Mould(self.lens, m, points)
+            self.model.whole = self.whole
             self.keep(self.t, self.R, pose)
             return {"kind": FIT} | NOTHING | {"move": self.t.tolist(), "turn": self.R.tolist()}
         if self.model is None:                                      # 第 0 张没看清：没有模板，一律不算对上

@@ -180,7 +180,7 @@ def test_measuring_gives_zero_centres(script, monkeypatch):
 
 def test_nothing_else_uses_it():
     used = {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if re.search(r"perception\.pair|perception import .*\bpair|evaluation import pair_|evaluation\.pair_|gen2_pair", p.read_text())}
-    assert used <= MINE
+    assert used <= MINE | {*(f"src/cerebel/evaluation/pair2_{x}.py" for x in ("own", "design", "run", "stats", "synth")), "scripts/gen2_pair2.py", "scripts/gen2_pair2_recount.py"}      # 碗也靠看第二版（Y2）：另载一份，换清单、打开两个开关
 
 
 def test_the_checking_side_is_written_separately():

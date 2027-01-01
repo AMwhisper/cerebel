@@ -1,6 +1,6 @@
 """碗也靠看（Y）的眼睛那个进程：一张图看两样。模型各载入一份，碗、盘子各有自己的会话、钟、模板（设计见 docs/gen2/pair.md 第 4 节和登记 e、f）。用 torch、transformers。
 
-    python -m cerebel.perception.pair_look --find gdino --share yes|no     # 从标准输入收，往标准输出报；share：图的编码两样共用一份，用不用要明说，没有默认值
+    python -m cerebel.perception.pair_look --find gdino --share yes|no [--whole]     # 从标准输入收，往标准输出报；share：图的编码两样共用一份，用不用要明说，没有默认值；whole：打分的开关（pair.py，第二版用），默认关
 认名字、跟踪、放掉旧图、管道的格式都照 V、X。开头多收三样：两样的名字，两个参考点，手的三个外框；每一张多收三样：拍这一张那一刻手的位置、朝向（xyzw）、两指张开多少。每一张报两行、两个圈。
 """
 import argparse
@@ -52,12 +52,12 @@ class Sam(shape_look.Sam):
 class Eye:
     """什么时候按名字找，照 V 的两只钟，“上一次新鲜”换成“上一次对上了”，碗、盘子各走各的；同一张里两样都要找，只问一次。"""
 
-    def __init__(self, trackers, finder, start=lambda: None, fresh=lambda: None, sync=lambda: None, clock=time.perf_counter):
-        self.trackers, self.finder, self.start, self.fresh, self.sync, self.clock = trackers, finder, start, fresh, sync, clock
+    def __init__(self, trackers, finder, start=lambda: None, fresh=lambda: None, sync=lambda: None, clock=time.perf_counter, whole=False):
+        self.trackers, self.finder, self.start, self.fresh, self.sync, self.clock, self.whole = trackers, finder, start, fresh, sync, clock, whole
 
     def begin(self, names, targets, lens, boxes, centres):
         self.names, self.targets, self.lens, hand = tuple(names), tuple(targets), lens, Hand(boxes)
-        self.ones, self.notes = [One(lens, hand, c) for c in centres], [Notes() for _ in targets]
+        self.ones, self.notes = [One(lens, hand, c, self.whole) for c in centres], [Notes() for _ in targets]
         self.n, self.live = 0, [False] * len(self.targets)
         self.start()
 
@@ -119,7 +119,7 @@ def serve(eye, fin, fout, said=lambda: {}):
             raise ValueError(f"不收这样的消息：{sorted(got[0])} {sorted(got[1])}")
 
 
-def main(find, share):
+def main(find, share, whole=False):
     out = os.fdopen(os.dup(1), "wb")                                # 照 look.main：报数用原来的标准输出，别的字改道到标准错误
     os.dup2(2, 1)
     os.environ |= {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1"}
@@ -137,10 +137,10 @@ def main(find, share):
             s.session = None
         desk.clear()
         torch.cuda.reset_peak_memory_stats(device)
-    eye = Eye(sams, look.FINDERS[find](device), start, desk.clear, torch.cuda.synchronize)
+    eye = Eye(sams, look.FINDERS[find](device), start, desk.clear, torch.cuda.synchronize, whole=whole)
     here = {"pid": os.getpid(), "find": find, "pair": True, "free": True, "share": share, "torch": torch.__version__, "transformers": transformers.__version__, "device": torch.cuda.get_device_name(device),
             "dtypes": [str(sam.model.dtype), str(eye.finder.model.dtype)], "processors": [type(sam.processor.image_processor).__name__, type(eye.finder.processor.image_processor).__name__]}
-    put(out, here | {"barred": look.barred()})
+    put(out, here | ({"whole": True} if whole else {}) | {"barred": look.barred()})
     with torch.inference_mode():
         serve(eye, sys.stdin.buffer, out, lambda: {"barred": look.barred(), "memory": torch.cuda.max_memory_allocated(device)})
 
@@ -149,11 +149,12 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--find", choices=[*look.FINDERS])
     p.add_argument("--share", choices=["yes", "no"])
+    p.add_argument("--whole", action="store_true")
     a = p.parse_args()
     if a.find:
         if a.share is None:
             p.error("--share 用不用要明说")
-        main(a.find, a.share == "yes")
+        main(a.find, a.share == "yes", a.whole)
     else:                                                           # 自检：不载入模型
         asked = []
 
