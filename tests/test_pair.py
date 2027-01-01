@@ -94,7 +94,7 @@ def test_hand_worked_cases():
 def test_every_deliberate_error_is_caught():
     with syn.pretend():
         got = syn.faults(3)
-    assert [(a, b) for a, b, ok in got if not ok] == [] and sum("什么都没弄错" in a for a, _, _ in got) == 23
+    assert [(a, b) for a, b, ok in got if not ok] == [] and sum("什么都没弄错" in a for a, _, _ in got) == 24 and sum(a.startswith("例外没有放宽别处") for a, _, _ in got) == 11
     assert {"参考点没跟着转", "碗、盘子的参考点弄反", "手的点没去", "手的位姿用了下一张的", "没见过的没扣", "圈外的也当没见过的扣了", "补的时候搬了盘子", "张爪以后还在搬", "搬的时候从错的那一张算起", "转角没去掉", "别的东西漏了真值", "只看一样对上就报（盘子正好在要报的时候看不见）", "规则乙看了手补过的碗", "补和停用了场景认的拿起来", "滑盘子用了中间层认的拿起来"} <= {a for a, _, _ in got}      # 设计第 8 节第 10 条的每一种
 
 
@@ -205,11 +205,11 @@ def test_steps_refuse_out_of_order(script, monkeypatch, tmp_path):
         script.run("old", 1)
     (script.BASE / "logs").mkdir()
     (script.BASE / "logs/share.json").write_text('{"use": true, "commit": "x"}')
-    monkeypatch.setattr(script, "same_but_places", lambda c: False)
+    monkeypatch.setattr(script, "same_but_places", lambda *a: False)
     with pytest.raises(SystemExit, match="合成检查之后改过代码.*改过三张表以外的代码"):
         script.run("old", 1)
     monkeypatch.setattr(script.batch, "same_code", lambda c: True)
-    monkeypatch.setattr(script, "same_but_places", lambda c: True)
+    monkeypatch.setattr(script, "same_but_places", lambda *a: True)
     monkeypatch.setattr(script, "card", lambda *a, **k: ["1, 别的程序, 9"])
     for name, need in (("time", "old 还没有跑完"), ("time", "显卡上有别的程序"), ("offsets", "old 那一关还没有过"), ("truth", "offsets 还没有跑完"), ("ideal", "truth 还没有跑完"), ("check", "ideal 还没有跑完"), *((b, "one 那一关还没有过") for b in ("pair", "gone_bowl", "gone_plate", "none_bowl", "none_plate"))):
         with pytest.raises(SystemExit, match=need):
@@ -228,6 +228,32 @@ def test_the_two_commits_differ_only_by_the_tables(script, monkeypatch):
     for out, ok in (("", True), ("src/cerebel/evaluation/pair_places.json\n", True), ("src/cerebel/evaluation/pair_places.json\nscripts/gen2_pair.py\n", False)):
         said["out"] = out
         assert script.same_but_places("x") is ok
+
+
+def test_the_exception_is_one_episode_only(script, monkeypatch):
+    """跑完以后加的例外（Jingqi 2027-01-01）：写死一局、一样、六栏、第 147 张起、0.05 毫米，报表里三个数；两份脚本里没有第二处。"""
+    other = syn.script(syn.OTHER)
+    assert other.LET == {"path": "main/steps/moved_pair_ep837.npz", "what": "plate", "from": 147, "columns": {"pos": (1e3, 0.05), "move": (1.0, 0.05), "turn": (100.0, 0.05), "fit": (1.0, 0.01), "three": (1.0, 0.01), "rounds": (1.0, 60)}}
+    assert script.LET == ("/各支/盘子开局就挪 看图/盘子/差/最大", "/各支/盘子开局就挪 看图/盘子/绕竖轴量出来的飘了/最大", "/看图五格/盘子/绕竖轴量出来的飘了/最大") and syn.LET == ("moved", 837)
+    assert {k: tol for k, _, tol in other.NEARLY} == {"pos": 1e-3, "spot": 1e-3, "area": 1e-6, "big": 1e-6, "move": 1e-3, "turn": 1e-5, "fit": 1e-9, "unseen": 1e-9, "three": 1e-9}      # 平常的线一条没动
+
+
+def test_only_the_checking_side_changed_since_the_runs(script, monkeypatch):
+    """几批的提交到现在：只许改核对那三个文件，入口脚本里跑的那几个函数逐字不变，开跑以前的合成检查是同一份代码的。"""
+    now, said = (ROOT / "scripts/gen2_pair.py").read_text(), {}
+    monkeypatch.setattr(script, "git", lambda *a: type("R", (), {"returncode": 0, "stdout": said["files"] if a[0] == "diff" else now if a[1].startswith("HEAD") else said["then"]})())
+    monkeypatch.setattr(script, "same_but_places", lambda *a: said["same"])
+    (script.BASE / "synth").mkdir()
+    (script.BASE / "synth/report.json").write_text('{"passed": true, "commit": "x"}')
+    good = {"files": "scripts/gen2_pair.py\nsrc/cerebel/evaluation/pair_synth.py\n", "then": now.replace("def settled(", "def unsettled("), "same": True}
+    assert set(script.running(now)) == set(script.RUNS)
+    for change, want in (({}, []), ({"files": "src/cerebel/perception/pair.py\n"}, ["跑完以后改过 src/cerebel/perception/pair.py"]), ({"then": now.replace("def worker(name, i, n):", "def worker(name, i, n, more=0):")}, ["跑的那几个函数变了：worker"]), ({"same": False}, ["开跑以前的合成检查不是这一份代码的"])):
+        said.update(good | change)
+        assert script.only_checks("aa") == want
+    assert script.synth_at() == script.BASE / "synth/report.json"
+    (script.BASE / "synth_837").mkdir()
+    (script.BASE / "synth_837/report.json").write_text("{}")
+    assert script.synth_at() == script.BASE / "synth_837/report.json"
 
 
 def test_numbers_stay_hidden_and_picks(script):

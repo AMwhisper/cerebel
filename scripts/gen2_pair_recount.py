@@ -9,6 +9,7 @@
   规则乙、P 的门、认、三本账、喂给模型的水平位置、实发的命令，停住的 20 步；报在第几步、报什么；两个拿起来、两个头一次张爪；
 再数出放成、说对、关一、五条判据和报表里的数。状态、整数、真假要完全一样；对出来的位置差不到 0.001 毫米；手上的数以后的从存下的报告重算，位置差不到 1e-6 毫米，命令、账差不到 1e-9。→ 标准输出一份 JSON。
 换的算法：朝向用周围各点的奇异值分解，每一轮把阻尼当成另外六行用最小二乘解，转动都走四元数，歪用转角和转轴算。
+跑完以后加的例外只有一处（LET，2027-01-01，docs/gen2/pair.md“跑完以后加的例外”）：一局的盘子，那几栏从第 147 张起许差一点；照旧逐栏报出来，另给一份“这一局的盘子用存下的”的数，好查报表里不同的是不是都由它来。
 """
 import argparse
 import json
@@ -30,6 +31,9 @@ KIND = ("对上了", "没找到", "不在了", "点太少", "没对上")
 WRONG = ("误停", "没放成", "没报", "报早了", "停住以后又不成立了", "手还碰着")
 PHASE, FROM = ("拿起来以前", "拿在手里", "张爪以后"), ("上一次的", "跟着手动", "从头")
 TINY = 1e-9
+# 跑完以后加的例外，Jingqi 2027-01-01 批的（“放行这一局”）：这一局、这一样、这几栏、从这一张起，别处一律照旧。
+# 每一栏：乘多少，最多许差多少。位置、平移是毫米；转角照离中心 100 毫米处（盘子没有这么大）换成毫米；几成的、几轮的毫米管不到，几成的另加一条 0.01，几轮的只报。
+LET = {"path": "main/steps/moved_pair_ep837.npz", "what": "plate", "from": 147, "columns": {"pos": (1e3, 0.05), "move": (1.0, 0.05), "turn": (100.0, 0.05), "fit": (1.0, 0.01), "three": (1.0, 0.01), "rounds": (1.0, LAPS)}}
 T_ = {}                                                             # 表：手的外框、三张表
 
 
@@ -255,6 +259,29 @@ def eyes_differ(z, m, arrive):
     return bad
 
 
+def let_go(path, z, m, bad):
+    """不同的栏里，例外管得到的挑出来 → (照旧不许的, 放行的逐栏：几张不同、头一张、最多差多少)。空值要一样，第 147 张以前要照旧差不多，差不许过线。"""
+    if path != LET["path"]:
+        return bad, {}
+    w, stay, told = LET["what"], [], {}
+    usual = {k: tol / unit for k, unit, tol in NEARLY} | {"rounds": 0.5}
+    for name in bad:
+        k = name[len(w) + 1:] if name.startswith(f"{w}_") else None
+        unit, most = LET["columns"].get(k, (0, -1))
+        if most < 0:
+            stay.append(name)
+            continue
+        a, b = (np.asarray(v, float).reshape(len(z["eye_a"]), -1) for v in (z[name], m[w][k]))
+        d = np.where(np.isnan(a), 0.0, np.abs(a - b))
+        far = unit * (d.max(1) if k in ("three", "rounds") else np.sqrt((d ** 2).sum(1)))
+        rows = np.flatnonzero((d >= usual[k]).any(1))
+        if np.array_equal(np.isnan(a), np.isnan(b)) and len(rows) and rows[0] >= LET["from"] and far.max() <= most:
+            told[name] = {"不同的张": len(rows), "头一张": int(rows[0]), "最多差": float(far.max()), "在第几张": int(far.argmax())}
+        else:
+            stay.append(name)
+    return stay, told
+
+
 # ======================================================================
 # 中间层收到的、规则乙、P 的账
 # ======================================================================
@@ -450,10 +477,11 @@ def job(a):
     with np.load(Path(root) / path) as f:
         z = {k: f[k] for k in f.files if not k.startswith(("cap_", "contact_", "goal_", "pred_", "slide_"))}
     X, Q, meta = z["state_obj_pos"], z["state_obj_quat"], json.loads(str(z["meta"]))
-    bad, m, out, event, changed, opened, lift, let, sees = [], None, None, None, None, None, None, None, arm in ("pair", "fed")
+    bad, m, out, event, changed, opened, lift, let, sees, let_ = [], None, None, None, None, None, None, None, arm in ("pair", "fed"), {}
     if sees:
         m, arrive = eyes(z)
-        bad += eyes_differ(z, m, arrive)
+        stay, let_ = let_go(path, z, m, eyes_differ(z, m, arrive))
+        bad += stay
     none = [int(z[f"{w}_why"][0]) != 0 for w in WHAT] if arm == "pair" else [False, False]
     if any(none):                                                   # 第 0 份没看清：一步不动
         event = (f"没看到{THING[none.index(True)]}", 0)
@@ -485,17 +513,22 @@ def job(a):
         r |= {"carry": [v for v, h in zip(far, out["held"]) if h], "free": [v for v, h in zip(far, out["held"]) if not h], "dish": [mm3(out["plate"][n], X[n][3]) for n in range(T + 1)], "early": sum(h and o < changed for h, o in zip(out["held"], of))}
     if sees:
         r |= {"memory": meta["last"]["memory"], "asks": sum(bool(m["bowl"]["looked"][n] or m["plate"]["looked"][n]) for n in range(1, T + 1)), "clear": [int(m[w]["why"][0]) == 0 for w in WHAT]}
-        for w, i in zip(WHAT, ROW):
-            y, kinds, real = m[w], m[w]["why"].tolist(), z[f"{w}_real"]
+
+        def seen(w, i, y):                                          # y：这一样的各列，自己重算的；例外的那一局另拿存下的走一遍
+            kinds, real = y["why"].tolist(), z[f"{w}_real"]
             well, span = [kinds[n] == 0 for n in range(1, T + 1)], range(1, T + 1)
             gap = [mm3(y["pos"][n], real[n]) for n in span]
             true = [quat_mul(Q[n][i], quat_inv(Q[0][i])) for n in span]
             mine = [quat_of(y["turn"][n].astype(float)) if g else None for n, g in zip(span, well)]
             long, start = streak([not g for g in well])
             where = [0 if lift is None or n <= lift else 2 if let is not None and n >= let else 1 for n in span]
-            pull = lambda k, y=y, well=well: [float(y[k][n + 1]) for n, g in enumerate(well) if g]
-            r[w] = {"kinds": [kinds.count(j) for j in range(5)], "asks": int(y["looked"][1:].sum()), "gots": int(y["found"][1:].sum()), "errs": [v for v, g in zip(gap, well) if g], "row": streak([g and v > 10 for v, g in zip(gap, well)])[0], "lost": [long, None if start is None else start + 1], "where": [sum(not g and s == j for g, s in zip(well, where)) for j in range(3)],
+            pull = lambda k: [float(y[k][n + 1]) for n, g in enumerate(well) if g]
+            return {"kinds": [kinds.count(j) for j in range(5)], "asks": int(y["looked"][1:].sum()), "gots": int(y["found"][1:].sum()), "errs": [v for v, g in zip(gap, well) if g], "row": streak([g and v > 10 for v, g in zip(gap, well)])[0], "lost": [long, None if start is None else start + 1], "where": [sum(not g and s == j for g, s in zip(well, where)) for j in range(3)],
                     "fit": pull("fit"), "unseen": pull("unseen"), "from": [sum(g and int(y["start"][n + 1]) == j for n, g in enumerate(well)) for j in range(3)], "gone": y["gone"].tolist(), "lean": [wedge(rotate(a, Z), rotate(b, Z)) for a, b in zip(mine, true) if a is not None], "spin": spun(true[-1]) if T else None, "drift": [abs((spun(a) - spun(b) + 180) % 360 - 180) for a, b in zip(mine, true) if a is not None]}
+        r |= {w: seen(w, i, m[w]) for w, i in zip(WHAT, ROW)}
+        if let_:                                                    # 放行了的：另给一份用存下的走的
+            w = LET["what"]
+            r |= {"let": let_, "kept": {w: seen(w, ROW[WHAT.index(w)], {k: z[f"{w}_{k}"] for k in m[w] if f"{w}_{k}" in z})}}
         if lift is not None:
             end = min(T, (let or T + 1) - 1)
             r["hold"] = [sum(int(m["bowl"]["why"][n]) == 0 for n in range(lift + 1, end + 1)), max(end - lift, 0)]
@@ -676,5 +709,6 @@ if __name__ == "__main__":
     want = [tuple(x) for x in json.loads(Path(a.only).read_text())] if a.only else todo()
     with Pool(a.jobs) as pool:
         rows = pool.map(job, [(a.root, x) for x in want], chunksize=2)
+    let, kept = [[r["path"], r["let"]] for r in rows if "let" in r], [r | r.get("kept", {}) for r in rows]
     late, arms = [r["behind"] for r in rows if "behind" in r], {(r["batch"], r["arm"]) for r in rows}
-    print(json.dumps({"逐步": {"局": len(rows), "步": sum(r["steps"] for r in rows), "张": sum(r["frames"] for r in rows), "不同": [[r["path"], r["bad"]] for r in rows if r["bad"]]}, "晚于钟": [sum(x) for x in zip(*late)], "关一": first_gate(rows) if {("main", "ideal"), ("check", "fed"), ("time", "pair")} <= arms else None, "数": None if a.only else numbers(rows)}, ensure_ascii=False))
+    print(json.dumps({"逐步": {"局": len(rows), "步": sum(r["steps"] for r in rows), "张": sum(r["frames"] for r in rows), "不同": [[r["path"], r["bad"]] for r in rows if r["bad"]]}, "晚于钟": [sum(x) for x in zip(*late)], "关一": first_gate(rows) if {("main", "ideal"), ("check", "fed"), ("time", "pair")} <= arms else None, "数": None if a.only else numbers(rows), "放行": let, "用存下的": numbers(kept) if let and not a.only else None}, ensure_ascii=False))

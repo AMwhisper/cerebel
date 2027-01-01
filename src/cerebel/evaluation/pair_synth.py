@@ -2,6 +2,7 @@
   手算例    去掉手的点、没见过的那一面、跟着手动的起点；拿在手里怎么补；没看到、没了的九份十份；两个拿起来；滑、藏；关一和五条判据的线；编码共用、计时作不作废
   故意弄错  设计第 8 节第 10 条的每一种，另加 X 那一串里还用得上的：改源码（一次只改一处）、改存下的记录；记下是哪一条抓住的，跑到报错的不算抓住
   假批次    照登记的清单从头走一遍，核对、重放、复算、关一、报表全过，再弄坏几样都要停下
+跑完以后加的例外（837 号的盘子，第 147 张起，docs/gen2/pair.md）也在这里查：例外里头的放行，出了例外一步的每一种照样抓得住。
 外框、参考点、老地方都用假的一套，不读登记的那几张表。
 """
 import contextlib
@@ -613,6 +614,11 @@ def by_hand():
     q_ = lambda a, b, c=(): run.quiet_enough(a, b, list(c))[0]
     got = [q_([0.5] * 60, [2.9] * 50), q_([3.0] * 60, [0.1] * 50), q_([0.1] * 60, [0.1] * 30 + [9.0] * 20), q_([0.1] * 60, [0.1] * 49 + [9.0]), q_([0.1] * 60, [0.1] * 50, ["1, 别的, 9"])]
     add("计时作不作废：两段平均都不到 3 个核才算空；正好 3 不算；只有一秒忙不作废；显卡上有别的就作废", got == [True, False, False, True, False], got)
+    # 跑完以后加的例外：报表里只许写死的那三个数两边不同，而且换成存下的以后一个都不差
+    table_ = lambda far=3.5, spin=60.0, other=1.0: {"各支": {"盘子开局就挪 看图": {"盘子": {"差": {"最大": far}, "绕竖轴量出来的飘了": {"最大": spin}}}}, "看图五格": {"盘子": {"绕竖轴量出来的飘了": {"最大": spin}}, "别的": other}, "判": {"一": True}}
+    mine, off_, gone_ = table_(), table_(3.51, 60.01), [["那一局", {}]]
+    S = [run.settled(mine, {"数": a, "用存下的": b, "放行": c}) for a, b, c in ((table_(), None, []), (off_, table_(), gone_), (off_, table_(spin=60.01), gone_), (table_(3.51, 60.01, 1.01), table_(), gone_), (off_, table_(), []), (table_(other=1.01), table_(other=1.01), gone_))]
+    add("放行的那三个数：都一样 → 没有放行；三个不同、换成存下的都不差 → 放行，两边的数都写；换了还差，或者另有一个不同，或者逐步那边没有放行 → 照旧不过", [len(a) for a, _, _ in S] == [0, 0, 2, 1, 3, 1] and [len(c) for *_, c in S[:2]] == [0, 3] and S[1][2][0][1:] == [3.5, 3.51], [(len(a), len(c)) for a, _, c in S])
     return out
 
 
@@ -629,7 +635,7 @@ def replays(rec, t, how=PLAIN, raw_rule=False):
 
 def inspect_(rec, t, base, here=None, old=None, truth=None, replayed=True, how=PLAIN):
     """一份记录照正式的核法核 → 哪几条不过。"""
-    x, num, other, bad = item(t), yt.rules(), script(OTHER), set()
+    x, num, bad = item(t), yt.rules(), set()
     hit = lambda name, got: bad.add(name) if got else None
     hit("齐全", yt.sourced(rec, x, PLAN))
     if not t["batch"].startswith("none"):
@@ -655,12 +661,53 @@ def inspect_(rec, t, base, here=None, old=None, truth=None, replayed=True, how=P
         hit("藏", yt.hidden(rec, x, num))
     if replayed and t["arm"] in yd.BY_EYE and "given" in rec:
         hit("重放", replays(rec, t, how)[0])
-    with tempfile.TemporaryDirectory() as tmp:                      # 复算那份读文件：存一份给它
+    got = recounted(rec, x)
+    return bad | ({f"复算（{'、'.join(got['bad'][:3])[:40]}）"} if got["bad"] else set())
+
+
+def recounted(rec, x):
+    """复算那份读文件：存一份给它。"""
+    with tempfile.TemporaryDirectory() as tmp:
         p = Path(tmp) / x["path"]
         p.parent.mkdir(parents=True)
         np.savez(p, **{k: v for k, v in rec.items() if k != "meta"}, meta=np.array(json.dumps(rec["meta"])))
-        got = other.job((tmp, (x["batch"], x["cell"], x["arm"], x["episode"])))
-    return bad | ({f"复算（{'、'.join(got['bad'][:3])[:40]}）"} if got["bad"] else set())
+        return script(OTHER).job((tmp, (x["batch"], x["cell"], x["arm"], x["episode"])))
+
+
+# 跑完以后加的例外：真跑里只有一局用到。假世界里的同一个编号走不到第 147 张，让它怎么都不合爪，走满 300 步
+LET = ("moved", 837)
+SEE = "        rows, rings, sec, every = self.link.see(rgb, depth, state)\n"
+MOVE = lambda mm: f'{{"pos": [r["pos"][0] + {mm / 1000!r}, *r["pos"][1:]], "move": [r["move"][0] + {mm!r}, *r["move"][1:]]}}'      # 报的、平移都挪这么多毫米
+INSIDE = MOVE(0.02) + ' | {"turn": [[r["turn"][0][0], r["turn"][0][1] + 1e-4, r["turn"][0][2]], *r["turn"][1:]], "fit": r["fit"] - 0.003, "three": [r["three"][0] - 0.003, *r["three"][1:]], "rounds": [r["rounds"][0] + 1, *r["rounds"][1:]]}'
+
+
+def nudged(i, when, what):
+    """眼睛报回来的第 i 样，在 when 那几张改成 what；存下的、中间层收到的都是改过的，所以只有“重新对一遍”那一项会不同。"""
+    return build(run=twisted(yr, SEE, SEE + f"        rows = [r | {what} if i == {i} and {when} else r for i, r in enumerate(rows)]\n"))
+
+
+@contextlib.contextmanager
+def stubborn():
+    """这里头每一局都怎么都不合爪，走满 300 步。"""
+    global odd
+    keep, odd = odd, lambda t: Sp(plan=ss.Plan(slick=True), bump=False, slip=False, touch=False, fussy=False, push=0.0, tip=0.0, trick=None)
+    try:
+        yield
+    finally:
+        odd = keep
+
+
+def let_through(i, when, what, t, base):
+    """改成那样的一局 → 哪几条抓住了。例外的那一局另看：放行的逐栏报出来了，换成存下的那一份和报表那边的一样、和自己重算的不一样。"""
+    with stubborn():
+        how = nudged(i, when, what)
+        rec = one(t, base, how)[0]
+        bad, got = inspect_(rec, t, base, how=how, here=one(yd.task(yd.MAIN, yd.HERE, yd.TRUTH, t["episode"]), base)[0] if t["cell"] == yd.MOVED else None), recounted(rec, item(t))
+    if what == INSIDE and not bad:
+        mine, close = yt.brief(rec, item(t))["plate"]["errs"], lambda a, b: np.abs(np.array(a) - b).max() < 1e-6
+        right = set(got["let"]) == {f"plate_{k}" for k in ("pos", "move", "turn", "fit", "three", "rounds")} and {v["头一张"] for v in got["let"].values()} == {147} and close(got["kept"]["plate"]["errs"], mine) and not close(got["plate"]["errs"], mine)
+        return set() if right else {"放行了，可是报出来的不对"}
+    return bad
 
 
 TODO = []                                                           # 故意弄错的那几种：(弄错了什么, 怎么走, 该由哪一条抓住)；分进程的时候照编号取
@@ -756,6 +803,14 @@ def faults(n_jobs=14):
             add(f"改记录：{what}", lambda t=t, f=f: check(poke(go(t), f), t, old=go(t) if t["batch"] == yd.OLD else None, replayed=False), want)
         add("重放抓得住：故意让规则乙读原状态里的（乱码）", lambda: {"重放"} if replays(go(A), A, raw_rule=True)[1] else set(), "重放")
         add("只看一样对上就报（盘子正好在要报的时候看不见）", lambda: one_is_enough(), "早报了")
+        # 跑完以后加的例外：只放行 837 号的盘子从第 147 张起，那几栏差不多的；差一点就照旧抓住
+        L, N_ = T(LET[0], yd.PAIR, LET[1]), "n >= 147 and r['why'] == 0"
+        add("什么都没弄错（放行的那一局：盘子从第 147 张起那六栏都差一点，没过线）：一条都不许响，逐栏报出来", lambda: let_through(1, N_, INSIDE, L, base), None)
+        for what, i, when, f, t, want in (("碗从第 147 张起差 0.002 毫米", 0, N_, MOVE(0.002), L, "复算（bowl_pos"), ("盘子第 146 张差 0.002 毫米", 1, "n == 146", MOVE(0.002), L, "复算（plate_pos"), ("盘子从第 100 张到第 146 张差 0.002 毫米", 1, "100 <= n < 147", MOVE(0.002), L, "复算（plate_pos"),
+                                          ("别的编号，盘子从第 147 张起差 0.002 毫米", 1, N_, MOVE(0.002), T(yd.MOVED, yd.PAIR, 838), "复算（plate_pos"), ("同编号别的格，盘子从第 147 张起差 0.002 毫米", 1, N_, MOVE(0.002), T(yd.HERE, yd.PAIR, 837), "复算（plate_pos"),
+                                          ("盘子从第 147 张起差 0.06 毫米，过线了", 1, N_, MOVE(0.06), L, "复算（plate_pos"), ("盘子的转角差得过线了", 1, N_, '{"turn": [[r["turn"][0][0], r["turn"][0][1] + 6e-4, r["turn"][0][2]], *r["turn"][1:]]}', L, "复算（plate_turn"), ("盘子对得上几成差 0.02，过线了", 1, N_, '{"fit": r["fit"] - 0.02}', L, "复算（plate_fit"),
+                                          ("盘子的起点改了一张", 1, "n == 150", '{"start": 1}', L, "复算（plate_start"), ("盘子的状态改了一张", 1, "n == 150", '{"why": 4, "fresh": False}', L, "复算（plate_why"), ("盘子看见的那些的平均差 0.002 毫米", 1, N_, '{"spot": [r["spot"][0] + 2e-6, *r["spot"][1:]]}', L, "复算（plate_spot")):
+            add(f"例外没有放宽别处：837 号，{what}" if t is L else f"例外没有放宽别处：{what}", lambda i=i, when=when, f=f, t=t: let_through(i, when, f, t, base), want)
         with get_context("fork").Pool(n_jobs) as pool:
             return pool.map(tried, range(len(TODO)), chunksize=1)
 
@@ -839,13 +894,14 @@ def fake_one(base, commit, old_root, t):
 
 def whole_batch(run, tables, n_jobs=14):
     """run：入口脚本那个模块。→ [(项, 过没有, 说明)]。"""
-    names = ("BASE", "TABLES", "sealed", "golden_same", "weights", "before_run", "redrawn", "replayed", "old_path", "places_item", "recount")
+    names = ("BASE", "TABLES", "sealed", "golden_same", "weights", "before_run", "redrawn", "replayed", "old_path", "places_item", "recount", "only_checks")
     keep, out, clean, commit = {k: getattr(run, k) for k in names}, [], run.batch.need_clean, "假" * 40
     with tempfile.TemporaryDirectory() as tmp:
         base, old = Path(tmp) / "pair", Path(tmp) / "old"
         try:
             run.BASE, run.TABLES, run.sealed, run.golden_same, run.weights, run.before_run, run.batch.need_clean = base, tables, lambda: ([], 1691), lambda: (True, "假的"), lambda: [], lambda *a, **k: [], lambda: None
             run.redrawn, run.old_path, run.places_item = lambda: ("假的重画", True, "假的"), lambda p: str(old / Path(p).name) if str(p).startswith(yt.X_OUT) else p, lambda said: ["假的三张表", True, ""]
+            run.only_checks = lambda commit: []
             run.replayed = lambda arms=(yd.PAIR, yd.IDEAL): run.replay_items([(yd.path(t), t["arm"], *both_ways(base, t)) for w in arms for t in run.fifty(w)[::5]] * 5)
             t0 = time.time()
             for b in yd.BATCHES:
@@ -899,6 +955,19 @@ def whole_batch(run, tables, n_jobs=14):
                 finally:
                     undo()
             at = lambda n: base / f"main/steps/{n}.npz"
+            if R:                                                   # 跑完以后加的例外：那一局第 150 张差 0.0015 毫米，照样走完，报表里写明
+                one_, was_ = at("moved_pair_ep837"), base / "was.npz"
+                one_.rename(was_)
+                try:
+                    with stubborn():
+                        ss.save(one_, one(yd.task(yd.MAIN, *LET[:1], yd.PAIR, LET[1]), base, nudged(1, "n == 150", MOVE(0.0015)), meta=ss.stamp(commit))[0])
+                    run.recount = keep["recount"]
+                    ok = quiet(lambda: run.verify(n_jobs))
+                    page = (base / "report/report.md").read_text() if ok else ""
+                    out.append(("假批次：放行的那一局盘子第 150 张差 0.0015 毫米 → 核对照样过，报表里写着放行了哪一局、哪一栏、差多少", ok and "放行了 main/steps/moved_pair_ep837.npz：plate_pos 1 张（头一张 150，最多差 0.0015 毫米" in page, "；".join(lines()[:4])))
+                    shutil.rmtree(base / "report", ignore_errors=True)
+                finally:
+                    was_.replace(one_)
             a, b, c, d, away = at("moved_ideal_ep833"), at("here_pair_ep840"), at("here_pair_ep841"), at("here_pair_ep850"), base / "away.npz"
             if R:
                 broken("少一局", lambda: a.rename(away), lambda: away.rename(a), "齐全")

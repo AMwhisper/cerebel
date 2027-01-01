@@ -13,6 +13,7 @@
     （golden 用 scripts/refactor/run_golden.sh runs/refactor_golden/gen2_pair/<哪一次>，每次提交以后各录一次；verify 会核）
 
 输出在 runs/gen2_pair/（--out 换目录），不覆盖已有的，不往旧目录里写；旧记录、示教数据只读，用以前、用完以后各核一遍。中断了用同一条命令续跑：先把已有的逐个读一遍，坏的挪开留着。核对全过以前不露判据的数，也不露放成、说对了几局。
+跑完以后只改过核对这一边，加了一处写死的例外（docs/gen2/pair.md“跑完以后加的例外”）：跑的那几个函数没有变，verify 自己核；合成检查重做的那一次在 synth_837/。
 """
 import argparse
 import hashlib
@@ -41,12 +42,17 @@ from cerebel.evaluation.batch import load_json
 from cerebel.perception.look import FILES, WEIGHTS
 
 BASE = Path(yd.OUT)
-GOLDEN, GOLDENS = "runs/refactor_golden/ref", ["runs/refactor_golden/gen2_shape/closing", *(f"runs/refactor_golden/gen2_pair/{x}" for x in ("registered", "code", "tables"))]
+GOLDEN, GOLDENS = "runs/refactor_golden/ref", ["runs/refactor_golden/gen2_shape/closing", *(f"runs/refactor_golden/gen2_pair/{x}" for x in ("registered", "code", "tables", "release"))]
 ELSE = Path(__file__).with_name("gen2_pair_recount.py")
 TABLES = yd.PLACES.parent
 DESKTOP = ("gnome-remote-desktop", "gnome-shell", "Xorg", "Xwayland")      # 系统自己的桌面程序；计时的时候别的一个都不许有
 SLOWER = 9.21 / 5.03                                                # 三个进程一起看图，每局的秒数 ÷ 单进程计时每局的，照 W、X
 MINE_C = ((12.9, -0.2, -30.9), (2.2, 0.2, -8.1))                    # 设计第 8 节第 5 条：小克离线量的，差超过 3 毫米就停
+# 跑完以后加的例外（Jingqi 2027-01-01 批的）：逐步那边写死在复算脚本的 LET 里；报表里只许这三个数两边不同，而且把那一局的盘子换成存下的以后要一个都不剩
+LET = ("/各支/盘子开局就挪 看图/盘子/差/最大", "/各支/盘子开局就挪 看图/盘子/绕竖轴量出来的飘了/最大", "/看图五格/盘子/绕竖轴量出来的飘了/最大")
+CHECKS = {"scripts/gen2_pair.py", "scripts/gen2_pair_recount.py", "src/cerebel/evaluation/pair_synth.py"}      # 只管核对的三个文件；这一个里跑的那几个函数另核
+RUNS = ("alike", "share", "decided", "ref", "measured", "tables_", "run", "start", "launch", "worker", "processes", "family", "seconds", "quiet_enough", "timed", "offset_of", "plan_of", "room", "lacking", "sound", "card", "strangers", "NEED", "DESKTOP", "tame", "dump")
+SYNTHS = ("synth", "synth_837")                                     # 合成检查：跑以前的那一次，加了例外以后重做的那一次
 table = lambda items: hs.table(["项", "结果", "说明"], [[a, "通过" if ok else "**不通过**", c] for a, ok, c in items])
 dump = lambda x: json.dumps(tame(x), ensure_ascii=False, indent=1, allow_nan=False) + "\n"
 
@@ -99,6 +105,38 @@ def same_but_places(commit, to="HEAD"):
     """从那次提交到现在，src、scripts 里除了三张表那个 JSON，逐字节相同。"""
     got = subprocess.run(["git", "diff", "--name-only", commit, to, "--", "src", "scripts"], capture_output=True, text=True, cwd=ROOT)
     return got.returncode == 0 and set(got.stdout.split()) <= {str(yd.PLACES.relative_to(ROOT))}
+
+
+def git(*a):
+    return subprocess.run(["git", *a], capture_output=True, text=True, cwd=ROOT)
+
+
+def running(text):
+    """入口脚本的文字 → {跑的那几个函数: 它的文字}。"""
+    import ast
+    out = {}
+    for n in ast.parse(text).body:
+        name = n.name if isinstance(n, ast.FunctionDef) else n.targets[0].id if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) else None
+        if name in RUNS:
+            out[name] = ast.get_source_segment(text, n)
+    return out
+
+
+def only_checks(commit):
+    """从几批的那次提交到现在，src、scripts 里只改过核对那一边，跑的那几个函数逐字没变；那次提交的合成检查是过了的 → 问题。"""
+    changed, was = git("diff", "--name-only", commit, "HEAD", "--", "src", "scripts"), git("show", f"{commit}:scripts/gen2_pair.py")
+    if changed.returncode or was.returncode:
+        return [f"没有提交 {commit}"]
+    bad = [f"跑完以后改过 {f}" for f in changed.stdout.split() if f not in CHECKS]
+    a, b = running(was.stdout), running(git("show", "HEAD:scripts/gen2_pair.py").stdout)
+    bad += [f"跑的那几个函数变了：{k}" for k in RUNS if k not in a or a[k] != b.get(k)]
+    first = load_json(BASE / SYNTHS[0] / "report.json")
+    return bad + ([] if first["passed"] and same_but_places(first["commit"], commit) else ["开跑以前的合成检查不是这一份代码的"])
+
+
+def synth_at():
+    """最近一次合成检查的报告。"""
+    return next((p for p in (BASE / d / "report.json" for d in reversed(SYNTHS)) if p.exists()), BASE / SYNTHS[0] / "report.json")
 
 
 # ======================================================================
@@ -270,14 +308,14 @@ def before_run(commit=None):
     """每次开跑以前：合成检查过了、代码没变，几批同一个提交，编码共用定了、三张表量了，那以后代码没有动过 → 问题。"""
     if not yd.PLACES.exists():
         return ["三张表还没有量"]
-    p = BASE / "synth/report.json"
+    p = synth_at()
     if not p.exists() or not load_json(p)["passed"]:
         return ["合成检查还没有过"]
     bad = [] if batch.same_code(load_json(p)["commit"]) else ["合成检查之后改过代码：先重做"]
     bad += [f"几批要在同一个提交上跑：现在的提交和 {b} 的不同" for b in yd.BATCHES if plan_of(b).exists() and load_json(plan_of(b))["commit"] != (commit or batch.head())]
     decided()
     early = {load_json(BASE / "logs/share.json")["commit"], *(yt.load(BASE / yd.ref_path(d))["meta"]["git_commit"] for d in yd.demos() if (BASE / yd.ref_path(d)).exists())}
-    return bad + ([] if all(same_but_places(c) for c in early) else ["编码共用、示教第 0 帧以后，改过三张表以外的代码：先重做"])
+    return bad + ([] if all(same_but_places(c, commit or "HEAD") for c in early) else ["编码共用、示教第 0 帧以后，改过三张表以外的代码：先重做"])
 
 
 def run(name, n_jobs=None):
@@ -720,6 +758,16 @@ def differ(R, other):
     return [k for k in sorted({*a, *b}) if k not in a or k not in b or not same(a[k], b[k])], len(b)
 
 
+def settled(R, other):
+    """→ (不许的, 比了几个, [放行的哪一个, 报表的数, 另写的数])。两边不同的只许是写死的那三个，而且逐步那边真的放行了；把那一局的盘子换成存下的再数一遍，要和报表一个都不差，才说明都是它带出来的。"""
+    diff, n = differ(R, other["数"])
+    if not diff or not other["放行"]:
+        return diff, n, []
+    left, _ = differ(R, other["用存下的"])
+    a, b = (yt.st.leaves(tame(x)) for x in (R, other["数"]))
+    return sorted({k for k in diff if k not in LET} | set(left)), n, [[k, a[k], b[k]] for k in diff if k in LET]
+
+
 def golden_same():
     lack = [g for g in GOLDENS if not Path(g).exists()]
     if lack:
@@ -731,19 +779,26 @@ def golden_same():
     return good == len(GOLDENS), f"{'、'.join(Path(g).name for g in GOLDENS)} {good} 次各 10 组相同"
 
 
+def let_line(other):
+    """放行了哪一局，逐栏差多少；没有就不写。"""
+    units = {"pos": "毫米", "move": "毫米", "turn": "毫米（离中心 100 毫米处）", "rounds": "轮"}
+    return "".join(f"；放行了 {p}：" + "，".join(f"{k} {v['不同的张']} 张（头一张 {v['头一张']}，最多差 {v['最多差']:.4f} {units.get(k.split('_')[1], '成')}，第 {v['在第几张']} 张）" for k, v in told.items()) for p, told in other["放行"])
+
+
 def common(X, commits, other, err, before, many):
     """两种收尾都要核的那几项。"""
-    synth, listed = load_json(BASE / "synth/report.json"), {x["path"] for x in X}
+    synth, listed = load_json(synth_at()), {x["path"] for x in X}
     ran = {x["batch"] for x in X}
     there = {str(p.relative_to(BASE)) for b in ran for p in (BASE / b / "steps").glob("*.npz")}
     after, _ = sealed()
-    steps = f"{other['逐步']['局']:,} 局、{other['逐步']['步']:,} 步、{other['逐步']['张']:,} 张 {other['逐步']['不同'][:3] or ''}" if other else err
+    steps = f"{other['逐步']['局']:,} 局、{other['逐步']['步']:,} 步、{other['逐步']['张']:,} 张 {other['逐步']['不同'][:3] or ''}{let_line(other)}" if other else err
     shared, used = load_json(BASE / "logs/share.json"), {load_json(plan_of(b))["share"] for b in ran}
     commit = next(iter(commits))
+    wrong = before_run(commit) + only_checks(commit)
     return [["4、6、8. 另写的脚本逐步重算：去掉手的点、模板、没见过的、三个起点、五种状态、重找的钟、到手步、参考点；歪、拿在手里怎么搬、完美的眼睛；规则乙、报在第几步、为什么停，P 的门、认、三本账、喂的、实发的命令；两个拿起来", other is not None and not other["逐步"]["不同"] and other["逐步"]["局"] == len(X), steps], alone(),
             ["7. 编码共用：先核再用，几批一样", used == {shared["use"]}, f"{'许用，用了' if shared['use'] else '不许用，各算各的'}；{'；'.join(f'{a} {c}' for a, _, c in shared['items'])}"],
             ["9、10. 合成检查：手算例，假批次，故意弄错的每一种都查得出", synth["passed"], f"{len(synth['items'])} 项全过，弄错 {synth['mutants']} 种"], places_item(yd.places()),
-            ["没有多出来的文件；几批同一个提交，和合成检查的代码相同；编码共用、示教第 0 帧那次提交，除了三张表逐字节相同", there == listed and len(commits) == 1 and not before_run(commit), f"{len(there):,} 个文件；提交 {'、'.join(c[:7] for c in commits)} {before_run(commit) or ''}"],
+            ["没有多出来的文件；几批同一个提交；编码共用、示教第 0 帧那次提交到它，除了三张表逐字节相同；它到现在只改过核对那三个文件，跑的函数逐字没变；现在的代码和重做的合成检查相同", there == listed and len(commits) == 1 and not wrong, f"{len(there):,} 个文件；提交 {'、'.join(c[:7] for c in commits)}，现在 {batch.head()[:7]} {wrong or ''}"],
             ["设计原文没有变", yt.st.sha_of(yt.design()) == yt.SHA, f"{yt.BYTES:,} 字节"], ["旧记录照封存清单没有变，示教数据也没有变，用以前、用完以后各核一遍；看图模型的权重也没有变", not before and not after and not weights(), f"{many:,} 个文件"], ["golden 10 组不变", *golden_same()], ["输出不到 10 GB", room() < yd.FULL_DISK, f"{room() / 1e9:.2f} GB"]]
 
 
@@ -771,14 +826,14 @@ def verify(n_jobs=14):
     whole = len(rows) == len(X)
     R, late = yt.report(rows, num) if whole else None, [sum(v) for v in zip(*(a for a, _ in timed_))]
     six = yt.gate_one(rows, late) if whole else []
-    diff, compared = differ(R, other["数"]) if R and other else ([err or "没有跑齐"], 0)
+    diff, compared, let = settled(R, other) if R and other else ([err or "没有跑齐"], 0, [])
     old = load_json(BASE / "gate_one.json") if (BASE / "gate_one.json").exists() else {"six": [], "passed": False}
-    items += [[*drawn], *played, ["4. 另写的脚本重算报表里的每一个数和五条判据（区间的端点是精确分数）", not diff and compared > 0, f"{compared:,} 个 {diff[:3] or ''}"],
+    items += [[*drawn], *played, ["4. 另写的脚本重算报表里的每一个数和五条判据（区间的端点是精确分数）", not diff and compared > 0, f"{compared:,} 个 {diff[:3] or ''}{f'；放行 {len(let)} 个，把那一局的盘子换成存下的再数，一个都不差：{[k for k, *_ in let]}' if let else ''}"],
               ["关一：现在重算的和当时判的相同，另写的脚本算的也相同", bool(six) and yt.st.leaves(tame(six)) == yt.st.leaves(old["six"]) == yt.st.leaves(tame(other["关一"])) and old["passed"], "六样"], *common(X, commits, other, err, before, many)]
     passed = all(ok for _, ok, _ in items)
     told = clock_told(timed_) if timed_ else {}
-    said = {} if not passed else {BASE / "report/report.json": dump({"R": R, "six": six, "items": items, "clock": told, "close": close, "commit": next(iter(commits)), "report commit": batch.head(), "predictions": yt.predictions(R, all(ok for _, ok, _ in six)), "queue": [q for b in yd.BATCHES for q in queue_of(b)], "share": load_json(BASE / "logs/share.json"), "places": yd.places()}),
-                                  BASE / "report/rows.json": dump([slim(r) for r in rows]), BASE / "report/report.md": page(R, six, items, told, close)}
+    said = {} if not passed else {BASE / "report/report.json": dump({"R": R, "six": six, "items": items, "clock": told, "close": close, "commit": next(iter(commits)), "report commit": batch.head(), "predictions": yt.predictions(R, all(ok for _, ok, _ in six)), "let": {"数": let, "逐步": other["放行"]}, "queue": [q for b in yd.BATCHES for q in queue_of(b)], "share": load_json(BASE / "logs/share.json"), "places": yd.places()}),
+                                  BASE / "report/rows.json": dump([slim(r) for r in rows]), BASE / "report/report.md": page(R, six, items, told, close, let)}
     return finish(passed, items, bad, diff, said)
 
 
@@ -827,7 +882,7 @@ def clock_lines(told):
     return [*hs.table(["", "张", "中位", "95%", "最慢"], [[k, *([v, "", "", ""] if isinstance(v, str) else [v["个"], *(f_(v.get(a), 1) for a in ("中位", "95%", "最大"))])] for k, v in told.items() if k != "晚于钟"]), "", f"赶不上写死的到手步的 {told['晚于钟'][0]} / {told['晚于钟'][1]:,} 张。"]
 
 
-def page(R, six, items, told, close):
+def page(R, six, items, told, close, let):
     V, A, S, num, C, E = R["判"], R["各支"], R["五格合起来"], yt.rules(), R["五条"], R["看图五格"]
     ids = lambda v: "、".join(f"{yt.SAY[c]} {e}" for c, e in v) or "没有"
     P, G = S["看图"], R["半路没了"]
@@ -863,6 +918,7 @@ def page(R, six, items, told, close):
     L += ["", "## 计时、显存", "", *clock_lines(told), "", f"看图一局最多用多少显存（一个眼睛的进程，MB）：{most_(E['显存最多'], 0)}（中位 / 95% / 最大）。编码共用那一条：{'许用，用了' if sh['use'] else '不许用，各算各的'}；一张几毫秒 {json.dumps(sh['一张几毫秒'], ensure_ascii=False)}，显存 {json.dumps(sh['MB'], ensure_ascii=False)}。"]
     Q = yt.predictions(R, all(ok for _, ok, _ in six))
     L += ["", "## 预测", "", f"成立 {sum(p[4] for p in Q)}/{len(Q)}：Claude {sum(p[4] for p in Q if p[0] == 'Claude')}/7，Astra {sum(p[4] for p in Q if p[0] == 'Astra')}/7。", "", *hs.table(["谁", "第几条", "说的", "实际", "成立"], [[a, b, c, d, "是" if e else "否"] for a, b, c, d, e in Q])]
+    L += ["", "## 跑完以后放行的那一处，报表里两边的数", "", *(hs.table(["哪一个数", "报表（存下的）", "另写的"], [[k, f"{a:.7f}", f"{b:.7f}"] for k, a, b in let]) if let else ["没有用到。"])]
     return "\n".join([*L, "", "## 核对", "", *table(items)]) + "\n"
 
 
@@ -932,7 +988,7 @@ if __name__ == "__main__":
     BASE = Path(a.out)
     if a.what == "synth":
         from cerebel.evaluation import pair_synth
-        ok = pair_synth.main(BASE / "synth", sys.modules["__main__"])
+        ok = pair_synth.main(BASE / SYNTHS[(BASE / SYNTHS[0] / "report.json").exists()], sys.modules["__main__"])
     elif a.what == "worker":
         worker(a.rest[0], int(a.rest[1]), int(a.rest[2]))
         ok = True
