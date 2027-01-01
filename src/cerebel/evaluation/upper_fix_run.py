@@ -9,6 +9,42 @@ WINE = "做完了：把酒瓶放到柜顶"
 NEED = {p: no for p, no, _ in fx.SIXTEEN}
 
 
+class Edges:
+    """加在 Director 的子类前面：把中间层取走停、取消的那一下包一层，记进先后。每步 act 开头一次，收工的 drain 里还有一次。
+    先拿传话那把锁，记一笔，再进中间层自己的锁，和人说话那条路的次序一样。只记，不改行为；正式的程序不包。"""
+    walked = None                                                   # 刚走完的是第几步
+
+    def start(self, task):
+        mid, self.walked = self.mid, None
+        take = type(mid)._boundary.__get__(mid)
+
+        def boundary():
+            with self._key:
+                self._mark("edge", mid.step + 1)
+                take()
+        mid._boundary = boundary
+        return super().start(task)
+
+    def walk(self):
+        n = self.mid.step
+        if self.walked != n:
+            self.walked = n
+            with self._key:
+                self._mark("stepped", n)
+
+    def on_event(self, ev):
+        self.walk()
+        return super().on_event(ev)
+
+    def on_tick(self, step):
+        self.walk()
+        return super().on_tick(step)
+
+
+class Played(Edges, ur.Played):
+    """上层指挥的一局，多记可拦边界。"""
+
+
 class Keep(uf.Canned):
     """重放，另把指定的那一次问的整份请求存下来。"""
 
@@ -23,11 +59,11 @@ class Keep(uf.Canned):
 
 
 class Talker(ur.Person):
-    """照 t["lines"] 说话：[从那个时候起第几步, 说什么]。spoken 里另记说的时候上层是不是还在想。话没说完以前不收尾。"""
+    """照 t["cues"] 说话：[从那个时候起第几步, 说什么]。spoken 里另记说的时候上层是不是还在想。话没说完以前不收尾。"""
 
     def __init__(self, t):
         super().__init__({**t, "talk": None})
-        self.lines, self.begun = t["lines"], False
+        self.lines, self.begun = t["cues"], False
 
     def reached(self, up, step):
         if self.t["group"] == "C":
@@ -53,14 +89,14 @@ def replay(scene, kit, root, t, init, goals, asks):
     """甲的一局 → (结果, 数组, 逐步记录, 那一次问的整份请求或者空)。"""
     box = []
 
-    def speak(*a):
-        up = ur.speaker(*a)
-        if t["src"] in NEED:
-            up.desk = Keep(asks, NEED[t["src"]])
+    def speak(t, rig, eye, sc, out, asks):
+        up = Played(rig.words, Keep(asks, NEED.get(t["src"])), uf.Frames(sc), ur.Person(t), eye)
+        up.hear(t["words"][0])
+        up.look = lambda: uf.look_of(rig)
         box.append(up)
         return up
     r, full, log = ur.play_new(scene, kit, root, t, init, goals, None, asks, speak=speak)
-    return {**r, "order": ur.plain(box[0].order)}, full, log, getattr(box[0].desk, "kept", None)
+    return {**r, "order": ur.plain(box[0].order)}, full, log, box[0].desk.kept
 
 
 def talk(scene, kit, root, t, init, goals, outlet):
@@ -68,7 +104,7 @@ def talk(scene, kit, root, t, init, goals, outlet):
     box = []
 
     def speak(t, rig, eye, sc, out, asks):
-        up = ur.Played(rig.words, uf.Live(out, t["path"]), uf.Frames(sc), Talker(t), eye)
+        up = Played(rig.words, uf.Live(out, t["path"]), uf.Frames(sc), Talker(t), eye)
         up.hear(t["words"][0])
         up.look = lambda: uf.look_of(rig)
         box.append(up)
@@ -115,4 +151,4 @@ def fake_outlet(till, kind="fix"):
 
 if __name__ == "__main__":
     t = fx.one("C", 0, 0)
-    print(json.dumps({k: t[k] for k in ("path", "seed", "start", "words", "lines")}, ensure_ascii=False))
+    print(json.dumps({k: t[k] for k in ("path", "seed", "start", "words", "cues")}, ensure_ascii=False))

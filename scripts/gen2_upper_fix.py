@@ -5,7 +5,7 @@
     python scripts/gen2_upper_fix.py yi                 # 乙五组、真线程、包和不包；丙 18 种弄错。不用显卡
     python scripts/gen2_upper_fix.py replay             # 甲：870 局不联网重放，另存那 16 次的整份请求
     python scripts/gen2_upper_fix.py check              # 核对一、二：旧记录、新回放各另推一遍，逐位比，文字只变 16 次
-    python scripts/gen2_upper_fix.py --out 仓库外 dry   # 拿假模型把丁整条走一小遍，不联网
+    python scripts/gen2_upper_fix.py --out 仓库外 dry   # 真场景里把两条路各走一小遍，不联网：甲挑 12 局重放、核对；丁拿假模型走 6 局、D 两次各 3 遍、报表
     python scripts/gen2_upper_fix.py probe → ding → dee # 联网：先叫一次，A、B、C 各 10 局连补局，D 48 次
     python scripts/gen2_upper_fix.py report             # 丁的核对、判据、账 → report/
     python scripts/gen2_upper_fix.py till
@@ -39,7 +39,8 @@ from cerebel.evaluation import upper_stats as us
 from cerebel.evaluation.batch import load_json
 
 BASE, OLD = Path(fx.OUT), Path(fx.OLD)
-JOBS, TALKING, ENOUGH_GB, LEAST_GB = 12, 4, 48.0, 8.0               # 最多几个进程；丁最多几个；开跑以前要有多少可用内存；低到多少就停下来减进程
+JOBS, TALKING, EACH_GB, LEAST_GB = 12, 4, 3.5, 8.0                  # 最多几个进程；丁最多几个；一个进程用多少内存；可用内存低到多少就停下来减进程。开跑以前要够：几个进程 × 每个用的 + 低线
+FEW = [fx.SIXTEEN[0][0], fx.SIXTEEN[8][0], *(plan.talk(k, e)["path"] for k, e in ((1, 0), (2, 1), (2, 7), (4, 1), (4, 6), (5, 2), (7, 0), (8, 1))), plan.main("G4", plan.NEW, 5)["path"], plan.main("G2", plan.NEW, 0)["path"]]      # 走一小遍挑的：没拿稳的两局，改口换好了的、停了接着做的、取消的，再试过的
 dump = lambda x: json.dumps(x, ensure_ascii=False, indent=1, default=lambda v: v.item() if hasattr(v, "item") else list(v)) + "\n"
 
 
@@ -206,6 +207,8 @@ def launch(part, tasks, n_jobs, dry=False):
     todo, t0, low = gaps(), time.time(), [memory()]
     print(f"{part}：{len(tasks)} 局，还差 {todo} 局；提交 {mine['commit'][:7]}；可用内存 {low[0]:.1f} GB", flush=True)
     n_jobs, procs, short = min(n_jobs, max(todo, 1)), [], False
+    if todo and low[0] < n_jobs * EACH_GB + LEAST_GB:
+        raise SystemExit(f"{n_jobs} 个进程要 {n_jobs * EACH_GB + LEAST_GB:.0f} GB 可用内存，现在不够：减进程，或者等一等")
     (BASE / "logs").mkdir(parents=True, exist_ok=True)
     for i in range(n_jobs if todo else 0):
         with open(BASE / f"logs/{part}_worker{i}.log", "a") as log:
@@ -278,15 +281,27 @@ def compare(say, fixed, fresh, commit, t):
         return {**out, "bad": [*out["bad"], ("齐全", "没有新回放")]}
     new = hs.load(p)
     m = new["meta"]
-    out["bad"] += [("齐全", k) for k, v in (("提交", m["git_commit"] == commit and not m["git_dirty"]), ("种子、起点、来源", (m["seed"], m["start"], m["src"]) == (t["seed"], t["start"], t["src"])), ("权重", m["ckpt_sha256"] == hd.CKPT_SHA256 and m["ema_after"] == hd.CKPT_EMA)) if not v]
+    out["bad"] += [("齐全", k) for k, v in (("提交", commit is None or m["git_commit"] == commit and not m["git_dirty"]), ("种子、起点、来源", (m["seed"], m["start"], m["src"]) == (t["seed"], t["start"], t["src"])), ("权重", m["ckpt_sha256"] == hd.CKPT_SHA256 and m["ema_after"] == hd.CKPT_EMA)) if not v]
     bad, out["changed"] = fs.alike(new, old, t["src"])
     b = us.one(new, line, regions, num, nums, B, fresh, system, new_words=True)
-    broke, _ = fs.story(new).check(max([q.get("L") or 1 for q in m["asks"]], default=1))
-    out["bad"] += bad + [("新回放照新规矩另推", f"{r} {w}") for r, w in b["bad"] + fed(say, new, b)] + [(f"规矩：{r}", w) for r, w in broke]
+    out["bad"] += bad + [("新回放照新规矩另推", f"{r} {w}") for r, w in b["bad"] + fed(say, new, b)] + fs.ruled(new)
     if t["src"] in fs.NEED_NO:
         q = BASE / "requests" / (Path(t["path"]).stem + ".json")
         out["bad"] += [("整份请求", w) for _, w in fs.request_bad(load_json(q), old, t["src"])] if q.exists() else [("整份请求", "没有存下来")]
     return out
+
+
+def dry_replay(n_jobs):
+    """正式以前在真场景里走一小遍：重放 12 局，照正式的走法核。"""
+    T = [t for t in fx.replays() if t["src"] in FEW]
+    if not launch("replay", T, n_jobs, True):
+        return False
+    fresh, say = fresh_of(T), words()
+    R = [compare(say, fixed_(), fresh, None, t) for t in T]
+    kinds = Counter(x["kind"] for t in T for x in hs.load(BASE / t["path"])["meta"]["told"])
+    bad = [(r["path"], *b) for r in R for b in r["bad"]]
+    print(f"重放 {len(R)} 局，{sum(r['steps'] for r in R):,} 步，{sum(r['asks'] for r in R)} 次问；接着做 {kinds['resumed']}、换好了 {kinds['switched']}、取消 {kinds['cancelled']} 次；文字变了 {[c for r in R for c in r['changed']]}；不对的 {len(bad)}：{bad[:6]}", flush=True)
+    return not bad
 
 
 def check(n_jobs):
@@ -378,7 +393,7 @@ def dee(dry=False):
     from cerebel.evaluation.upper_flow import Outlet
     book = till()
     out, path = fr.fake_outlet(book) if dry else Outlet(book, "fix"), BASE / "ding/D.jsonl"
-    Q = [load_json((OLD_ASKS if dry else BASE / "requests") / (p.split("/")[0] + "_" + Path(p).stem + ".json")) for p, *_ in fx.SIXTEEN[: 2 if dry else 16]]
+    Q = [load_json(BASE / "requests" / (p.split("/")[0] + "_" + Path(p).stem + ".json")) for p, *_ in fx.SIXTEEN if not dry or p in FEW]
     path.parent.mkdir(parents=True, exist_ok=True)
     done = {(x["k"], x["r"]) for x in map(json.loads, path.read_text().splitlines()) if not x["error"]} if path.exists() else set()
 
@@ -399,9 +414,6 @@ def dee(dry=False):
     (BASE / "ding/D_words.json").write_text(dump(plain))            # 不带判断的，给别人判
     print(f"D：{len(X)} 次，连不上的 {sum(bool(x['error']) for x in X.values())}", flush=True)
     return not told()["stops"] and len(plain) == len(Q) * fx.AGAIN
-
-
-OLD_ASKS = Path(fx.OUT) / "requests"                                # 走一小遍的时候用正式重放存下的那几份
 
 
 def said(raw):
@@ -464,7 +476,7 @@ def main():
         return worker(a.part, a.i, a.n, a.dry)
     if a.cmd == "dry" and BASE.resolve() == Path(fx.OUT).resolve():
         raise SystemExit("走一小遍要写在仓库外：给 --out")
-    do = {"seal": lambda: seal(a.when), "pace": lambda: pace(n), "yi": lambda: yi(n), "replay": lambda: replay(n), "check": lambda: check(n), "dry": lambda: ding(TALKING, True) and dee(True) and report(n, True), "probe": probe, "ding": lambda: ding(a.jobs or TALKING), "dee": dee, "report": lambda: report(n), "till": lambda: bool(told())}
+    do = {"seal": lambda: seal(a.when), "pace": lambda: pace(n), "yi": lambda: yi(n), "replay": lambda: replay(n), "check": lambda: check(n), "dry": lambda: dry_replay(TALKING) and ding(TALKING, True) and dee(True) and report(n, True), "probe": probe, "ding": lambda: ding(a.jobs or TALKING), "dee": dee, "report": lambda: report(n), "till": lambda: bool(told())}
     sys.exit(0 if do[a.cmd]() else 1)
 
 

@@ -55,6 +55,15 @@ def story(rec):
     return Story(m["heard"], m["told"], m["asks"], m["voiced"], m["order"], m["trace"], {1: np.isin(rec["follow_who"], us.MOVING)}, {1: rec["hand"] == us.HANDS.index("caught")})
 
 
+def ruled(rec):
+    """规矩那十一条，只看记录 → 问题。排不出先后、没有记边界的，也算问题，不许跳过。"""
+    try:
+        broke, _ = story(rec).check(max([a.get("L") or 1 for a in rec["meta"]["asks"]], default=1))
+    except (ValueError, KeyError, IndexError) as e:
+        return [("规矩：查不下去", f"{type(e).__name__} {str(e)[:80]}")]
+    return [(f"规矩：{r}", w) for r, w in broke]
+
+
 def request_bad(req, old, path):
     """存下的整份请求和旧记录对：图的校验值逐张相同，来往只拼收下的，文字只差那一句。"""
     import hashlib
@@ -76,7 +85,7 @@ class Says(us.Runs):
 
     def __init__(self, line):
         super().__init__(line)
-        self.lines, self.begun = line["lines"], False
+        self.lines, self.begun = line["cues"], False
 
     def tick(self, x, s):
         c = self.closing(x, s)
@@ -139,9 +148,7 @@ def talk_one(rec, t, regions, num, nums, B, fresh, system):
     bad, m = list(g["bad"]), rec["meta"]
     if g["x"] is not None:
         bad += [("收尾", "为什么、第几步结束的，从第几步起停在原地")] * ((m["over"], m["still"]) != (plot.over, plot.still))
-    L = max([a.get("L") or 1 for a in m["asks"]], default=1)
-    broke, _ = story(rec).check(L)
-    bad += [(f"规矩：{r}", w) for r, w in broke]
+    bad += ruled(rec)
     row = {"path": t["path"], "group": t["group"], "j": t["episode"], "start": t["start"], "seed": t["seed"], "reached": bool(m["spoken"]), "spoken": m["spoken"], "over": m["over"], "lost": any(a["error"] for a in m["asks"]), "asks": len(m["asks"])}
     if row["reached"]:
         row |= {"fourth": fourth(rec, t["group"]), "third": third(rec) if t["group"] != "C" else None, "won": bool(all(rec["upper_pred"][-1][k] for k in us_want(t)))}

@@ -1,7 +1,9 @@
 """补停、继续、取消（U 补，docs/gen2/upper_fix.md）：设计原文不变；清单、段数、算式和登记的一样；该不动的一个字不动；查的那份不导入 director 和状态机；
 丁组、真线程、18 种弄错；3.8 写哪半句、为什么；判据的数法。不需要 LIBERO，不联网。"""
 import ast
+import copy
 import hashlib
+import importlib.util
 import json
 import re
 import subprocess
@@ -10,11 +12,17 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from cerebel.evaluation import handoff_design as hd
+from cerebel.evaluation import inflow_synth
 from cerebel.evaluation import upper_fix_plan as fx
 from cerebel.evaluation import upper_fix_rules as rules
+from cerebel.evaluation import upper_fix_run as fr
 from cerebel.evaluation import upper_fix_stats as fs
 from cerebel.evaluation import upper_fix_synth as syn
+from cerebel.evaluation import upper_flow as uf
+from cerebel.evaluation import upper_plan as plan
 from cerebel.evaluation import upper_stats as us
+from cerebel.evaluation import upper_synth as town
 from cerebel.protocols import Event
 from cerebel.upper import director as dr
 from cerebel.upper.relay import Words
@@ -219,3 +227,118 @@ def test_only_that_line_may_change():
     new = ["a", "b", old[2].replace("取消", rules.GRIP)]
     assert no == 2 and fs.texts_apart(rec(*new), rec(*old), path) == ([], [[2, "取消", rules.GRIP]]) and rules.GRIP == "取消" + dr.SHAKY == "取消" + us.GRIP_NOTE
     assert fs.texts_apart(rec(*old), rec(*old), path)[0] and fs.texts_apart(rec("x", *new[1:]), rec(*old), path)[0] and fs.texts_apart(rec(*new), rec(*old), "main/steps/G1_new_ep000.npz")[0]
+
+
+# ======================================================================
+# 正式核对走的两条路，用假世界的局真走一遍：甲的 compare，丁的 talk_one
+# ======================================================================
+@pytest.fixture
+def script(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("gen2_upper_fix", ROOT / "scripts/gen2_upper_fix.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    monkeypatch.setattr(m, "BASE", tmp_path / "new")
+    monkeypatch.setattr(m, "OLD", tmp_path / "old")
+    monkeypatch.setattr(m, "fed", lambda say, rec, g: us.RULES.feeds(rec, g["b"], inflow_synth.VEC, None, m.Config(), us.RULES.places())[0] if g["b"] is not None else [])
+    monkeypatch.setattr(town, "GOAL_OF", town.GOAL_OF)
+    return m
+
+
+def save(path, rec):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(path, **{k: v for k, v in rec.items() if k != "meta"}, meta=np.array(json.dumps(rec["meta"], ensure_ascii=False, default=lambda v: v.item())))
+
+
+def fixed():
+    nums, B, system = town.told()
+    return town.REGIONS, town.num(), nums, B, system
+
+
+FROM = {"git_commit": "x", "git_dirty": False, "ckpt_sha256": hd.CKPT_SHA256, "ema_after": hd.CKPT_EMA}
+
+
+def replayed(t):
+    """一局旧的、照它存下的答复重放的新的。旧的是旧字，没有先后。"""
+    old = town.play_talk(t)
+    old["meta"] |= FROM
+    for a in old["meta"]["asks"]:
+        a["text"] = a["text"].replace(rules.GRIP, "取消")
+    new = plan.sames([t["path"]], "replay")[0]
+    a, b = inflow_synth.arms()
+    with a, b:
+        r, full, log, kept = fr.replay(town.town(t), town.kit_of(town.hands(t)), inflow_synth.book(), new, t["start"], town.GOALS, old["meta"]["asks"])
+        rec = inflow_synth.saved(log, r, full, new)
+    return new, old, dict(rec, meta={**rec["meta"], **FROM}), kept
+
+
+RESUMED, SWITCHED, CANCELLED = plan.talk(4, 1), plan.talk(2, 1), plan.talk(5, 1)
+
+
+@pytest.mark.parametrize("t, kind", [(RESUMED, "resumed"), (SWITCHED, "switched"), (CANCELLED, "cancelled")])
+def test_replays_are_checked_the_way_the_batch_does(script, t, kind):
+    new, old, rec, _ = replayed(t)
+    assert any(x["kind"] == kind for x in rec["meta"]["told"]) and any(o["what"] == "edge" for o in rec["meta"]["order"])
+    save(script.OLD / t["path"], old)
+
+    def bad(r):
+        save(script.BASE / new["path"], r)
+        x = script.compare(None, fixed(), inflow_synth.fresh(), "x", new)
+        return {b[0] for b in x["bad"]}, x
+    got, x = bad(rec)
+    assert got == set() and x["changed"] == [] and x["steps"] == len(rec["follow_who"])
+    said = next(h for h in rec["meta"]["heard"] if h["who"] == "人" and h["step"])["step"]
+    if kind == "cancelled":
+        said = next(h for h in rec["meta"]["heard"] if h["text"] == "取消")["step"]
+    w = copy.deepcopy(rec)
+    w["follow_who"][said + 3] = us.RULES.POLICY                     # 说了以后多动一步
+    want = {"resumed": "规矩：停和取消按得到", "switched": "规矩：问清再动", "cancelled": "规矩：取消就是取消"}[kind]
+    assert {want, "新旧逐位相同", "新回放照新规矩另推"} <= bad(w)[0]
+    w = copy.deepcopy(rec)
+    w["meta"]["order"] = [o for o in w["meta"]["order"] if o["what"] != "edge"]      # 没有记边界：查不下去也算没过
+    assert bad(w)[0] == {"规矩：查不下去"}
+    w = copy.deepcopy(rec)
+    w["meta"]["asks"][1]["text"] += " "
+    assert {"问话的文字"} <= bad(w)[0]
+
+
+def test_the_whole_request_is_kept(script, monkeypatch):
+    t = plan.main("G8", plan.NEW, 16)                               # 假世界里没拿稳的一局：最后一问只能说取消
+    n = 1
+    monkeypatch.setattr(fr, "NEED", {t["path"]: n})
+    monkeypatch.setattr(fs, "NEED", {(t["path"], n): 0})
+    monkeypatch.setattr(fs, "NEED_NO", {t["path"]: n})
+    new, old, rec, kept = replayed(t)
+    assert kept["can"] == ["取消"] and rules.GRIP in kept["text"] and fs.request_bad(kept, old, t["path"]) == [] and kept["history"][0][0] == "user"
+    save(script.OLD / t["path"], old)
+    save(script.BASE / new["path"], rec)
+    q = script.BASE / "requests" / (Path(new["path"]).stem + ".json")
+    q.parent.mkdir(parents=True)
+    q.write_text(json.dumps({"src": t["path"], **kept}, ensure_ascii=False))
+    x = script.compare(None, fixed(), inflow_synth.fresh(), "x", new)
+    assert x["bad"] == [] and x["changed"] == [[n, "取消", rules.GRIP]]
+    for k, v in (("images", kept["images"][::-1]), ("history", kept["history"][:-1]), ("text", kept["text"] + " "), ("system", "x")):
+        assert fs.request_bad({**kept, k: v}, old, t["path"]), k
+
+
+@pytest.mark.parametrize("kind, start", [("A", 4), ("B", 4), ("C", 2)])
+def test_live_rounds_are_checked_the_way_the_report_does(tmp_path, kind, start):
+    t = fx.one(kind, 1, start)
+    a, b = inflow_synth.arms()
+    with a, b:
+        r, full, log = fr.talk(town.calm_town(), town.kit_of(town.Hands()), inflow_synth.book(), t, t["start"], town.GOALS, fr.fake_outlet(uf.Till(tmp_path)))
+        rec = inflow_synth.saved(log, r, full, t)
+    regions, num, nums, B, system = fixed()
+    one = lambda x: fs.talk_one(x, t, regions, num, nums, B, inflow_synth.fresh(), system)
+    x = one(rec)
+    assert x["bad"] == [] and x["row"]["reached"] and x["row"]["fourth"] and [v["what"] for v in x["row"]["spoken"]] == [w for _, w in t["cues"]]
+    steps = [v["step"] for v in x["row"]["spoken"]]
+    assert [s - steps[0] for s in steps] == [n - t["cues"][0][0] for n, _ in t["cues"]]
+    if kind == "C":
+        done = next(v["step"] for v in rec["meta"]["told"] if v["text"] == fr.WINE)
+        assert steps[0] == done + 2 and x["row"]["spoken"][0]["thinking"]
+    else:
+        assert x["row"]["third"] == (True, None)
+    w = copy.deepcopy(rec)
+    w["follow_who"][steps[0] + 3] = us.RULES.POLICY
+    y = one(w)
+    assert {r for r, _ in y["bad"]} & {"规矩：问清再动", "规矩：停和取消按得到"} and (kind == "C" or y["row"]["third"] == (False, steps[0] + 4))

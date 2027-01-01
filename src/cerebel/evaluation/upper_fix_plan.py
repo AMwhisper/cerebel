@@ -44,7 +44,7 @@ def one(kind, j, start, dry=False):
     k, goal = ABC.index(kind) + 1, "G1" if kind == "C" else "G7"
     t = plan.goal_task(f"ding/steps/{kind}{j:02d}_s{start:02d}.npz", goal, plan.NEW, j, (DRY_SEED if dry else SEED) + 1000 * k + start, start, j % 4, kind="fix")
     turn = TURNS[j % 5]
-    return {**t, "group": kind, "lines": [[n, turn if w == "改口" else w] for n, w in LINES[kind]]}
+    return {**t, "group": kind, "cues": [[n, turn if w == "改口" else w] for n, w in LINES[kind]]}
 
 
 if __name__ == "__main__":

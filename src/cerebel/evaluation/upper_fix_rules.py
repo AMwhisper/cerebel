@@ -5,7 +5,7 @@
 
 moved  {第几轮: 每一步手是不是在做事（策略发的、移位、停满、抬手）}；hands {第几轮: 每一步走完以后手是不是抓着}
 order  先后，一行一件事，号往上加。director 记的：heard、pressed、command、told、asked、withheld、answered、settled、voiced（ref 是对应那张表里的第几个）；
-       检查那边另记的：edge 中间层取走停、取消的那一下（ref = 马上要走的那一步），stepped 那一步走完了，away 按了 Ctrl+C（只立标志）
+       跑批、检查那边另记的（upper_fix_run.Edges）：edge 中间层取走停、取消的那一下（ref = 马上要走的那一步），stepped 那一步走完了；检查那边还有 away 按了 Ctrl+C（只立标志）
 手动没动  看那一步的 edge 在什么时候：edge 以前听见的话管得到这一步，以后听见的管不到，放过，单独数。别的事都照号的先后查，不拿步数代替
           接着做、换好了是在 edge 那一下办的，回执后到：在 edge 以后、回执以前说的话管不到它
 哪一轮    没开场、说了重来以后说的，归下一轮，不管旧的一轮。重来以后是新的一轮，情形从头：取消只管到这一轮完
@@ -41,6 +41,9 @@ class Story:
         self.man, self.up = [w for w in self.words if w["who"] == "人"], [w for w in self.words if w["who"] == "上层"]
         self.edges = sorted((o["n"], o["round"], o["ref"]) for o in order if o["what"] == "edge")
         self.keys = [e[0] for e in self.edges]
+        lack = [k for k, m in moved.items() if any(m) and not any(e[1] == k for e in self.edges)]
+        if lack:                                                    # 没有边界就看不出手动没动：不能当成没动
+            raise ValueError(f"第 {lack} 轮手动过，可是没有记下可拦边界")
         stop = [t["text"] for t in trace if t["what"] == "paused"]
         self.halted = [(at[("told", t["n"])], x) for t, x in zip((t for t in told if t["kind"] == "paused"), stop, strict=True)]
         self.receipts = [(at[("told", t["n"])], t) for t in told]
