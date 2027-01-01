@@ -238,8 +238,10 @@ def test_refuses_out_of_order(script, tmp_path, monkeypatch):
             go()
     monkeypatch.setattr(script.batch, "same_code", lambda c: True)
     monkeypatch.setattr(script.batch, "head", lambda: "现在的提交")
-    with pytest.raises(SystemExit, match="wire 还没有跑完"):
+    with pytest.raises(SystemExit, match="接线核对还没有核过"):
         script.run("scripts", 1)
+    with pytest.raises(SystemExit, match="wire 还没有跑完"):
+        script.wired(1)
     with pytest.raises(SystemExit, match="第 1 关还没有过"):
         script.run("first", 1)
     (tmp_path / "gates").mkdir()
@@ -354,6 +356,9 @@ def test_the_worker_runs_every_kind(script, tmp_path, monkeypatch):
     m = rec["t1_G7_new_ep000"]["meta"]
     assert m["spoken"] and m["asks"][0]["till"] == [0] and m["asks"][0]["L"] == max(1, __import__("math").ceil(20 * m["asks"][0]["seconds"])) and m["draw"] is False and m["fit"]["got"] == "look"
     line = next(x for x in us.registered() if x["path"] == "talk/steps/t1_G7_new_ep000.npz")
+    here = {"commit": "c", "ckpt_sha256": "x", "ema": "y", "draw": False}
+    X = {x["path"]: x for x in us.registered()}
+    assert {r["meta"]["path"]: script.sourced(r, X[r["meta"]["path"]], here) for r in rec.values()} == {u[0]["path"]: [] for units in parts.values() for u in units}      # 来源那几样：跑批的进程真写下来的，核对要认得
     assert syn.audit(rec["t1_G7_new_ep000"], line)[1] == [] and us.alike(rec["talk_t1_G7_new_ep000"], rec["t1_G7_new_ep000"], "丁", asks=True) == []
     assert us.one_old(rec["G1_old_ep000"], next(x for x in us.registered() if x["path"] == "main/steps/G1_old_ep000.npz"), us.numbers_of())["bad"] == [] and rec["G1_old_ep000"]["meta"]["asks"][0]["till"]
     book = script.till()

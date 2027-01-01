@@ -2,7 +2,7 @@
 
     python scripts/gen2_upper.py synth              # 合成检查；假批次从头走完三关、报表，再故意弄错，核对都要停下。不用显卡，不联网
     python scripts/gen2_upper.py speed              # 提速 80 局：A 画、A 不画、B 不画、B 画；两道都过才换成不画，写进 speed/decision.json
-    python scripts/gen2_upper.py run wire|scripts   # 关一
+    python scripts/gen2_upper.py run wire → wired → run scripts        # 关一：接线核对先单独核过，才跑照剧本的
     python scripts/gen2_upper.py probe              # 叫一次模型，核 key
     python scripts/gen2_upper.py run first|talks|again2|replay2        # 关二：先插话八种的 0 号，再别的，补连不上的，重放
     python scripts/gen2_upper.py run pairs0|rest|again3|replay3        # 关三
@@ -44,11 +44,11 @@ from cerebel.evaluation import walk_stats as wt
 from cerebel.evaluation.batch import load_json
 
 BASE, SEALS = Path(plan.OUT), dict(plan.SEAL)
-GOLDEN, GOLDENS = "runs/refactor_golden/ref", [f"runs/refactor_golden/gen2_upper/{x}" for x in ("before", "registered", "code")]
+GOLDEN, GOLDENS = "runs/refactor_golden/ref", [f"runs/refactor_golden/gen2_upper/{x}" for x in ("before", "registered", "code", "code2")]
 ELSE = Path(__file__).with_name("gen2_upper_recount.py")
 REPORT = "report"
-JOBS, LEAST_GB = 14, 6.0                                            # 几个进程；可用内存剩不到多少就停下来减进程
-NEEDS = {"wire": (), "scripts": ("wire",), "first": ("gate1", "probe"), "talks": ("first",), "again2": ("talks",), "replay2": ("again2",), "pairs0": ("gate2",), "rest": ("pairs0",), "again3": ("rest",), "replay3": ("again3",)}      # 跑这一段以前，哪几样要做完
+JOBS, LEAST_GB = 12, 6.0                                            # 几个进程（登记是 14，第一次跑接线可用内存掉到 6.4 GB，减到 12，各段一样）；可用内存剩不到多少就停下来减进程
+NEEDS = {"wire": (), "scripts": ("wired",), "first": ("gate1", "probe"), "talks": ("first",), "again2": ("talks",), "replay2": ("again2",), "pairs0": ("gate2",), "rest": ("pairs0",), "again3": ("rest",), "replay3": ("again3",)}      # 跑这一段以前，哪几样要做完
 PAID = ("first", "talks", "again2", "pairs0", "rest", "again3")     # 要叫模型的
 GATE = {1: ("wire", "scripts"), 2: ("first", "talks", "again2", "replay2"), 3: ("pairs0", "rest", "again3", "replay3")}
 dump = lambda x: json.dumps(wt.tame(x), ensure_ascii=False, indent=1, allow_nan=False) + "\n"
@@ -127,6 +127,10 @@ def ready(part):
             p = BASE / "gates" / f"{x}.json"
             if not p.exists() or not load_json(p)["passed"]:
                 raise SystemExit(f"第 {x[-1]} 关还没有过：停在这里，不往下跑")
+        elif x == "wired":                                          # 接线核对要在前面核过，有一个数不同就停
+            p = BASE / "gates/wired.json"
+            if not p.exists() or not load_json(p)["passed"]:
+                raise SystemExit("接线核对还没有核过：照剧本的一局都不跑")
         elif x == "probe":
             p = BASE / "till/probe.json"
             if not p.exists() or not load_json(p)["passed"]:
@@ -303,7 +307,7 @@ def worker(part, i, n):
                 raise SystemExit(f"有 {len(scene.init_states)} 个起点，应为 {plan.STARTS}")
             asks = hs.load(BASE / t["src"])["meta"]["asks"] if part.startswith("replay") else None
             r, full, log = ur.play(scene, kit, root, t, scene.init_states[t["start"]], goals, outlets.get(t.get("arm")), asks)
-            who = dict(info, **{**t, "part": part, "draw": x["draw"]}, ema_after=weights_digest(kit.policy.state_dict()), scene_name=scene.name, start_desc=f"init_states[{t['start']}]", pid=os.getpid(), began=t0, seconds=round(time.time() - t0, 2), memory=memory_, fixtures="random")
+            who = dict(info, **{**t, "part": part, "draw": x["draw"]}, goal_name=t.get("goal"), ema_after=weights_digest(kit.policy.state_dict()), scene_name=scene.name, start_desc=f"init_states[{t['start']}]", pid=os.getpid(), began=t0, seconds=round(time.time() - t0, 2), memory=memory_, fixtures="random")
             batch.save_once(BASE / t["path"], {**log.arrays(dict(who, **{a: b for a, b in r.items() if a not in t})), **full}, i)
             print(t["path"], flush=True)                            # 核对之前不看成败
     scene.close()
@@ -421,7 +425,8 @@ def sourced(rec, x, p):
     """来源：这个文件该是哪一局；提交、模型、种子、起点、说法、两个开关。"""
     m = rec["meta"]
     want = {"path": x["path"], "git_commit": p["commit"], "git_dirty": False, "ckpt_sha256": p["ckpt_sha256"], "ema": p["ema"], "ema_after": p["ema"], "draw": p["draw"], "look": x["look"], "src": x["src"]}
-    want |= {k: x[k] for k in ("goal", "arm", "instr", "scene", "episode", "seed", "start", "words", "say", "talk", "cut") if k in x and x["kind"] not in ("jia", "yi")}
+    want |= {} if x["kind"] in ("jia", "yi") else {"goal_name": x["goal"]}      # 记录里的 goal 是逐步记录自己的：它固定看的那条谓词
+    want |= {k: x[k] for k in ("arm", "instr", "scene", "episode", "seed", "start", "words", "say", "talk", "cut") if k in x and x["kind"] not in ("jia", "yi")}
     if x["kind"] in ("jia", "yi"):
         want |= {"cell": x["cell"], "episode": x["episode"]}
     elif x["arm"] != us.OLD:
@@ -682,6 +687,31 @@ def refuse(items, wrong):
     return False
 
 
+def wired(n_jobs=JOBS):
+    """接线核对单独核一遍，在照剧本那几批以前：甲、乙、乙二、丙，连同这几批自己的逐步核对。只印哪一条、几局 → 过没过。"""
+    needs()
+    batch.need_clean()
+    if not finished("wire"):
+        raise SystemExit("wire 还没有跑完")
+    X, q = [x for x in us.registered() if x["path"].startswith("wire/")], load_json(file_of("wire"))
+    plans = {t["path"]: q for u in q["units"] for t in u}
+    there = {str(p.relative_to(BASE)) for p in (BASE / "wire").rglob("*.npz")}
+    bad = [("齐全", "wire", "清单或者文件和登记的不同")] * (set(plans) != {x["path"] for x in X} or there != set(plans))
+    fixed = us.et.rules(), us.numbers_of(), us.books(), us.prompt()
+    with Pool(n_jobs) as pool:
+        res = pool.map(partial(check_group, plans, SAYS or words(), load_json(REGIONS_PATH)["instructions"] if REGIONS is None else REGIONS, fresh_of(X, DEVICE), fixed), list(groups_of([x for x in X if x["path"] in plans]).values()), chunksize=2)
+    bad += [b for r in res for b in r["bad"]]
+    n, owed = sum((r["n"] for r in res), Counter()), sum((r["owed"] for r in res), Counter())
+    short = [f"{COUNTS[k]}：应核 {owed[k]:,}，核了 {n[k]:,}" for k in owed if owed[k] != n[k] and k != "丙 参照"] + [f"{COUNTS[k]}：一样都没有核到" for k in ("甲", "乙", "乙二", "丙") if not n[k]]      # 参照和正式那批比，要等正式那批
+    left, ok = [k for r in res for k in r["left"]], not bad and not short
+    print(f"接线核对：{len(X)} 局；甲 {n['甲']} 局，乙 {n['乙']} 局，乙二 {n['乙二']} 对，丙 {n['丙']} 对，另推 {n['步']:,} 步；乙二里用到先退开的 {len(left)} 局 {left[:8] or ''}；不过的 {len({b[1] for b in bad})} 局 {dict(Counter(b[0] for b in bad)) or ''}{'；少核了：' + '；'.join(short) if short else ''} → {'过' if ok else '没过，停在这里'}", flush=True)
+    for r, p, w in bad[:6]:
+        print(f"- ［{r}］{p} {w}", flush=True)
+    if ok:
+        batch.write_new({BASE / "gates/wired.json": json.dumps({"passed": True, "commit": batch.head(), "counts": {k: n[k] for k in ("甲", "乙", "乙二", "丙", "步")}, "left": left}, ensure_ascii=False)})
+    return ok
+
+
 def gate(g, n_jobs=JOBS, golden=golden_same, extra=()):
     """这一关：核对全过，再算这一关的条，只回一个过没过。"""
     needs()
@@ -749,7 +779,7 @@ def fake_one(job):
     if more is None:
         return save(path, syn.old_of(t))
     kw = {"asks": hs.load(BASE / t["src"])["meta"]["asks"]} if t["path"].startswith("replay/") else {"dead": 0.0} if t["path"].startswith("again/") else {"dead": 0.02} if t.get("arm") == us.NEW and t["path"].startswith("main/") else {}
-    save(path, syn.play_line(t, **kw), **{**INFO, **t, **more, **({} if t["kind"] in ("jia", "yi") else {"start_desc": f"init_states[{t['start']}]"})})
+    save(path, syn.play_line(t, **kw), **{**INFO, **more, "goal_name": t.get("goal"), "start_desc": f"init_states[{t['start']}]"})      # 只补跑批的进程另写的那几样；清单的字段照逐步记录真写成什么样算
 
 
 def fake_till(folder):
@@ -798,6 +828,7 @@ def fake(root, small=False, spoil=True):
             extra = ["--sizes", *(map(str, (SMALL[800], SMALL[100], SMALL[50], SMALL[15]) if small else (800, 100, 50, 15))), "--starts", str(us.STARTS), "--draws", str(us.DRAWS), "--jobs", str(FEW)]
             gold = lambda: (True, "假的")
             with contextlib.redirect_stdout(said):
+                wires = wired(FEW)
                 gates = [gate(g, FEW, gold, extra) for g in GATE] if small else []
                 half = [verify(g, FEW, gold, extra, save=False) for g in (1, 2)] if small else []      # 停在第一、第二关的时候也出得来报表
             quiet = said.getvalue()
@@ -811,7 +842,7 @@ def fake(root, small=False, spoil=True):
             heads = ("## 上层说做完了、末帧谓词没过的", "## 停在哪一关", "## 五条", "## 每个目标、每一支做成多少", "## 照剧本 − 照剧本，关着", "## 新的 − 照剧本", "## 新的 − 老的", "## 上层说了什么", "## 问了几次", "## 插话", "## 追问", "## G3：", "## G5：", "## 怎么结束的", "## 预测", "## 照第 7 节怎么读", "## 核对", "## 账", "## 开销")
             fits = small or went and all(v["n"] == us.TESTS[i][4] for i, c in went["report"]["tests"].items() for v in c["each"].values())
             wrote = not small or all((BASE / f"gates/gate{g}.json").exists() for g in GATE)
-            fine = bool(went and all(half) and fits and wrote and all(x in text for x in heads) and len(went["predictions"]) == 14 and "None" not in text and "nan" not in text.lower() and all(good for _, good, _ in went["items"]) and "做成" not in quiet)
+            fine = bool(went and wires and all(half) and fits and wrote and all(x in text for x in heads) and len(went["predictions"]) == 14 and "None" not in text and "nan" not in text.lower() and all(good for _, good, _ in went["items"]) and "做成" not in quiet)
             out = [(f"假批次从头走完{'三关、' if small else ''}报表（{n:,} 个假记录）", fine, "；".join(f"{a.split('：')[0][:14]}：{c}" for a, _, c in went["items"] if a in (EACH, NUMBERS, FAR, MONEY)) + f"；三关只印过没过 {gates}" if went else text)]
             if spoil:
                 out.append(("假批次里故意弄错一处，核对都停下、不写报表", all(v for v, _ in caught.values()), f"{len(caught)} 种；没停下、或者该抓的那一条没抓住的 {[k for k, (v, _) in caught.items() if not v] or 0}。各由哪几条抓住：" + "；".join(f"{k} → {' + '.join(dict.fromkeys(r)) or '没有抓住'}" for k, (_, r) in caught.items())))
@@ -952,7 +983,7 @@ def main():
     right_package()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    parsers = {c: sub.add_parser(c) for c in ("synth", "speed", "run", "probe", "gate", "verify", "till", "worker")}
+    parsers = {c: sub.add_parser(c) for c in ("synth", "speed", "run", "wired", "probe", "gate", "verify", "till", "worker")}
     for p in parsers.values():
         p.add_argument("--out", default=plan.OUT)
     parsers["synth"].add_argument("--jobs", type=int, default=FEW)
@@ -977,7 +1008,7 @@ def main():
             till().lift(a.lift)
         print(json.dumps(till().told(), ensure_ascii=False, indent=1))
         return None
-    do = {"synth": synth, "speed": lambda: speed(a.jobs), "run": lambda: run(a.part, a.jobs), "probe": probe, "gate": lambda: gate(a.gate), "verify": lambda: verify(a.gates)}
+    do = {"synth": synth, "speed": lambda: speed(a.jobs), "run": lambda: run(a.part, a.jobs), "wired": wired, "probe": probe, "gate": lambda: gate(a.gate), "verify": lambda: verify(a.gates)}
     sys.exit(0 if do[a.cmd]() else 1)
 
 
