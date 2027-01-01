@@ -148,9 +148,9 @@ def kit_of(policy, regions=None):
 
 
 def town(t):
-    """这个编号的世界：几支都一样。大半没有毛病，别的照编号轮流。"""
+    """这个编号的世界：几支都一样。大半没有毛病，别的照编号轮流：5 号放的路上滑掉，16 号刚拿起来、停着等的时候滑掉。"""
     e = t["episode"] % 20
-    w = Town(t["instr"], gain=(1.0, 0.94, 1.06)[e % 3], stay=(0.6, 0.55, 0.65)[e % 3], slick=e == 8, slips={5: 25}.get(e), stuck=e == 9, hand_moves=2e-5 if e % 4 == 1 else 0.0, slow=0.003 if e % 2 else None, cap={14: 0.035}.get(e))
+    w = Town(t["instr"], gain=(1.0, 0.94, 1.06)[e % 3], stay=(0.6, 0.55, 0.65)[e % 3], slick=e == 8, slips={5: 25, 16: 9}.get(e), stuck=e == 9, hand_moves=2e-5 if e % 4 == 1 else 0.0, slow=0.003 if e % 2 else None, cap={14: 0.035}.get(e))
     w.relapse = {3: 14, 6: 62}.get(e)
     w.jam, w.bend0 = e == 10, (0.30, 1.2, 0.20, 0.42, 1.6, 0.60, -0.25)[(e + t["instr"]) % 7]
     return w

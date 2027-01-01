@@ -90,6 +90,8 @@ def drift(d):
         else:
             pose = None
             k = (int(stage[s - 1]), w)
+            if k not in held and w == 7 and s > 1 and int(who[s - 2]) == 4:      # 等着的时候没拿稳、交还：不重新锁，还是等着的那个位姿
+                held[k] = held[k[0], 4]
             if k not in held:
                 held[k] = (here[0] + np.array([0, 0, 0.06]), here[1]) if w == 6 else here
             off = gap(held[k], 1.0 if w == 4 else -1.0 if w in (5, 6) else float(np.sign(C[s - 1][6])))
