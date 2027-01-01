@@ -22,7 +22,8 @@ from cerebel.evaluation import upper_synth as syn
 from cerebel.upper import director, relay
 
 ROOT = Path(__file__).resolve().parents[1]
-MINE = {"src/cerebel/upper/director.py", *(f"src/cerebel/evaluation/upper_{x}.py" for x in ("flow", "plan", "run", "stats", "synth")), "scripts/chat_model.py", "scripts/gen2_upper.py", "scripts/gen2_upper_recount.py"}
+MINE = {"src/cerebel/upper/director.py", *(f"src/cerebel/evaluation/upper_{x}.py" for x in ("flow", "plan", "run", "stats", "synth")), "scripts/chat_model.py", "scripts/gen2_upper.py", "scripts/gen2_upper_recount.py",
+        *(f"src/cerebel/evaluation/upper_fix_{x}.py" for x in ("plan", "run", "rules", "stats", "synth")), "scripts/gen2_upper_fix.py"}      # 后一行是补停、继续、取消（U 补）的
 BASE = "8a95dff"                                                    # 这一支从哪个提交开的
 
 

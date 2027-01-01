@@ -195,7 +195,7 @@ def line_of(t):
 def audit(rec, line, regions=None, plot=None):
     """一局照正式的核法核，喂的五样也核 → ({抓住的是哪几条}, 问题, 核了多少, Saga)。"""
     nums, B, system = told()
-    got = us.one(rec, line, regions or REGIONS, num(), nums, B, syn.fresh(), system, plot)
+    got = us.one(rec, line, regions or REGIONS, num(), nums, B, syn.fresh(), system, plot, new_words=True)
     bad, n = got["bad"], got["n"]
     if got["b"] is not None:
         d, many = us.RULES.feeds(rec, got["b"], syn.VEC, None, Config(), us.RULES.places())
@@ -263,10 +263,7 @@ class Plan:
         x.opened = False
         for w in self.plan.get((0, "tick", 0), ()):
             x.person(w)
-        x.opened = True
-        x.turn(0)
-        if x.queue_ and not x.pend:
-            x.issue(x.do(x.queue_.popleft()), 0)
+        x.open_up()
 
     def words(self, x, s, where, j):
         for w in self.plan.get((s, where, j), ()):
@@ -514,6 +511,23 @@ def rounds(plan_, desk, limit, world, seed=5, most=6, on_round=None):
     return box["up"], recs
 
 
+def left_over(H):
+    """排着留给下一轮的话，照次序算 → (还算数的, 取消掉的, 是不是停着等人说继续)。"""
+    alive, dead, still = [], [], False
+    for h in H:
+        x = h["text"].strip(us.MARKS)
+        if x in LEAVE:                                              # 又说了一次重来、退出：后面的归再下一轮，或者不接
+            return [], [], False
+        kind = us.meant(x)
+        if kind == "cancel":
+            alive, dead, still = [], dead + alive, False
+        elif kind == "stop":
+            still = True
+        else:
+            alive, still = alive + [h["text"]] * (kind == "talk"), False
+    return alive, dead, still
+
+
 def left_well(up, recs):
     """重来、退出的规矩，从人的原话和每一步真做了什么看，不看记下的“排着什么” → [(哪一条, 说明)]。"""
     bad = []
@@ -539,11 +553,18 @@ def left_well(up, recs):
         closed = {t["word"] for t in up.told if t["kind"] == "closed"}
         if want == "退出" and any(h["i"] not in closed for h in words):
             bad.append(("重来、退出", "退出以后说的，没有当场回一声"))
-        if want == "重来" and k < len(recs):                        # 留给下一轮：别的话要出现在下一轮的问话里
-            texts = "\n".join(a["text"] for a in up.asks if a["round"] == k + 1)
-            talk = [h["text"] for h in words if us.meant(h["text"]) == "talk"]
-            if talk and any(a["round"] == k + 1 for a in up.asks) and f"The person said: {talk[-1]}" not in texts:
+        if want == "重来" and k < len(recs):                        # 留给下一轮，连两轮之间说的：后面没跟停、取消的，下一轮的问话里一定要有；跟了取消的，一定没有；跟了停的，要等人说了继续或者新话才有
+            alive, dead, still = left_over([h for h in up.heard if h["i"] > go["i"] and h["round"] == k and h["who"] == "人"])
+            A = [a for a in up.asks if a["round"] == k + 1]
+            N = [h for h in up.heard if h["round"] == k + 1 and h["step"] is not None and h["who"] == "人" and h["text"].strip(us.MARKS) not in LEAVE]
+            lines = {x for a in A for x in a["text"].split("\n")}
+            again = next((h for h in N if us.meant(h["text"]) in ("go", "talk")), None)
+            if alive and not still and A and f"The person said: {alive[-1]}" not in lines:
                 bad.append(("重来、退出", "重来以后说的，下一轮没有"))
+            if any(f"The person said: {x}" in lines for x in dead if x not in alive and x not in [h["text"] for h in N]):
+                bad.append(("重来、退出", "重来以后说的，取消了，下一轮又有"))
+            if still and any(again is None or a["step"] < again["step"] for a in A):
+                bad.append(("重来、退出", "重来以后说的，喊了停，没等人说继续就问"))
     for k, rec in enumerate(recs, 1):                               # 喊得住，一轮一轮看
         H = [h for h in up.heard if h["round"] == k and h["step"] is not None]
         if any(h["who"] == "人" and h["text"].strip(us.MARKS) in LEAVE for h in H):
@@ -725,7 +746,11 @@ def threaded(lines, limit=500, most=2):
     said = {x for _, x in lines}
     if "Ctrl+C" in said and recs[-1]["meta"]["finish"] != "退出":
         bad.append(("真线程", "按了 Ctrl+C 没有走"))
-    if not any(a["fate"] == "dropped" for a in up.asks) and not said & {"Ctrl+C", "退出"}:
+    dropped = any(a["fate"] == "dropped" for a in up.asks)
+    if said == {"继续"}:                                            # 正在问的时候催一句继续：只记下，不作废
+        if dropped:
+            bad.append(("真线程", "只说了继续，答复却作废了"))
+    elif not dropped and not said & {"Ctrl+C", "退出"}:
         bad.append(("真线程", "插了话，可是没有一次答复作废"))
     if any(a["fate"] is None for a in up.asks[:-1]):
         bad.append(("真线程", "同时有两个问题在外面"))
@@ -1112,10 +1137,10 @@ def _mutants():
         "旧号的收了": (dr, [('        if q.number != self.number:\n            return "number"\n', "")], mind_changed, "收不收"), "号对可是已经不能说的收了": (dr, [('        if a["say"] and a["say"] not in can_say(self.look(), self.said, self.put):', "        if False:")], too_late, "收不收"),
         "丢掉的答复把消息也带走了": (dr, [('            row.update(fate="dropped", why=why)\n', '            row.update(fate="dropped", why=why)\n            del self.news[:len(q.news)]\n')], mind_changed, "给了哪些消息"),
         "L 早一步": (uf, [("self.box = step + L, Reply", "self.box = step + L - 1, Reply")], one_answer, "哪一步交出去"), "L 晚一步": (uf, [("self.box = step + L, Reply", "self.box = step + L + 1, Reply")], one_answer, "哪一步交出去"), "几秒折几步折错了": (uf, [("return max(1, math.ceil(HZ * seconds))", "return max(1, math.floor(HZ * seconds))")], lambda: {"哪一步交出去"} if ur.uf.steps_of(1.01) != 21 or ur.uf.steps_of(1.0) != 20 or ur.uf.steps_of(0.0) != 1 else set(), "哪一步交出去"),
-        "人开口没先停": (dr, [("            self._hold(i)\n            return", "            return"), ("            if self.owed and self._open:\n                self._hold()\n", "")], mind_changed, "喊得住"), "继续还在等停满的时候改口，没有再按一次停": (dr, [("or x.mode == PAUSED and x.pending\n", "\n")], lambda: talked_at({(30, "tick", 0): ["停", "继续"], (35, "tick", 0): ["算了，别弄了"]}, by_list("拿起碗，放到炉子", "取消")), "喊得住"),
-        "先记着的去处没作废": (dr, [("            self._void()\n            self._hold(i)", "            self._hold(i)")], left_waiting, "回的话"), "说了取消旧回报又把上层叫起来": (dr, [("            if self.quiet:\n                self.missed = True\n            else:\n                self.want = True", "            self.want = True")], stopped_as_done, "该不该问"), "说了停以后上层又开口": (dr, [("            if self.quiet:\n                self.missed = True\n            else:\n                self.want = True", "            self.want = True")], stopped_as_done, "喊得住"),
+        "人开口没先停": (dr, [("            self._hold(i)\n            if self._locked:", "            if self._locked:"), ("            if self.owed and self._open:\n                self._hold()\n", "")], mind_changed, "喊得住"), "继续还在等停满的时候改口，没有再按一次停": (dr, [("or x.mode == PAUSED and x.pending\n", "\n"), ("return busy(self.look()) or self.flight is not None", "return busy(self.look())")], lambda: talked_at({(30, "tick", 0): ["停", "继续"], (35, "tick", 0): ["算了，别弄了"]}, by_list("拿起碗，放到炉子", "取消")), "喊得住"),
+        "先记着的去处没作废": (dr, [("            self._void()\n            self._hold(i)", "            self._hold(i)")], left_waiting, "回的话"), "说了取消旧回报又把上层叫起来": (dr, [("            if self.quiet or self.off:\n                self.missed = True\n            else:\n                self.want = True", "            self.want = True"), ("        if not self.want or self.off or", "        if not self.want or")], stopped_as_done, "该不该问"), "说了停以后上层又开口": (dr, [("            if self.quiet or self.off:\n                self.missed = True\n            else:\n                self.want = True", "            self.want = True"), ("        if not self.want or self.off or", "        if not self.want or")], stopped_as_done, "喊得住"),
         "重来被后面的话冲掉": (dr, [("        keep = [v for v in self._line if v[1] in LEAVING]", "        keep = []")], restarted, "重来、退出"), "停不满 10 步就问": (dr, [("x.held < WINDOW", "x.held < 1")], slippery, "该不该问"), "停不满 10 步就让换": ((dr, uf), ([("x.held < WINDOW", "x.held < 1")], [("firm=len(seen) >= WINDOW and all(list(seen)[-WINDOW:])", "firm=all(list(seen)[-WINDOW:])")]), slippery, "能说哪几句"),
-        "人说的继续被拒，算到上层头上": (dr, [('self.doer = self.sent.get(info.get("asked"), False)', "self.doer = True")], refused_late, "情形号"), "开口那一下看漏了，下一步没有补按停": (dr, [("            if self.owed and self._open:\n                self._hold()\n", "")], missed_once, "喊得住"), "停经过了上层": (dr, [('STOPS = frozenset(("停", "停下",', 'STOPS = frozenset(("停下",')], lambda: talked_at({(30, "tick", 0): ["停"]}, by_list("拿起碗，放到炉子", "继续")), "该不该问"), "最后一帧不是此刻的": (uf, [("for s, v in [*old, (step, self._draw())]]", "for s, v in [*old, (step - 1, self._draw())]]")], usual(), "给的画面"), "旧图不够旧": (uf, [("if s <= step - EVERY][-1:]", "if s <= step][-1:]")], usual(), "给的画面"),
+        "人说的继续被拒，算到上层头上": (dr, [('self.doer, self._answering = self.sent.get(info.get("asked"), False),', "self.doer, self._answering = True,")], refused_late, "情形号"), "开口那一下看漏了，下一步没有补按停": (dr, [("            if self.owed and self._open:\n                self._hold()\n", "")], missed_once, "喊得住"), "停经过了上层": (dr, [('STOPS = frozenset(("停", "停下",', 'STOPS = frozenset(("停下",')], lambda: talked_at({(30, "tick", 0): ["停"]}, by_list("拿起碗，放到炉子", "继续")), "该不该问"), "最后一帧不是此刻的": (uf, [("for s, v in [*old, (step, self._draw())]]", "for s, v in [*old, (step - 1, self._draw())]]")], usual(), "给的画面"), "旧图不够旧": (uf, [("if s <= step - EVERY][-1:]", "if s <= step][-1:]")], usual(), "给的画面"),
         "不合格式的没有带着原因再问": (dr, [("                self.wrong = wrong\n", "                self.want = False\n")], lambda: talked_at({}, lambda q: "不是 JSON" if q.no == 0 else ur.Parrot.answer("拿起碗", "working")), "该不该问"), "连不上还接着问": (dr, [('            row.update(fate="failed", why=r.error)\n            self.want = False\n', '            row.update(fate="failed", why=r.error)\n')], lambda: talked_at({}, lambda q: (None, "connection") if q.no == 0 else ur.Parrot.answer("拿起碗", "working")), "该不该问"),
         "同一句超时两次还问": (dr, [("WINDOW, ASKS, SAYS, TWICE, PAIRS = 10, 20, 10, 2, 20", "WINDOW, ASKS, SAYS, TWICE, PAIRS = 10, 20, 10, 3, 20")], timed_out, "该不该问"), "问满二十次还问": (dr, [("WINDOW, ASKS, SAYS, TWICE, PAIRS = 10, 20, 10, 2, 20", "WINDOW, ASKS, SAYS, TWICE, PAIRS = 10, 21, 10, 2, 20")], many_asks, "该不该问"), "下满十句还下": (dr, [("WINDOW, ASKS, SAYS, TWICE, PAIRS = 10, 20, 10, 2, 20", "WINDOW, ASKS, SAYS, TWICE, PAIRS = 10, 20, 11, 2, 20")], many_says, "收不收"),
         "取消会锁住没有写明": (dr, [("    return x.hand in UNSURE and not x.locked", "    return False")], loose_ask, "能说哪几句"), "历史没有截到二十对": (dr, [("deque(maxlen=PAIRS)", "deque(maxlen=PAIRS + 5)")], many_pairs, "给了哪些消息"), "提示词改了一句": (dr, [("Give only commands that the person's goal needs.", "Give any command.")], batch_run(), "给上层的提示词"),

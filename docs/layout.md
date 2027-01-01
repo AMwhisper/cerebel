@@ -179,6 +179,11 @@ cerebel/
 │   │   ├── upper_run.py     # U 跑一局：照剧本的 Reader、上层指挥的 Played 和剧本里的人 Person、收尾；老的那支照 chat_upper.py 装；多记的几列、分段记时
 │   │   ├── upper_stats.py   # U 的核对（清单从设计原文和登记读；T 那台状态机往上接停、继续、换、取消、传话和上层那一层）、喊得住、插话算不算应对、五条、停点、提议、每一关、预测、报表；不导入中间层、上层
 │   │   ├── upper_synth.py   # U 的合成检查：随便乱说、对准了撞、重来和退出、真线程慢服务器、请求体、账、手算例，源码改一处再跑：python -m cerebel.evaluation.upper_synth
+│   │   ├── upper_fix_plan.py # 补停、继续、取消（U 补）写死的清单：870 局重放、16 次问话、A、B、C 的起点和候补（设计见 gen2/upper_fix.md）
+│   │   ├── upper_fix_synth.py # U 补在假世界里撞的五组、丁组 31 条、真线程 6 种、故意弄错 18 种
+│   │   ├── upper_fix_rules.py # U 补查规矩的那份：只看记录和先后，不导入 director，也不导入 upper_stats
+│   │   ├── upper_fix_run.py  # U 补跑一局：重放、存整份请求、照登记的时候说话
+│   │   ├── upper_fix_stats.py # U 补的核对、判据三到五怎么数、补哪几局
 │   │   └── d5.py            # 示教生成 v2 · E1 的判定与汇总（只用 numpy）：D5 四级判定、原位非劣的配对聚类自助法（分数精确）、S_irr 汇总、两个 2×2、暂停扩量规则的表、扇区与 d_sup
 │   └── envs/
 │       ├── libero/          # LIBERO-Goal 环境：Scene 协议的实现；唯一 import LIBERO / robosuite / MuJoCo 的地方（按需载入）
@@ -248,6 +253,7 @@ cerebel/
 │   ├── gen2_elbow_recount.py # T：另写的一份重算，那一眼、每一段移位、岔口表都从状态自己推，不导入 cerebel
 │   ├── gen2_upper.py        # 上层直接指挥（U）：synth / speed / run（一段一段）/ probe / gate 1、2、3 / verify / till；分三关花钱，哪一关没过就停，核对没全过不出表
 │   ├── gen2_upper_recount.py # U：另写的一份重算（逐局的每一项、报表的数、停住的命令、账），不导入 cerebel
+│   ├── gen2_upper_fix.py    # 补停、继续、取消（U 补）：seal / pace / yi / replay / check / dry / probe / ding / dee / report / till；前一步没过不往下
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示

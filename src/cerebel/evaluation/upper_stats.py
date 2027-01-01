@@ -177,6 +177,7 @@ MARKS = " \t\r\n　，。！？；：、…—～·,.!?;:~\"'“”‘’（）(
 MOVING = (RULES.POLICY, RULES.MOVE, RULES.RESTED, RULES.LIFTED)     # 手在做事的几种；停住、停着等、没有活停住的不算
 WORKING, STUCK_KINDS = "working", ("no_line", "bad_twice", "used_up", "same_twice", "locked")
 LOCK_NOTE = " (the arm will stay locked until the person restarts)"
+GRIP_NOTE = " (the arm will then check its grip and may stay locked until the person restarts; do not promise the person another try)"      # 新字，docs/gen2/upper_fix.md 第 3.9 节
 STATES, ASKING = ("working", "waiting", "done", "cannot"), ("nothing", "place", "other")
 Unknown = RULES.Unknown
 
@@ -211,9 +212,14 @@ class TooMany(Unknown):
 
 
 class Saga(et.Tale):
-    """plot：谁在说话。says：能说的 12 句。asks：记录里每次问的 (原话, 哪种错, L)，上层指挥的才有。"""
+    """plot：谁在说话。says：能说的 12 句。asks：记录里每次问的 (原话, 哪种错, L)，上层指挥的才有。
+    停、继续、取消照 docs/gen2/upper_fix.md 第 3 节。new_words：问话的文字照新字核（第 3.8、3.9 节），不说就是旧字，U 的旧记录用。"""
 
-    def __init__(self, rec, regions, plot, way, num, nums, says=(), asks=None):
+    def __init__(self, rec, regions, plot, way, num, nums, says=(), asks=None, new_words=False):
+        self.new_words, self.before, self.sent_ = new_words, [], None      # 开场以前排着的；定下了、还没确认接手的：(第几句, 哪种)
+        self.void_all = self.closed_ = False                        # 说过取消，还没有新话；改了口还没办妥，旧活不放行
+        self.hoped, self.missed_, self.open_, self.on_ = None, None, [], None      # 答了、等它生效的；没生效的；还没办妥的原话；停下时手上那件
+        self.asked_back = False                                     # 上层最近一次答的是等人
         self.nums, self.says, self.replies = nums, list(says), None if asks is None else deque(asks)
         self.cancelled = self.probing = self.once = False           # 取消了，手上没活；取消以后还在查；取消过，还没接上新活
         self.later_, self.told_off, self.left_out = [], None, []    # 等着停满的继续、换；第一次取消报的；没取完的事
@@ -539,7 +545,38 @@ class Saga(et.Tale):
     def tell(self, kind, text, word=None):
         self.told.append((self.tick_, kind, text, word))
         if self.replies is not None:
+            if word is not None:
+                self.about(word, kind in ("ok", "early"), text)
             self.upper_told(kind, text, word)
+
+    def about(self, word, good, text):
+        """回的是第几句：接了，还是没成。"""
+        if self.sent_ == (word, "instruct"):
+            self.sent_ = None
+        h = self.hoped
+        if h is None or h["kind"] != "whole" or word not in h["parts"]:      # 继续、换成看中间层报的事，不看这一句
+            return
+        if not good:
+            self.fell(text)
+            return
+        h["parts"].pop(word)
+        if not h["parts"]:
+            self.done_with()
+
+    def done_with(self):
+        """上层那一句真的生效了。"""
+        self.hoped, self.closed_, self.open_ = None, False, []
+
+    def fell(self, why):
+        h = self.hoped
+        if h is not None:
+            rest = h["parts"] if h["kind"] == "whole" else {}
+            self.missed_, self.hoped = ("，".join(rest.values()) if rest else h["say"], why), None
+
+    def wipe(self):
+        """人或者上层说了取消。"""
+        self.void_all, self.closed_, self.owed, self.want, self.missed = True, False, False, False, False
+        self.hoped, self.missed_, self.open_ = None, None, []
 
     def void(self, words=True):
         for i, _, x in list(self.queue_) if words else ():
@@ -589,6 +626,7 @@ class Saga(et.Tale):
         i, kind, x = item
         if kind in ("go", "swap"):
             self.by_upper[{"go": "unpause", "swap": "switch"}[kind]] = i in self.own
+            self.sent_ = i, {"go": "unpause", "swap": "switch"}[kind]
         if kind == "go":
             self.tell("sent", "好，继续" if self.rp else "继续", i)
             return "unpause", None
@@ -606,6 +644,7 @@ class Saga(et.Tale):
             return None
         self.snap, self.keep, self.early = dict(self.r), self.early, None
         self.r, self.word, self.note, self.used = {"card": None, "picking": x == PICK, "asked": False}, i, f"好，{x}", self.tick_
+        self.sent_ = i, "instruct"
         return "instruct", WHOLE[x]
 
     def reply(self, e, s):
@@ -618,11 +657,17 @@ class Saga(et.Tale):
             if self.ask() and self.early is not None and self.used != self.tick_:
                 return self.auto()
         elif kind == "paused":
-            self.rp = True
+            self.rp, self.on_ = True, e["instruction"]
+            self.sent_ = self.sent_ if self.sent_ and self.sent_[1] == "instruct" else None
             self.tell("paused", "已经停着" if info["already"] else "停住了")
             self.pend = pressed()
         elif kind == "unpaused":
             self.rp, to = False, info["switched"]
+            self.sent_ = self.sent_ if self.sent_ and self.sent_[1] == "instruct" else None
+            mine = self.hoped is not None and self.hoped["kind"] != "whole"
+            right = mine and (self.hoped["kind"], self.hoped["to"]) == (("go", None) if to is None else ("swap", to))
+            if right:
+                self.done_with()
             if to is None:
                 self.tell("resumed", f"接着做：{name(e['instruction'])}")
                 if self.r["asked"]:
@@ -631,17 +676,21 @@ class Saga(et.Tale):
                 self.void(words=False)
                 self.r = {**fresh, "picking": to == PICK}
                 self.tell("switched", f"换成“{name(to)}”了")
+            if mine and not right:                                  # 换到了别的一件：这一句没成
+                self.fell(next(x[2] for x in reversed(self.told) if x[1] in ("resumed", "switched")))
         elif kind == "cancelled":
             if info["secure"]:
                 self.tell("secure", "碗还拿得稳。接下来只能说放到哪儿")
                 return None
             self.r, self.snap, self.early, self.keep, self.rp, self.placed = dict(fresh), None, None, None, False, False
+            self.sent_ = self.sent_ if self.sent_ and self.sent_[1] == "instruct" else None
             self.stuck_lock = self.stuck_lock or info["locked"]
             some = lambda xs: "、".join(map(name, xs)) or "没有"
             self.tell("cancelled", ("早就取消了" if info["already"] else f"取消了。做完的：{some(info['finished'])}；没做的：{some(info['undone'])}") + (f"。{LOCKED}" if self.stuck_lock else ""))
             self.pend = pressed()
         elif kind == "refused":
             why, self.answering = info["why"], self.by_upper.get(info["asked"], False)      # 回的是哪一句继续、换，照说的时候是谁说的算
+            at = len(self.told)
             if info["asked"] == "unpause":
                 if self.stuck_lock:
                     self.tell("locked", LOCKED)
@@ -656,6 +705,10 @@ class Saga(et.Tale):
                 if self.snap is not None:
                     self.r, self.early, self.snap, self.keep = self.snap, self.keep, None, None
                 self.tell("no", f"不接：{info['text']}", i)
+            if info["asked"] != "instruct":
+                self.sent_ = self.sent_ if self.sent_ and self.sent_[1] == "instruct" else None
+                if self.answering and self.hoped is not None and self.hoped["kind"] != "whole":
+                    self.fell(self.told[at][2])
             self.answering = False
         elif kind == "done":
             self.void(words=False)
@@ -703,7 +756,8 @@ class Saga(et.Tale):
         waits = kind == "ask" and self.early is not None or kind == "done" and self.placed      # 去处先说好了；等手退开
         if not waits and (kind in ("done", "clear", "ask", "handback") or self.owed and kind in ("cancelled", "secure") or mine and refused):
             self.number += 1
-            self.missed, self.want = self.missed or self.quiet, self.want or not self.quiet
+            hushed = self.quiet or self.void_all
+            self.missed, self.want = self.missed or hushed, self.want or not hushed
         if self.stuck_lock or self.spent is not None:
             self.want = False
             self.notice("locked" if self.stuck_lock else "same_twice")
@@ -714,24 +768,71 @@ class Saga(et.Tale):
             self.voice.append((self.tick_, "程序", kind, None))
 
     def person(self, text):
-        """人说的一句。"""
+        """人说的一句。还没开场的排着，当场要回的先回。"""
         kind, i = meant(text), self.hear(text, "人")
-        self.number += 1
+        if self.opened:
+            return self.turn_to(i, kind, text, True)
+        todo = [k for _, k, _ in self.before]
+        todo = "talk" in todo[len(todo) - todo[::-1].index("cancel") if "cancel" in todo else 0:]      # 最后一次取消以后，还排着要做的
+        if kind in ("stop", "cancel"):
+            if todo:
+                self.voice.append((self.tick_, "程序", "not_yet", None))
+            else:
+                self.told.append((self.tick_, "nothing", "这会儿没有在做的，不用" + ("停" if kind == "stop" else "取消"), i))
+        self.before.append((i, kind, text))
+
+    def open_up(self):
+        """开场：排着的从头算一遍，问，说头一句。"""
+        self.opened = True
+        for one in self.before:
+            self.turn_to(*one, False)
+        self.turn(0)
+        if self.queue_ and not self.pend:
+            self.issue(self.do(self.queue_.popleft()), 0)
+
+    def turn_to(self, i, kind, text, live):
+        """轮到人说的一句。live：不是开场时从头算的。"""
         self.calls = self.said_ = 0
         self.late_, self.spent, self.stuck = Counter(), None, None
+        asked_for = kind
+        if kind == "go" and not self.stuck_lock and not self.void_all:
+            if self.hoped is not None or self.out is not None and self.out["row"]["number"] == self.number:      # 正在问、正等生效：只记下
+                self.news.append(("人", text))
+                return
+            if self.closed_:
+                self.voice.append((self.tick_, "程序", "ask_first", None))
+            if self.closed_ or self.asked_back or self.phase() == "none" and self.sent_ is None:
+                kind = "talk"
+        self.number += 1
         if kind == "talk":
+            self.fell("the person spoke first")
             self.news.append(("人", text))
-            self.want = self.owed = True
-            self.quiet = self.missed = False
+            self.open_ += [text] if asked_for == "talk" else []
+            self.want = self.owed = self.closed_ = True
+            self.quiet = self.missed = self.void_all = False
             self.void()
             self.hold(i)
-            return
-        self.owed, self.quiet = False, kind != "go"
-        self.want, self.missed = kind == "go" and self.missed, kind != "go" and self.missed
-        if kind == "go":
-            self.queue_.append((i, "go", "继续"))
+            if self.stuck_lock:
+                self.want = False
+                self.notice("locked")
+        elif kind == "go":
+            if self.stuck_lock:
+                self.notice("locked")
+            elif self.void_all:
+                self.tell("no", "没有停着的活，不用继续", i)
+            else:
+                self.want, self.quiet, self.missed = self.want or self.missed, False, False
+                self.queue_.append((i, "go", "继续"))
         else:
-            self.press(i, kind)
+            self.quiet, self.want = True, False
+            if kind == "stop":
+                self.fell("the person stopped it first")
+            else:
+                self.wipe()
+            if live:
+                self.press(i, kind)
+            elif kind == "cancel":
+                self.news = []
 
     def waiting_to(self):
         """停着，还记着继续、换。"""
@@ -739,7 +840,7 @@ class Saga(et.Tale):
 
     def hold(self, i=None):
         running = not self.paused and not self.cancelled and self.phase() != "none"
-        if "stop" not in self.pend and (running or self.waiting_to()):
+        if "stop" not in self.pend and (running or self.waiting_to() or self.sent_ is not None):
             self.pend.add("stop")
             self.halts.append((i, self.tick_))
             self.asked.append(("pause", None))
@@ -767,7 +868,7 @@ class Saga(et.Tale):
     def ready(self, s):
         """这一步该不该问 → 能说的，或者空。"""
         ph = self.phase()
-        if not self.want or self.out is not None or self.pend or self.queue_ or self.waiting_to():
+        if not self.want or self.void_all or self.out is not None or self.pend or self.queue_ or self.waiting_to():
             return None
         if not self.paused and not self.cancelled and ph in ("act", "reposition", "rest", "lift"):
             self.want = self.owed
@@ -798,11 +899,22 @@ class Saga(et.Tale):
         older = [(s - n["ago"]) // gap * gap] if s >= n["ago"] else []
         frames = [*older, s]
         locks = self.hand_ in ("maybe", "loose")
-        text = "\n".join([*([f"Your previous answer was not valid: {self.wrong}. Answer again."] if self.wrong else []), "What has happened since your last answer:", *(("The person said: " if w == "人" else "The lower layer reported: ") + x for w, x in self.news), "You can say now:", *(x + (LOCK_NOTE if locks and x == "取消" else "") for x in can), f"Images: {len(frames)}, oldest first; the last one is now."])
+        note = LOCK_NOTE if locks else GRIP_NOTE if self.new_words and can == ["取消"] and self.hand_ == "caught" else ""
+        text = "\n".join([*([f"Your previous answer was not valid: {self.wrong}. Answer again."] if self.wrong else []), "What has happened since your last answer:", *(self.again_(s) if self.new_words else ()), *(("The person said: " if w == "人" else "The lower layer reported: ") + x for w, x in self.news), "You can say now:", *(x + (note if x == "取消" else "") for x in can), f"Images: {len(frames)}, oldest first; the last one is now."])
         row = {"no": len(self.asked_), "number": self.number, "step": s, "can": can, "locks": locks, "seen": len(self.news), "text": text, "history": min(len(self.talked), n["pairs"]), "frames": frames, "raw": raw, "error": error, "fate": None, "why": None, "at": None, "answer": None}
         self.asked_.append(row)
         self.out = {"due": s + (L or 0), "row": row, "known": L is not None}
         self.arrive(s)
+
+    def again_(self, s):
+        """重问的时候多写的几句（第 3.8 节）。"""
+        now = {x for w, x in self.news if w == "人"}
+        out = ["Not settled yet. The person said: " + x for x in self.open_ if x not in now]
+        if self.missed_ is not None:
+            what, why = self.missed_
+            busy = self.paused and self.phase() != "none" and self.on_
+            out.append(f"Your last answer, {what}, did not take effect ({why})." + (f" The arm is still on: {SHORT.get(self.on_, self.on_)}." if busy else ""))
+        return out
 
     def arrive(self, s):
         """答复到了没有；到了收不收。"""
@@ -835,7 +947,9 @@ class Saga(et.Tale):
         del self.news[:row["seen"]]
         self.talked.append(row["no"])
         self.want = self.owed = False
-        self.wrong = None
+        self.wrong = self.missed_ = None
+        self.asked_back = a["state"] == "waiting"
+        self.open_ = self.open_ if a["say"] else []
         if a["to_person"].strip():
             self.voice.append((self.tick_, "上层", a["state"], a["to_person"]))
         if a["say"]:
@@ -843,13 +957,19 @@ class Saga(et.Tale):
                 self.notice("used_up")
                 return fate("used_up")
             self.said_ += 1
+            parts = {}
             for x in a["say"].split("，"):
                 i = self.hear(x, "上层")
                 self.own.add(i)
+                parts[i] = x
                 if x == "取消":
+                    self.wipe()
                     self.press(i, "cancel")
                 else:
                     self.queue_.append((i, "go", x) if x == "继续" else (i, "swap", x[2:]) if x.startswith("换成") else (i, "say", x))
+            if a["say"] != "取消":
+                kind = "go" if a["say"] == "继续" else "swap" if a["say"].startswith("换成") else "whole"
+                self.hoped = {"say": a["say"], "kind": kind, "to": WHOLE[a["say"][2:]] if kind == "swap" else None, "parts": parts}
         self.plot.taken(self, a, s)
 
     def alone(self):
@@ -943,12 +1063,8 @@ class Runs(Closes):
 
     def open(self, x):
         x.opened = False
-        i = self.line["words"][0]
-        x.person(i)
-        x.opened = True
-        x.turn(0)
-        if x.queue_ and not x.pend:
-            x.issue(x.do(x.queue_.popleft()), 0)
+        x.person(self.line["words"][0])
+        x.open_up()
 
     def event(self, x, e, s):
         pass
@@ -1008,12 +1124,12 @@ def prompt(text=None):
     return a[:a.index("\n```")].replace("{commands}", "\n".join(f"{x} = {row(x)}" for x in said_by(d)))
 
 
-def saga(rec, line, regions, num, nums, B, plot=None):
-    """→ (Saga, 问题)。plot：合成检查另外给说话的人。"""
+def saga(rec, line, regions, num, nums, B, plot=None, new_words=False):
+    """→ (Saga, 问题)。plot：合成检查另外给说话的人。new_words：问话照新字核。"""
     asks = [(a["raw"], a["error"], a.get("L")) for a in rec["meta"]["asks"]] if "asks" in rec["meta"] else None
     try:
         plot = plot or (Reads(line) if asks is None else Runs(line, B["talks"].get(line["talk"])))
-        return Saga(rec, regions, plot, et.LOOK if line["look"] else et.NOW, num, nums, B["says"], asks), []
+        return Saga(rec, regions, plot, et.LOOK if line["look"] else et.NOW, num, nums, B["says"], asks, new_words), []
     except (Unknown, ValueError, IndexError, KeyError) as e:        # 从哪里开始不一样的，也说出来
         return None, [("该不该问", str(e)) if isinstance(e, TooMany) else ("收尾", f"推不下去：{type(e).__name__} {e}")] + halfway(rec, getattr(plot, "x", None))
 
@@ -1061,12 +1177,12 @@ def upper(rec, x, line, nums, system):
     return sorted(set(bad))
 
 
-def one(rec, line, regions, num, nums, B, fresh, system, plot=None):
-    """一局新的（照剧本、上层指挥、假上层）的全部核对，喂的五样、来源、和别的几局比除外 → {n, bad, x, b}。遇到不过的接着核。"""
+def one(rec, line, regions, num, nums, B, fresh, system, plot=None, new_words=False):
+    """一局新的（照剧本、上层指挥、假上层）的全部核对，喂的五样、来源、和别的几局比除外 → {n, bad, x, b}。遇到不过的接着核。new_words：问话照新字核，不说就是旧字。"""
     n, m, T = Counter(), rec["meta"], len(rec["action_cmd"])
     bad = [("长度", y) for y in RULES.lengths(rec, False, True)] + [("长度", k) for k in et.NEW if k not in rec or len(rec[k]) != T] + [("长度", k) for k in et.ROWS if k not in rec or len(rec[k]) != T + 1]
     bad += [("长度", "upper_pred")] * ("upper_pred" not in rec or rec["upper_pred"].shape != (T + 1, 11))
-    x, d = (None, []) if bad else saga(rec, line, regions, num, nums, B, plot)
+    x, d = (None, []) if bad else saga(rec, line, regions, num, nums, B, plot, new_words)
     if bad or d:
         return {"n": n, "bad": bad + d, "x": None, "b": None, "loose": []}
     bad += RULES.machine(st.whole(rec), x)

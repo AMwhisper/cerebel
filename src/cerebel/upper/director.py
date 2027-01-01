@@ -1,4 +1,4 @@
-"""上层模型坐到打字的人的位置上（设计见 docs/gen2/upper_direct.md 第 3 节和登记）：说同一套短句，传话那一层（relay.py）的规矩原样用，外面只加这几样。只依赖 protocols 和 relay。
+"""上层模型坐到打字的人的位置上（设计见 docs/gen2/upper_direct.md 第 3 节；停、继续、取消的规矩见 docs/gen2/upper_fix.md 第 3 节）：说同一套短句，传话那一层（relay.py）的规矩原样用，外面只加这几样。只依赖 protocols 和 relay。
 
     up = Director(words, said, desk, frames, out=打印)       # said：{能说的 12 句: 英文}；desk：怎么叫模型；frames(第几步) → [(第几步的画面, 数据)]，旧的在前，最后一张是现画的
     up.mid, up.look = 中间层, 装配给的 look()                 # look() → Look，这会儿的样子。能说哪几句只从这一份算，这里不去翻中间层的内部
@@ -11,12 +11,27 @@
                 按的时候别的线程可能正改到一半，看漏了；所以每一步结清以后再看一遍（turn），手又动着就补按
   重来、退出    不被后面的话冲掉，停、取消也不冲。重来以后说的留给下一轮；退出以后说的不接，当场回一声；停、取消照样当场按
   人说了停、取消，在有新话以前，旧的回报只记下（missed），不叫上层；说了继续，错过的再问
+先讲死的五样
+  答过          上层有一次有效答复，问话里带着人这句话
+  办妥          上层的命令真的生效了，只认回执，对得上是哪一句、哪一件：继续要报接着做了；换成要报换好了、而且换到的就是这一件；别的整句每一句都接了（两句的，去处也记下了）；取消一说出口就算
+  不放行 bar    人说了控制词以外的话以后，到办妥为止，停着的旧活不许只凭一句“继续”就动。答了做不到、做完了、等人只算答过，还是不放行
+  在办          正在问，情形号还对；或者答了，正等生效（due）。自动问的也算
+  取消过 off    人说了取消，或者上层说了取消，到人下一句控制词以外的话为止：旧的回报只记下，不问，不下令
+人说继续        照次序看：锁住了，回一声；取消过，当场回没有停着的活；在办，只记下，不作废、不从头问；不放行、手上没有活、上层最近答的是等人，当一句普通的话去问；别的照旧往下传
+人说停          当场按。答了还没生效的那一句记成没生效（lost），不放行的照旧不放行；先不问
+取消            当场按。不放行、没生效的、错过的，全清
+还没开场的时候  开场以前、重来排着、两轮之间说的，都照次序排着，开场时从头照上面算一遍，停、取消那时不再按中间层；这一轮还没收口的，停、取消照旧当场按；排着退出的，后面的新活不接
+在途 flight     定下了一句命令、还没确认接手，算手上有活，人开口照样按停。定命令和记在途在同一把锁里（都从 _do 出去）
+重问的时候      还没答过、或者答了没生效、又不在这次消息里的原话，和上一次答的没生效、为什么，写在消息最前头
 什么时候问      人说了别的话；做完了、手退开了、拿稳了（去处先说好了的不问）、交还；上层自己那句引来的不接、听不懂；取消了而且人还有话没答。锁住了不问，告诉人要重来
                 手停着才问，同时只有一个问题在外面。拿着碗在半路停下的，先停满 WINDOW 步
 情形号          人又说了话、来了要问的回报、按了停或者取消、重来，号就变。答复回来在同一把锁里验：这一轮、这个号、没有还没处理完的停、取消、重来、退出、这一句这会儿还能说；有一样不对，整个答复作废，看过的消息不算看过
+                取图在锁外。取完、交给 desk 以前在锁里再看一遍，变了就不发
 叫模型          一律在锁外：desk.send(问题, 第几步)、desk.fetch(第几步) → 答复或者空。主循环只在步与步之间收
 出岔子          不合格式：带着原因再问一次，还不行告诉人。连不上：告诉人。人每说一次话最多问 ASKS 次、下 SAYS 句；中间层同一条指令超时两次，不再问，告诉人。手都停着
 记下的          asks 每次问的一行：第几步、情形号、能说的、给了几条消息、画面的步号和校验值、答复、第几步交的或者丢的、为什么丢；voiced 给人听的（上层的话、程序自己说的）；halts 人开口以后什么时候按的停
+                order 先后：{"n": 号, "round", "step", "what", "ref"}，都在锁里记，只用来查，不影响做什么。what：heard 听到第几句；pressed 为第几句按的；command 第几句定下了命令；told 第几条回话；
+                asked、withheld、answered 第几次问发出去了、没发、答复到了；settled 上层的哪几句办妥了；voiced 第几条给人听的
 """
 import hashlib
 import json
@@ -41,6 +56,10 @@ IF_MINE = frozenset(("no", "unknown", "whole", "hint", "stale", "locked"))      
 IF_OWED = frozenset(("cancelled", "secure"))                        # 人还有话没答的才问
 STATES, ASKING = ("working", "waiting", "done", "cannot"), ("nothing", "place", "other")
 LOCKS = " (the arm will stay locked until the person restarts)"
+SHAKY = " (the arm will then check its grip and may stay locked until the person restarts; do not promise the person another try)"      # 能说的只有取消，手是抓着的：取消以后还要再查，说不准锁不锁
+SPOKE, STOPPED = "the person spoke first", "the person stopped it first"
+IDLE_GO, ASK_FIRST = "没有停着的活，不用继续", "先问清你刚才那句，再动"
+NOT_YET = {"stop": "还没开始，先不动。说继续再做", "cancel": "好，还没开始的都不做了"}      # 还没开场，前面排着要做的
 NO_LINE, BAD_TWICE, USED_UP, SAME_TWICE, LOCKED = "no_line", "bad_twice", "used_up", "same_twice", "locked"      # 程序自己告诉人的几种
 NOTICE = {NO_LINE: "连不上上层模型，手停着。停、继续、取消、重来照样管用", BAD_TWICE: "上层模型两次都没答对格式，手停着。再说一句，或者停、继续、取消、重来", USED_UP: "上层模型这一句话已经用满次数，手停着。再说一句，或者继续、取消、重来", SAME_TWICE: "同一件事超时了两次，不再试了，手停着。换个说法，或者取消、重来", LOCKED: "锁住了，要重来"}
 
@@ -168,13 +187,15 @@ class Question:
     wrong: str | None                                               # 上一次哪里不合格式
     history: tuple
     system: str
+    head: tuple = ()                                                # 重问的时候多写的几句：还没办妥的原话，上一次答的没生效
+    shaky: bool = False                                             # 取消后面要不要写可能锁住
     frames: tuple = ()                                              # [(第几步, 数据)]
 
     @property
     def text(self):
         said = {"人": "The person said", "下": "The lower layer reported"}
         head = [f"Your previous answer was not valid: {self.wrong}. Answer again."] if self.wrong else []
-        return "\n".join([*head, "What has happened since your last answer:", *(f"{said[w]}: {x}" for w, x in self.news), "You can say now:", *(s + LOCKS * (self.locks and s == CANCEL) for s in self.can), f"Images: {len(self.frames)}, oldest first; the last one is now."])
+        return "\n".join([*head, "What has happened since your last answer:", *self.head, *(f"{said[w]}: {x}" for w, x in self.news), "You can say now:", *(s + (LOCKS * self.locks or SHAKY * self.shaky) * (s == CANCEL) for s in self.can), f"Images: {len(self.frames)}, oldest first; the last one is now."])
 
     @property
     def schema(self):
@@ -195,12 +216,15 @@ def seal(data):
 
 
 class Director(Relay):
+    _answering = False                                              # 正在回的是不是一句继续、换
+
     def __init__(self, words, said, desk, frames, out=None, voice=None):
         super().__init__(words, out=out)
         self.said, self.put, self.desk, self.frames, self.voice = dict(said), [f"放到{k}" for k in words.places], desk, frames, voice
         self.system, self.look = system_prompt(self.said), None
         self.asks, self.voiced, self.halts, self.later = [], [], [], []
         self.own, self.number, self.out_q, self.sent, self.doer = set(), 0, None, {}, False      # 上层说的是第几句；情形号；在外面的问题；最近说出去的继续、换各是不是上层说的；正在回的这一声是不是回上层的
+        self.order = []                                             # 先后，只用来查
         self._fresh()
 
     def _fresh(self):
@@ -210,7 +234,14 @@ class Director(Relay):
         self.want = self.owed = False                               # 该问；人有话还没答
         self.quiet = self.missed = False                            # 人说了停、取消，还没有新话；这期间有没有该问没问的
         self.wrong = self.last = None                               # 上一次哪里不合格式；最近收下的答复
+        self.off = self.bar = False                                 # 取消过；不放行
+        self.due = self.lost = None                                 # 答了、正等生效的那一句：{"say", "kind", "to", "left"}；没生效的：(哪一句, 为什么)
+        self.flight = self.doing = None                             # 定下了、还没确认接手的：(第几句, 哪种命令)；最近停下的时候手上那件
+        self.unsettled = []                                         # 人说的、还没答过或者还没办妥的原话
         self._count()
+
+    def _mark(self, what, ref=None):
+        self.order.append({"n": len(self.order), "round": self._round, "step": self._step, "what": what, "ref": ref})
 
     def _count(self):
         """人每说一次话，从头数。"""
@@ -222,47 +253,115 @@ class Director(Relay):
         x = text.strip(EDGE).lower()
         return "stop" if x in STOPS else CONTROL.get(x, "talk")
 
+    def _mind(self):
+        """拿着锁。Ctrl+C 只立了标志的，先登记。"""
+        known = self._bye
+        self._heed()
+        if self._bye != known:
+            self._mark("heard", self._bye)
+
     def hear(self, text):
         """人说的一句话 → 第几句。哪条线程都能叫。"""
         with self._key:
-            self._heed()
+            self._mind()
             if self._shut:
-                return self._too_late(text, "人")
+                i = self._too_late(text, "人")
+                self._mark("heard", i)
+                return i
             kind, i = self.understand(text), self._hear_down(text, "人")
+            self._mark("heard", i)
             leaving = [k for _, k, *_ in self._line if k in LEAVING]
-            press = kind in ("stop", "cancel")
-            if self._bye is not None or "quit" in leaving:          # 说了退出：不接；停、取消照样按
-                self._press(i, kind) if press else self._tell("closed", "已经在退出，不接了", i)
-            elif not self._open or leaving:                         # 一轮没开始，或者说了重来：留给下一轮；停、取消照样按
-                self._press(i, kind) if press else self.later.append((i, kind, text))
+            if self._bye is not None or "quit" in leaving or any(k == "quit" for _, k, _ in self.later):      # 说了退出：新活不接；停、取消照样按
+                self._press(i, kind) if kind in ("stop", "cancel") else self._tell("closed", "已经在退出，不接了", i)
+            elif not self._open or leaving:                         # 还没开场：排着，留给下一轮
+                self._aside(i, kind, text)
             else:
                 self._heard(i, kind, text)
             return i
 
-    def _heard(self, i, kind, text):
-        self.number += 1
+    def _aside(self, i, kind, text):
+        """还没开场的时候说的：排着，开场时从头算。停、取消另外当场按：旧的一轮还没收口的；前面排着要做的，告诉人先不做了。"""
+        if kind in ("stop", "cancel"):
+            waits = False                                           # 前面排着要做的，没有被后来的取消废掉
+            for _, k, _ in self.later:
+                waits = k == "talk" or waits and k != "cancel"
+            if not waits or self._open and self._at_work():
+                self._press(i, kind)
+            if waits:
+                self._voice("程序", NOT_YET[kind], "not_yet")
+        self.later.append((i, kind, text))
+
+    def _at_work(self):
+        """手上有活：定下了、还没接手的命令也算。"""
+        return busy(self.look()) or self.flight is not None
+
+    def _heard(self, i, kind, text, live=True):
+        """轮到人说的一句。live：不是开场时从头算的，停、取消要按。"""
         self._count()
+        if kind == "go":
+            if self._locked or self.off:                            # 锁住了、取消过：回一声
+                self.number += 1
+                self._notice(LOCKED) if self._locked else self._tell("no", IDLE_GO, i)
+                return
+            if self.out_q is not None and self.out_q.number == self.number or self.due is not None:      # 在办：只记下，不作废，不从头问
+                self.news.append(("人", text))
+                return
+            if self.bar or self.look().phase == NONE and self.flight is None or self.last is not None and self.last["state"] == "waiting":      # 当一句普通的话去问
+                if self.bar:
+                    self._voice("程序", ASK_FIRST, "ask_first")
+                kind = "talk"
+        self.number += 1
         if kind == "talk":
+            self._failed(SPOKE)
             self.news.append(("人", text))
-            self.want = self.owed = True
-            self.quiet = self.missed = False
+            if self.understand(text) != "go":
+                self.unsettled.append(text)
+            self.want = self.owed = self.bar = True
+            self.quiet = self.missed = self.off = False
             self._void()
             self._hold(i)
-            return
-        self.owed, self.quiet = False, kind != "go"
-        self.want = kind == "go" and self.missed                    # 停着的时候错过的，说了继续再问
-        self.missed = self.missed and kind != "go"
-        if kind in ("stop", "cancel"):
-            self._press(i, kind)
-        else:
+            if self._locked:                                        # 锁住以后又说话：再告诉一次
+                self.want = False
+                self._notice(LOCKED)
+        elif kind == "stop":                                        # 人有话没答的、不放行的都留着；先不问
+            self._failed(STOPPED)
+            self.want, self.quiet = False, True
+            if live:
+                self._press(i, kind)
+        elif kind == "cancel":
+            self.quiet = True
+            self._drop()
+            if live:
+                self._press(i, kind)
+            else:
+                self.news.clear()
+        elif kind == "go":                                          # 停着的时候错过的，说了继续再问
+            self.want, self.quiet, self.missed = self.want or self.missed, False, False
             self._line.append((i, kind, WORD_OF[kind], None))
+        else:                                                       # 重来、退出
+            self.owed = self.want = False
+            self.quiet = True
+            self._line.append((i, kind, WORD_OF[kind], None))
+
+    def _drop(self):
+        """取消：人说的、上层说的都一样。从这时到人下一句新话，旧的回报只记下。"""
+        self.off = True
+        self.bar = self.owed = self.want = self.missed = False
+        self.due = self.lost = None
+        self.unsettled.clear()
+
+    def _failed(self, why):
+        """答了、正等生效的那一句没成。两句只接了一半的，只写没成的那半句。"""
+        if self.due is not None:
+            self.lost, self.due = (COMMA.join(self.due["left"].values()) or self.due["say"], why), None
 
     def _hold(self, i=None):
         """人的话没答以前不接着做：手上有活就按停。i：为哪一句按的；空 = 每步结清以后补按的。"""
-        if "stop" not in self._pend and busy(self.look()):
+        if "stop" not in self._pend and self._at_work():
             self._pend.add("stop")
             self.halts.append({"word": i, "step": self._step, "round": self._round})
             self.mid.pause()
+            self._mark("pressed", i)
 
     def _press(self, i, kind):
         """停、取消照旧当场按，只是不冲掉还没轮到的重来、退出。"""
@@ -270,16 +369,19 @@ class Director(Relay):
         self._line = deque(v for v in self._line if v[1] not in LEAVING)
         super()._press(i, kind)
         self._line.extend(keep)
+        self._mark("pressed", i)
 
     # ---------------- 回话 ----------------
     def _tell(self, kind, text, word=None):
         super()._tell(kind, text, word)
+        self._mark("told", len(self.told) - 1)
+        self._follow(kind, text, word)
         self.news.append(("下", text))
         mine = word in self.own if word is not None else self.doer
         known = kind == "ask" and self._s.early is not None or kind == "done" and self._placed      # 去处先说好了，拿稳了自己接着放；放好了，等手退开
         if kind in MUST and not known or kind in IF_OWED and self.owed or kind in IF_MINE and mine:
             self.number += 1
-            if self.quiet:
+            if self.quiet or self.off:
                 self.missed = True
             else:
                 self.want = True
@@ -291,9 +393,39 @@ class Director(Relay):
             self._notice(SAME_TWICE)
         return CONTINUE
 
+    def _follow(self, kind, text, word):
+        """一条回执：定下的命令接手了没有，上层那一句办妥了没有。只看回的是哪一句、哪一件。"""
+        ev = self.trace[-1] if self.trace else None                 # 正在送来的那件事
+        if kind == "paused":
+            self.doing = ev["text"]
+        f, u, no = self.flight, self.due, kind in ("no", "unknown", "whole", "hint", "stale", "locked", "handback", "void")
+        if f is not None and (word == f[0] and (kind == "ok" or no) if f[1] == "instruct" else kind in ("resumed", "switched", "paused", "cancelled") or no and word is None and self._answering):
+            self.flight = None
+        if u is None:
+            return
+        if u["kind"] in ("go", "swap"):
+            if kind in ("resumed", "switched"):                     # 接着做了、换好了：对得上是这一件才算
+                right = kind == "resumed" if u["kind"] == "go" else kind == "switched" and ev["info"].get("switched") == u["to"]
+                self._settled() if right else self._failed(text)
+            elif no and word is None and self.doer:
+                self._failed(text)
+        elif word in u["left"]:
+            if kind in ("ok", "early"):
+                del u["left"][word]
+                if not u["left"]:
+                    self._settled()
+            elif no:
+                self._failed(text)
+
+    def _settled(self):
+        self._mark("settled", self.due["ids"])
+        self.bar, self.due = False, None
+        self.unsettled.clear()
+
     def _voice(self, who, text, kind=None):
         r = {"step": self._step, "round": self._round, "who": who, "kind": kind, "text": text}
         self.voiced.append(r)
+        self._mark("voiced", len(self.voiced) - 1)
         if self.voice is not None:
             self.voice(r)
 
@@ -313,18 +445,22 @@ class Director(Relay):
     def _do(self, item):
         if item[1] in ("go", "swap"):                               # 回音要到下一步才来，中间可能又办了别的一句：记下这一句是谁说的
             self.sent["unpause" if item[1] == "go" else "switch"] = item[0] in self.own
-        return super()._do(item)
+        out = super()._do(item)
+        if out.kind in ("instruct", "unpause", "switch"):           # 定下了：和记在途在同一把锁里
+            self.flight = item[0], out.kind
+            self._mark("command", item[0])
+        return out
 
     def _on_refused(self, ev, info):
-        self.doer = self.sent.get(info.get("asked"), False)
+        self.doer, self._answering = self.sent.get(info.get("asked"), False), info.get("asked") in ("unpause", "switch")
         out = super()._on_refused(ev, info)
-        self.doer = False
+        self.doer = self._answering = False
         return out
 
     # ---------------- 问 ----------------
     def _ready(self, step):
         """拿着锁。该问就拼一个问题。"""
-        if not self.want or self.out_q is not None or self._pend or self._line or not self._open or self._bye is not None:
+        if not self.want or self.off or self.out_q is not None or self._pend or self._line or not self._open or self._bye is not None:
             return None
         x = self.look()
         if x.pending:                                               # 继续、换还没做，做了再说
@@ -342,15 +478,23 @@ class Director(Relay):
             self.want = False
             self._notice(USED_UP)
             return None
-        self.calls += 1
-        self.out_q = Question(len(self.asks), self._round, self.number, step, tuple(can), will_lock(x), tuple(self.news), self.wrong, tuple(self.history), self.system)
+        self.out_q = Question(len(self.asks), self._round, self.number, step, tuple(can), will_lock(x), tuple(self.news), self.wrong, tuple(self.history), self.system, self._reminder(x), can == [CANCEL] and x.hand == CAUGHT)
         return self.out_q
+
+    def _reminder(self, x):
+        """重问的时候多写的几句。"""
+        here = [t for w, t in self.news if w == "人"]
+        out = [f"Not settled yet. The person said: {t}" for t in self.unsettled if t not in here]
+        if self.lost is not None:
+            out.append("Your last answer, {}, did not take effect ({}).".format(*self.lost) + (f" The arm is still on: {self.words.short(self.doing)}." if x.mode == PAUSED and x.phase != NONE and self.doing else ""))
+        return tuple(out)
 
     def turn(self, step):
         """步与步之间：收答复，补按停，该问就问。只有主循环叫。"""
         r = self.desk.fetch(step)
         with self._key:
             self._step = max(self._step, step)
+            self._mind()
             if r is not None:
                 self._take(r, step)
             if self.owed and self._open:
@@ -360,11 +504,19 @@ class Director(Relay):
             return
         q.frames = tuple(self.frames(step))
         with self._key:
+            self._mind()
+            if self._stale(q) is not None:                          # 取图的时候变了：还没交出去，不发
+                self.out_q = None
+                self._mark("withheld", q.no)
+                return
+            self.calls += 1
+            self._mark("asked", q.no)
             self.asks.append({"no": q.no, "round": q.round, "number": q.number, "step": step, "can": list(q.can), "locks": q.locks, "seen": len(q.news), "text": q.text, "history": len(q.history), "frames": [s for s, _ in q.frames], "images": [seal(v) for _, v in q.frames], "raw": None, "error": None, "fate": None, "why": None, "at": None, "answer": None})
         self.desk.send(q, step)                                     # 锁外
         r = self.desk.fetch(step)
         if r is not None:
             with self._key:
+                self._mind()
                 self._take(r, step)
 
     # ---------------- 答 ----------------
@@ -383,6 +535,7 @@ class Director(Relay):
         q, self.out_q = self.out_q, None
         row = self.asks[q.no]
         row.update(raw=r.raw, error=r.error, at=step, **r.more)
+        self._mark("answered", q.no)
         why = self._stale(q)
         if why is not None:
             row.update(fate="dropped", why=why)
@@ -408,6 +561,9 @@ class Director(Relay):
         del self.news[:len(q.news)]                                 # 收下了，看过的才算看过
         self.history.append((q.text, r.raw))
         self.want, self.owed, self.wrong, self.last = False, False, None, a
+        self.lost = None                                            # 这次的问话里写过了
+        if not a["say"]:                                            # 答过了；停着的旧活还是不放行
+            self.unsettled.clear()
         if a["to_person"].strip():
             self._voice("上层", a["to_person"], a["state"])
         if a["say"]:
@@ -416,19 +572,25 @@ class Director(Relay):
                 self._notice(USED_UP)
                 return
             self.says += 1
-            for one in a["say"].split(COMMA):
-                self._speak(one)
+            left = {self._speak(one): one for one in a["say"].split(COMMA)}
+            kind, x = self.words.parse(a["say"])
+            if kind != "cancel":                                    # 取消一说出口就算办妥
+                w = self.words
+                self.due = {"say": a["say"], "kind": kind if kind in ("go", "swap") else "say", "to": w.places.get(x) or w.only.get(x) or w.say.get(x), "left": left, "ids": list(left)}
         self._taken(a, step)
 
     def _speak(self, text):
-        """上层说的一句短句，走传话那条路。"""
+        """上层说的一句短句，走传话那条路 → 第几句。"""
         kind, x = self.words.parse(text)
         i = self._hear_down(text, "上层")
+        self._mark("heard", i)
         self.own.add(i)
         if kind == "cancel":
+            self._drop()
             self._press(i, kind)
         else:
             self._line.append((i, kind, x, None))
+        return i
 
     def _taken(self, a, step):
         """收下以后，给跑批的子类用。"""
@@ -443,7 +605,7 @@ class Director(Relay):
                 if any(v[1] in LEAVING for v in self._line):        # 又说了重来、退出：后面的照样留着，或者不接
                     self.later = later[k:] if self._line[-1][1] == "again" else []
                     break
-                self._heard(i, kind, text)
+                self._heard(i, kind, text, live=False)              # 停、取消只改问不问、算不算取消过，不按中间层
         if out.kind == "finish":
             return out
         self.turn(0)
@@ -452,7 +614,9 @@ class Director(Relay):
 
     def on_tick(self, step):
         self.turn(step)
-        return super().on_tick(step)
+        with self._key:
+            self._mind()
+            return super().on_tick(step)
 
 
 if __name__ == "__main__":
