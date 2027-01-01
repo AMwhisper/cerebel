@@ -261,17 +261,19 @@ def world_of(name):
     return w
 
 
-def play(opening, plan_, L, limit, brain, *, marks=True, hooks=None, batch=False, world="平", between=None, most=1, scene=1, threads=False, astray=None):
-    """→ (这个人, [每一轮的记录])。opening：开场以前说的。between：{第几轮: [话]}，那一轮完了、下一轮开始以前说的。"""
+def play(opening, plan_, L, limit, brain, *, marks=True, hooks=None, batch=False, world="平", between=None, most=1, scene=1, threads=False, astray=None, shared=True, who=None):
+    """→ (这个人, [每一轮的记录])。opening：开场以前说的。between：{第几轮: [话]}，那一轮完了、下一轮开始以前说的。shared：中间层和传话那一层共一把锁，不共的只当反例。"""
     syn.quiet()
     box, recs, w = {}, [], world_of(world)
 
     def speak(t, rig, eye, sc, outlet, asks):
         if "up" not in box:
-            up = box["up"] = Who(rig.words, ur.uf.Fake(brain, L), ur.uf.Frames(sc, 48), plan_, limit, marks, hooks, batch, threads, astray)
+            up = box["up"] = (who or Who)(rig.words, ur.uf.Fake(brain, L), ur.uf.Frames(sc, 48), plan_, limit, marks, hooks, batch, threads, astray)
             up.utter(opening)
             up.cut_at = None
         up = box["up"]
+        if shared:
+            ur.uf.one_lock(rig, up)                                 # 每一轮的中间层都是新的，交出去以前接好
         frames = ur.uf.Frames(sc, 48)
         up.look, up.frames = lambda: ur.uf.look_of(rig), frames
 
@@ -456,8 +458,11 @@ def _case_args(k, L):
         return sw((a, "步前", SEND), (s + 1, "步前", "继续"), kind="被拒")
     if k == "22":
         return [BOWL], P((anchor("刚定", L) + 30, "步前", "继续")), L, anchor("刚定", L) + 30 + tail, Mind(), {"hooks": {("定下", "拿起碗"): ["停"]}}
-    if k in ("23", "30"):
-        return sw((a, "步前", SEND), hooks={("定下", "换成放到盘子"): [TURNS[1]]}, batch=k == "30")
+    if k in ("23", "30"):                                           # 第二次改口落在定下换成的那一步以后，末句从那里算起
+        up, recs = play([BOWL], P((a, "步前", SEND)), L, a + tail + 60, Mind())
+        t = next(c["step"] for c in recs[0]["meta"]["commands"] if c["kind"] == "switch")
+        x = sw((a, "步前", SEND), hooks={("定下", "换成放到盘子"): [TURNS[1]]}, batch=k == "30")
+        return (*x[:3], t + tail, *x[4:])
     if k == "24":
         return ["打开炉子"], {}, L, 60 + tail, Mind("整句"), {"hooks": {("定下", "打开炉子"): [SEND]}}
     if k == "25":
@@ -473,10 +478,57 @@ def _case_args(k, L):
         return [BOTH], P((b + 20, "步前", "继续")), L, b + 20 + tail, Mind(), {"hooks": {("取图", b - 1): ["取消"]}}
     if k == "31":
         return [BOWL], {}, L, a + 40 + tail, Mind(), {"hooks": {("定下", "放到炉子"): [SEND]}}
+    if k in ("32", "33", "36", "37", "39", "40"):                   # 换成办下来的那一步，算完的时候：办好了，回执还没到
+        kind, kw = "被拒" if k == "37" else "换成", {"astray": "柜顶"} if k == "36" else {}
+        s = _told([BOWL], P((a, "步前", SEND)), L, Mind(kind, a), "没换成" if k == "37" else "换成“", kw)
+        word = {"33": TURNS[1], "39": "取消", "40": "重来"}.get(k, "停")
+        v = [(a, "步前", SEND), (s, "算完", word)] + [(s + 30, "步前", "继续")] * (k not in ("33", "40"))
+        return sw(*v, kind=kind, **kw, **({"most": 2} if k == "40" else {}))
+    if k in ("34", "38"):                                           # 整句刚接的那一步，算完的时候：接了，还没回声
+        first, mind = ["打开炉子"] if k == "34" else [BOWL], lambda: Mind("整句") if k == "34" else Mind()
+        up, recs = play(list(first), {}, L, 120, mind())
+        s = recs[0]["meta"]["commands"][0]["step"] + 1
+        return first, P((s, "算完", "停"), (s + 30, "步前", "继续")), L, s + 30 + tail, mind(), {}
+    if k == "35":                                                   # 换成还没生效就停掉；过后又换成同一样，生效了，再停、再继续
+        s = _told([BOWL], P((a, "步前", SEND)), L, Mind("换成", a), "换成放到盘子", {}) + 1      # 定下的下一步，步前：可拦边界还没过
+        one = [(a, "步前", SEND), (s, "步前", "停"), (s + 30, "步前", "继续")]
+        e = _told([BOWL], P(*one), L, Mind("换成", a), "换成“放到盘子”了", {}, s + 30 + tail + 60)
+        return sw(*one, (e + 30, "步前", "停"), (e + 60, "步前", "继续"), kind="换成")
     raise KeyError(k)
 
 
-CASES = tuple(str(k) for k in range(1, 32))
+def _told(opening, plan_, L, mind, text, kw, limit=None):
+    """先走一遍，哪一步回了这句话。"""
+    up, _ = play(list(opening), plan_, L, limit or max(s for _, s, _ in plan_) + 3 * L + TAIL + 60, mind, **kw)
+    return next(t["step"] for t in up.told if t["text"].startswith(text))
+
+
+CASES = tuple(str(k) for k in range(1, 41))
+CANNOT = {("20", 1), ("26", 12), ("26", 38), ("28", 1)}             # 照跑照查，可是物理上落不到要落的那一刻，不算撞到：旧答一步就到，第二句继续赶不上；停满 10 步才问，再等 12 步以上早过 20 步了；旧答一步就到，抢在 Ctrl+C 前面
+
+
+def struck(k, up):
+    """丁组的一段，真落在要落的那一刻没有：从先后里看。"""
+    at = {(o["what"], o["ref"]): o["n"] for o in up.order if not isinstance(o["ref"], list)}
+    edges = [o["n"] for o in up.order if o["what"] == "edge"]
+    words = [(at["heard", h["i"]], h) for h in up.heard if h["who"] == "人"]
+    told = [(at["told", t["n"]], t) for t in up.told]
+    man = lambda text, n=0: [m for m, h in words if h["text"] == text][n]
+    edge = lambda m: max((e for e in edges if e < m), default=-1)   # 那条回执是在哪一下办的
+    said = lambda head: next(m for m, t in told if t["text"].startswith(head))
+    cmd = lambda text: next(at["command", h["i"]] for h in up.heard if h["who"] == "上层" and h["text"] == text and ("command", h["i"]) in at)
+    asked = [(at["asked", a["no"]], at.get(("answered", a["no"]), 1 << 60)) for a in up.asks]
+    late = lambda w, m: edge(m) < w < m                             # 办好以后、回执以前
+    first = lambda w: next((e for e in edges if e > w), 1 << 60)
+    out = lambda w: any(x < w < y for x, y in asked)
+    heard = lambda text: next(at["heard", h["i"]] for h in up.heard if h["who"] == "上层" and h["text"] == text)
+    switched = lambda w: any(t["text"].startswith("换成“") and edge(m) < w for m, t in told)      # 到那时候已经换好了
+    return {"3": lambda: heard("换成放到盘子") < man("停") and not switched(man("停")), "7": lambda: out(man("停")), "12": lambda: late(man("取消"), said("做完了：把酒瓶")), "13": lambda: late(man("停"), said("做完了：把酒瓶")), "15": lambda: man("停") < said("取消了"), "16": lambda: man(TURNS[2]) < said("取消了"),
+            "20": lambda: out(man("继续")) and out(man("继续", 1)), "22": lambda: cmd("拿起碗") < man("停") < said("好，拿起碗"), "23": lambda: cmd("换成放到盘子") < man(TURNS[1]) < first(cmd("换成放到盘子")), "24": lambda: cmd("打开炉子") < man(SEND) < first(cmd("打开炉子")), "25": lambda: any(edge(man(SEND)) < o["n"] < man(SEND) for o in up.order if o["what"] == "stepped"),
+            "26": lambda: heard("换成放到盘子") < man("停", 1) and not switched(man("停", 1)), "28": lambda: any(x < next(o["n"] for o in up.order if o["what"] == "away") < y for x, y in asked), "29": lambda: any(o["what"] == "withheld" for o in up.order),
+            "30": lambda: cmd("换成放到盘子") < man(TURNS[1]) < first(cmd("换成放到盘子")), "31": lambda: cmd("放到炉子") < man(SEND) < first(cmd("放到炉子")), "32": lambda: late(man("停"), said("换成“放到盘子”了")), "33": lambda: late(man(TURNS[1]), said("换成“放到盘子”了")), "34": lambda: first(cmd("打开炉子")) < man("停") < said("好，打开炉子"),
+            "35": lambda: cmd("换成放到盘子") < man("停") and not switched(man("继续")) and sum(t["text"].startswith("换成“放到盘子”了") for _, t in told) == 1, "36": lambda: late(man("停"), said("换成“放到柜顶”了")), "37": lambda: late(man("停"), said("没换成")), "38": lambda: first(cmd("拿起碗")) < man("停") < said("好，拿起碗"),
+            "39": lambda: late(man("取消"), said("换成“放到盘子”了")), "40": lambda: late(man("重来"), said("换成“放到盘子”了"))}.get(k, lambda: True)()
 
 
 # ======================================================================
@@ -519,20 +571,26 @@ def run(job, wrong=nullcontext):
     left_ = any(h["who"] == "人" and h["text"] in ("退出", "重来") for h in up.heard) or any(w == "Ctrl+C" for v in left.values() for w in v)
     if unsaid and not left_:
         bad.append(("没说出去", "、".join(unsaid)))
-    met = Counter()
+    met, plain, shown = Counter(), group in ("甲", "乙"), {}         # 登记写的只数甲、乙两组
     first = up.seen.get("first")
     if group in ("甲", "乙") and first:
         met["一", first, LAND[x["land"][0]]] += 1
         met["一", first, str(L)] += 1
-    for a in up.asks:
-        if a["fate"] in ("taken", "dropped", "invalid", "used_up"):
-            met["二", up.seen[a["no"]], kind_of(a)] += 1
-    for t in up.told:
+    left_out = Counter()
+    for a in up.asks if plain else ():
+        if a["fate"] in ("taken", "dropped", "invalid", "used_up") and a["raw"] is not None:
+            key = up.seen[a["no"]], kind_of(a)
+            met[("二", *key)] += 1
+            shown.setdefault("｜".join(key), [list(job), a["no"], a["step"]])
+        else:
+            left_out[a["fate"] or "走到头了，答复还没到"] += 1
+    for t in up.told if plain else ():
         if t["kind"] == "no" and (UNSURE in t["text"] or SHAKY in t["text"]):
             q = next((a for a in reversed(up.asks) if a["at"] is not None and a["at"] <= t["step"] and a["fate"] == "taken"), None)
             if q is not None:
                 met["二", up.seen[q["no"]], "被拒"] += 1
-    return {"job": job, "bad": bad, "free": free, "met": met, "asks": len(up.asks), "words": sum(h["who"] == "人" for h in up.heard), "resumed": sum(t["kind"] == "resumed" for t in up.told)}
+                shown.setdefault(f"{up.seen[q['no']]}｜被拒", [list(job), q["no"], q["step"]])
+    return {"job": job, "bad": bad, "free": free, "met": met, "asks": len(up.asks), "words": sum(h["who"] == "人" for h in up.heard), "resumed": sum(t["kind"] == "resumed" for t in up.told), "shown": shown, "left_out": left_out, "struck": struck(x["case"], up) if group == "丁" else None, "tail": limit - max([h["step"] for h in up.heard if h["who"] == "人" and h["step"] is not None], default=0)}
 
 
 NEVER = {("拿", "整句"), ("送", "整句"), ("退", "换成"), ("退", "整句"), ("退", "被拒"), ("问", "继续")}      # 照“能说哪几句”那张表碰不上的
@@ -587,6 +645,114 @@ def one_thread(k, wrong=nullcontext):
 
 
 # ======================================================================
+# 真的入口那一道缝：记下听见以后、放进中间层以前，硬切线程。照平时的入口那样装，不包跑批额外的那一层
+# ======================================================================
+class Gate:
+    """套在中间层那把锁外面：主循环头一次来取停、取消的时候，先记一个事件，再真的去拿。"""
+
+    def __init__(self, lock):
+        self.lock, self.armed, self.tried, self.taken = lock, False, threading.Event(), threading.Event()
+
+    def __enter__(self):
+        mine = self.armed and threading.current_thread() is threading.main_thread()
+        if mine:
+            self.tried.set()
+        self.lock.acquire()
+        return self
+
+    def __exit__(self, *e):
+        self.lock.release()
+        if self.tried.is_set() and threading.current_thread() is threading.main_thread():
+            self.armed = False
+            self.taken.set()
+
+
+def torn(word, wrong=nullcontext, shared=True):
+    """另一条线在第 a 步步前开口，记下听见以后停住；主循环真的来试取过了，再接着放进去。共一把锁的，主循环这时拿不到，等着；不共的，等它取走了空的再放。→ (从第 a 步起手还在走的步, 锁共了没有)。"""
+    L = 5
+    a = anchor("送", L)
+    box = {}
+
+    class W(Who):
+        def _hear_down(self, text, who):
+            i = super()._hear_down(text, who)
+            if threading.current_thread() is box.get("t"):
+                box["heard"].set()
+                gate = self.mid._key
+                if not gate.tried.wait(10):
+                    raise RuntimeError("主循环没有来试取")
+                if gate.lock is not self._key and not gate.taken.wait(10):
+                    raise RuntimeError("主循环没有取走")
+            return i
+
+        def at_(self, step, where):
+            if step == a and where == "步前" and "t" not in box:
+                gate = self.mid._key = Gate(self.mid._key)
+                box.update(heard=threading.Event(), shared=gate.lock is self._key)
+                box["t"] = threading.Thread(target=self.hear, args=(word,), daemon=True)
+                box["t"].start()
+                if not box["heard"].wait(10):
+                    raise RuntimeError("另一条线没有说进来")
+                gate.armed = True
+            if step == a and where == "算完":
+                box["t"].join(10)
+            return super().at_(step, where)
+    with wrong():
+        up, recs = play([BOWL], {}, L, a + 60, Mind(), marks=False, who=W, shared=shared)
+    moved = np.isin(recs[0]["follow_who"], MOVES)
+    return [s for s in range(a, a + 20) if moved[s - 1]], box["shared"]
+
+
+def stuck_printer(hold=5.0):
+    """平时用的脚本，真的读字线程、真的主循环；印字卡住 hold 秒，这时候喊停 → (喊停以后手多走了几步, 卡着的时候主循环走了几步)。"""
+    import importlib.util
+    import tempfile
+    import time
+    from pathlib import Path
+    from cerebel.config import ROOT
+    spec = importlib.util.spec_from_file_location("chat_model", Path(ROOT) / "scripts/chat_model.py")
+    chat = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(chat)
+    world, jam, when = us_.calm_town(), threading.Event(), {}
+    world.init_states = [0]
+
+    def write(text):
+        if jam.is_set() and "t" not in when:
+            when["t"] = time.monotonic()
+            time.sleep(hold)
+            when["end"] = time.monotonic()
+
+    def typed():
+        yield "把碗搁灶上\n"
+        time.sleep(chat.THINK + 0.6)                                # 手已经动起来了
+        jam.set()
+        yield "停\n"
+        time.sleep(hold + 1.0)
+        yield "退出\n"
+    syn.quiet()
+    with tempfile.TemporaryDirectory() as d:
+        out = Path(d)
+        chat.session(world, us_.kit_of(us_.Hands()), chat.Stub(), typed(), out, hz=40, video=False, catch=False, write=write)
+        row, z = json.loads((out / "session.jsonl").read_text().splitlines()[0]), np.load(out / "round1.npz")
+    h = next(x["step"] for x in row["heard"] if x["text"] == "停")
+    moving = [str(m) == "run" and str(p) not in ("none", "wait") for m, p in zip(z["mode"], z["phase"])]
+    return [s for s in range(h + 2, len(moving) + 1) if moving[s - 1]], int(((z["t"] > when["t"]) & (z["t"] < when["end"])).sum())
+
+
+TORN = {"7": "停", "8": "取消", "9": SEND}
+NEWER = ("7", "8", "9", "10")
+
+
+def one_new_thread(k):
+    """→ {"犯规", "反例看得见", "说明"}。"""
+    if k == "10":
+        more, went = stuck_printer()
+        return {"犯规": [("印字卡住", f"喊停以后手又走了 {len(more)} 步")] * bool(more) + [("印字卡住", "主循环也停住了")] * (went < 50), "反例看得见": True, "说明": f"卡住的时候主循环走了 {went} 步"}
+    (more, one), (loose, two) = torn(TORN[k]), torn(TORN[k], shared=False)
+    return {"犯规": [("记下听见以后多走了一步", f"{more}")] * bool(more) + [("没有共一把锁", "")] * (not one), "反例看得见": len(loose) == 1 and not two, "说明": f"共一把锁多走 {len(more)} 步，不共多走 {len(loose)} 步"}
+
+
+# ======================================================================
 # 丙：故意弄错，要由写明的那一条抓住
 # ======================================================================
 def _stray(wrong):
@@ -606,10 +772,54 @@ def _leave(wrong):
     return one_thread("6", wrong)[0]
 
 
+def _split(wrong):
+    """又各用各的锁：真线程抓。"""
+    return [("记下听见以后多走了一步", w) for w in TORN.values() if torn(w, wrong)[0]]
+
+
+def _ghost(wrong):
+    """造的：换成被停掉以后，中间层又送来一条谁也没下过的“换好了”，同一个去处。只喂 director，手不动。真的流程里碰不到：一收下新答复，旧的那句没生效就清掉了。"""
+    from cerebel.evaluation.upper_flow import SAID
+    from cerebel.protocols import Event
+    from cerebel.upper.relay import Words
+    syn.quiet()
+    P_ = {"炉子": "put the bowl on the stove", "盘子": "put the bowl on the plate"}
+    w = Words(places=P_, say={"放到炉子": P_["炉子"], "放到盘子": P_["盘子"], "拿起碗": "拿起碗"}, only={}, phrases={}, pick="拿起碗")
+
+    class Desk:
+        q = r = None
+
+        def send(self, q, step):
+            self.q = q
+
+        def fetch(self, step):
+            r, self.r = self.r, None
+            return r
+    with wrong():
+        d = dr.Director(w, SAID, Desk(), lambda s: [(s, b"x")])
+        d.mid = type("M", (), {"step": 0, "pause": lambda self: None, "cancel": lambda self: None, "pressed": lambda self: set()})()
+        look = lambda mode, phase: dr.Look(mode, 12 if mode == dr.PAUSED else 0, phase, dr.CAUGHT, True, True, True, True, False, False, False)
+        d.look = lambda: look(dr.PAUSED, dr.ACT)
+        d.start("t")
+        d.hear(SEND)
+        d.on_event(Event("paused", P_["炉子"], 1, 0, 0, {}))
+        d.on_tick(1)
+        d.desk.r = dr.Reply(answer("换成放到盘子", "working"))
+        d.on_tick(2)                                                # 收下，定下换成
+        d.hear("停")
+        d.on_event(Event("paused", P_["炉子"], 3, 0, 0, {"already": True, "voided": ["switch"]}))      # 被停掉了
+        d.on_event(Event("unpaused", P_["炉子"], 3, 0, 0, {"switched": P_["盘子"]}))      # 没有人下过的
+        d.hear("继续")
+        d.on_tick(4)
+        d.desk.r = dr.Reply(answer("", "waiting", "other", "？"))
+        d.on_tick(5)
+    return Story(d.heard, d.told, d.asks, d.voiced, d.order, d.trace, {1: [False] * 5}, {1: [True] * 5}).check(1)[0]
+
+
 PENDING = 'self.out_q is not None and self.out_q.number == self.number or self.due is not None'
 WRONG = {                                                           # 弄错了什么: ([(director 里原来的字, 改成)], 怎么跑, 该由哪一条抓住)
     "收下就当办妥": ([('"left": left, "ids": list(left)}', '"left": left, "ids": list(left)}\n                self.bar = False')], _cases("3"), "接着做有来由"),
-    "换到了别的一件也算": ([('kind == "switched" and ev["info"].get("switched") == u["to"]', 'kind == "switched"')], _stray, "办妥对得上"),
+    "换到了别的一件也算": ([('kind == "switched" and ev["info"].get("switched") == x["to"]', 'kind == "switched"')], _stray, "办妥对得上"),
     "做不到、做完了、等人也放行": ([('            self.unsettled.clear()\n        if a["to_person"]', '            self.unsettled.clear()\n            self.bar, self.last = False, None\n        if a["to_person"]')], _cases("4", "5", "6"), "接着做有来由"),
     "不放行的时候继续照旧往下传": ([("            if self.bar or self.look().phase == NONE", "            if self.look().phase == NONE")], _cases("1", "2"), "接着做有来由"),
     "催继续每次都从头问": ([(f"            if {PENDING}:", "            if False:")], _cases("20"), "催不作废"),
@@ -626,15 +836,18 @@ WRONG = {                                                           # 弄错了�
     "重问时原因写错": ([("            self._failed(STOPPED)", "            self._failed(SPOKE)")], _cases("3"), "重问写清"),
     "3.9 写到了别的时候": ([("can == [CANCEL] and x.hand == CAUGHT)", "CANCEL in can)")], _cases("1", "11"), "可能锁住那句"),
     "锁住以后不回": ([("                self._notice(LOCKED) if self._locked else self._tell(", "                None if self._locked else self._tell("), ("                self.want = False\n                self._notice(LOCKED)\n        elif kind", "                self.want = False\n        elif kind")], _cases("10"), "锁住有回声"),
+    "又各用各的锁": ([("    rig.mid._key = up._key\n", "    return\n")], _split, "记下听见以后多走了一步", ur.uf),
+    "晚到的回执不撤那句话": ([("            return self._late(kind, text, word, f, no, right)\n", "            return\n")], _cases("32", "34", "38"), "重问写清"),
+    "照名字认，不照第几句认": ([('            if f is None or f[0] not in g["left"]:\n                return\n', "")], _ghost, "重问写清"),
 }
 
 
 def mutant(name):
     """→ (弄错了什么, 不弄错的时候干不干净, 抓住的是哪几条, 该由哪一条)。"""
-    pairs, how, by = WRONG[name]
+    pairs, how, by, *where = WRONG[name]                            # where：改的是哪个模块，不写就是 director
     clean = how(nullcontext)                                        # 落脚点也在这一遍算好、存着，弄错以后不重算
     try:
-        got = {r for r, _ in how(lambda: us_.broken(dr, *pairs))}
+        got = {r for r, _ in how(lambda: us_.broken(where[0] if where else dr, *pairs))}
     except Exception as e:                                          # 跑到报错的不算抓住
         got = {f"报错 {type(e).__name__} {str(e)[:60]}"}
     return name, sorted({r for r, _ in clean}), sorted(got), by

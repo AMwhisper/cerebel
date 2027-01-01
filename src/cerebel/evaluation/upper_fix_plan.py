@@ -5,6 +5,7 @@ OUT, OLD = "runs/gen2_upper_fix", plan.OUT                          # 这次的�
 DOC = "docs/gen2/upper_fix.md"
 DESIGN_BYTES, DESIGN_SHA256 = 17599, "dc184f6e7e8c8e40513735ec600ef81a7bdc66d17f6a8029284af9ec153fc84d"
 SEAL = ("runs/gen2_upper_seal.sha256", 4835, "8079043b686573ffce0cd45091b0f6474638ae97b2de910efc5216ac9472e133")
+SEAL_B = ("runs/gen2_upper_fix_seal.sha256", 956, "ab9db24b4530bf7d0ae8a213c3d532cd35f2b72ffa6288c8fb7b26006de66c95")      # U 补自己的，小补以前封存
 SIXTEEN = (("main/steps/G1_new_ep002.npz", 2, 298),
             ("main/steps/G1_new_ep069.npz", 2, 308),
             ("main/steps/G1_new_ep080.npz", 2, 312),

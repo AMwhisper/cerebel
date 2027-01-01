@@ -90,7 +90,8 @@ def replay(scene, kit, root, t, init, goals, asks):
     box = []
 
     def speak(t, rig, eye, sc, out, asks):
-        up = Played(rig.words, Keep(asks, NEED.get(t["src"])), uf.Frames(sc), ur.Person(t), eye)
+        up = Played(rig.words, Keep(asks, NEED.get(t["src"])), uf.Frames(sc), Talker(t) if "cues" in t else ur.Person(t), eye)
+        uf.one_lock(rig, up)
         up.hear(t["words"][0])
         up.look = lambda: uf.look_of(rig)
         box.append(up)
@@ -105,6 +106,7 @@ def talk(scene, kit, root, t, init, goals, outlet):
 
     def speak(t, rig, eye, sc, out, asks):
         up = Played(rig.words, uf.Live(out, t["path"]), uf.Frames(sc), Talker(t), eye)
+        uf.one_lock(rig, up)
         up.hear(t["words"][0])
         up.look = lambda: uf.look_of(rig)
         box.append(up)

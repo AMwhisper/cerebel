@@ -48,7 +48,9 @@ def test_design_text_and_lists_are_the_registered_ones():
 
 def test_groups_are_the_registered_formula():
     G = syn.groups()
-    assert {k: len(v) for k, v in G.items()} == {"甲": 4416, "乙": 5376, "丙": 648, "丁": 124, "戊": 4000} and sum(map(len, G.values())) == 14564
+    assert {k: len(v) for k, v in G.items()} == {"甲": 4416, "乙": 5376, "丙": 648, "丁": 160, "戊": 4000} and sum(map(len, G.values())) == 14600      # 丁组小补添了 9 条
+    small = DOC[DOC.index("# 小补（登记"):]
+    assert [x for x in re.findall(r"^\| (\d+) \| [^|]+ \|$", small[: small.index("**真线程添 4 种**")], re.M)] == list(syn.CASES[31:])
     table = {m[0]: [int(x) for x in m[1:]] for m in re.findall(r"^\| ((?:底子|落点一|末句落点|几步答) × \S+) \| (\d+)/\d+，(\d+)～(\d+) \| (\d+)/\d+，(\d+)～(\d+) \|", DOC, re.M)}
     key = {"底子": lambda x: x["base"], "落点一": lambda x: x["land"][0], "末句落点": lambda x: x["land"][-1], "几步答": lambda x: x["L"], "答什么": lambda x: x["kind"]}
     assert len(table) == 10
@@ -64,7 +66,7 @@ def test_groups_are_the_registered_formula():
 
 
 def test_the_rest_is_untouched():
-    kept = ["src/cerebel/upper/relay.py", "src/cerebel/runtime", "src/cerebel/protocols.py", "src/cerebel/envs", "scripts/chat_model.py", "src/cerebel/upper/planner.py", "scripts/gen2_upper.py", "scripts/gen2_upper_recount.py", *(f"src/cerebel/evaluation/upper_{x}.py" for x in ("flow", "plan", "run")), "docs/gen2/upper_direct.md"]
+    kept = ["src/cerebel/upper/relay.py", "src/cerebel/runtime", "src/cerebel/protocols.py", "src/cerebel/envs", "scripts/chat_entry.py", "src/cerebel/evaluation/entry_rig.py", "src/cerebel/upper/planner.py", "scripts/gen2_upper.py", "scripts/gen2_upper_recount.py", *(f"src/cerebel/evaluation/upper_{x}.py" for x in ("plan", "run")), "docs/gen2/upper_direct.md"]      # chat_model.py、upper_flow.py 小补准许改
     assert subprocess.run(["git", "diff", "--quiet", START, "--", *kept], cwd=ROOT).returncode == 0
     old = subprocess.run(["git", "show", f"{START}:src/cerebel/upper/director.py"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
     prompt = lambda t: next(n.value.value for n in ast.parse(t).body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "PROMPT")
@@ -77,13 +79,16 @@ def test_the_checker_stands_alone():
     table = re.findall(r"^\| ([^|]+?) \| [^|]+ \|$", DOC[DOC.index("条目：\n"):DOC.index("- 听见的时候那一步")], re.M)
     assert [x for x in table if x not in ("条", "---")] == list(rules.RULES)
     wrong = dict(re.findall(r"^\| ([^|]+?) \| ([^|]+?) \|$", DOC[DOC.index("## 丙：故意弄错"):DOC.index("18 种。每一种")], re.M))
-    assert {k: v for k, v in wrong.items() if k not in ("弄错", "---")} == {k: v[2] for k, v in syn.WRONG.items()}
+    small = DOC[DOC.index("**丙添 3 种**"):]
+    wrong |= {a.replace("，不照", "，不照"): b.split("：")[-1] for a, b in re.findall(r"^\| ([^|]+?) \| ([^|]+?) \|$", small[: small.index("最后一种真的流程里碰不到")], re.M)}
+    assert {k: v for k, v in wrong.items() if k not in ("弄错", "---")} == {k: v[2] for k, v in syn.WRONG.items()} and len(syn.WRONG) == 21
 
 
 @pytest.mark.parametrize("case", syn.CASES)
 def test_registered_cases(case):
-    for n in range(len(syn.STEPS)):
-        assert syn.run(("丁", syn.CASES.index(case) * len(syn.STEPS) + n))["bad"] == []
+    for n, L in enumerate(syn.STEPS):
+        r = syn.run(("丁", syn.CASES.index(case) * len(syn.STEPS) + n))
+        assert r["bad"] == [] and r["struck"] == ((case, L) not in syn.CANNOT) and r["tail"] >= 3 * L + syn.TAIL      # 真落在要落的那一刻；尾巴够长
     assert syn.unwrapped(case, 5)
 
 
@@ -97,6 +102,34 @@ def test_a_sample_of_the_rotated_groups():
 @pytest.mark.parametrize("k", syn.THREADS)
 def test_real_threads(k):
     assert syn.one_thread(k)[0] == []
+
+
+@pytest.mark.parametrize("k", syn.NEWER)
+def test_one_lock_leaves_no_gap(k):
+    """记下听见以后、放进去以前硬切线程：共一把锁的一步都不多走，不共的看得见多走 1 步；印字卡住，手照样停。"""
+    r = syn.one_new_thread(k)
+    assert r["犯规"] == [] and r["反例看得见"], r["说明"]
+
+
+def test_the_lock_is_shared_before_the_hand_over():
+    d = made([look()])
+    rig = type("R", (), {"mid": type("M", (), {"_key": object()})()})()
+    uf.one_lock(rig, d)
+    assert rig.mid._key is d._key
+    d.mid = rig.mid
+    with pytest.raises(RuntimeError, match="已经交出去"):
+        uf.one_lock(rig, d)
+    for f in ("scripts/chat_model.py", "src/cerebel/evaluation/upper_fix_run.py", "src/cerebel/evaluation/upper_fix_synth.py"):
+        assert "one_lock(rig, up)" in (ROOT / f).read_text()
+
+
+def test_only_the_two_main_groups_are_counted():
+    """第二张覆盖表只数甲、乙；每一次没归类的都说得出为什么。"""
+    for g in ("丙", "丁", "戊"):
+        r = syn.run((g, 0))
+        assert not r["met"] and not r["shown"]
+    r = syn.run(("甲", 100))
+    assert sum(v for k, v in r["met"].items() if k[0] == "二" and k[2] != "被拒") + sum(r["left_out"].values()) == r["asks"] > 0
 
 
 @pytest.mark.parametrize("name", list(syn.WRONG))
@@ -149,6 +182,67 @@ def test_only_the_half_that_failed_is_written():
     assert d.lost == ("放到炉子", "不接：还没拿稳") and d.due is None and d.bar
     d.turn(3)
     assert "Your last answer, 放到炉子, did not take effect (不接：还没拿稳)." in d.desk.q.text.split("\n") and "Not settled yet. The person said: 碗搁灶上" in d.desk.q.text.split("\n")
+
+
+def sent(d, text, at=2):
+    """上层说了 text，收下、定下。"""
+    d.desk.r = say(text)
+    return d.on_tick(at)
+
+
+def stopped(word="停", **info):
+    """改口以后上层答换成，中间层办下来了，回执还没到，人开口 → 回执到了以后的 director。"""
+    L = [look(dr.PAUSED, dr.ACT, dr.EMPTY, 12)]
+    d = made(L)
+    d.start("t")
+    d.hear("不对，放盘子")
+    d.on_event(Event("paused", "S", 1, 0, 0, {}))
+    d.turn(1)
+    assert sent(d, "换成打开炉子").kind == "switch"
+    d.hear(word)
+    return d, L
+
+
+def test_a_late_receipt_only_mends_the_old_words():
+    d, L = stopped()
+    assert d.lost == ("换成打开炉子", dr.STOPPED) and d.bar
+    d.on_event(Event("unpaused", "S", 3, 0, 0, {"switched": "F"}))  # 其实换好了
+    assert d.lost is None and d.bar and d.due is None and d.unsettled == ["不对，放盘子"] and not any(o["what"] == "settled" for o in d.order)      # 不算办妥，不放行，原话照留
+    d.on_event(Event("paused", "F", 3, 0, 0, {}))
+    d.hear("继续")
+    d.turn(4)
+    assert d.desk.q.text.split("\n")[1] == "Not settled yet. The person said: 不对，放盘子" and "did not take effect" not in d.desk.q.text
+    for ev, why in ((Event("refused", "F", 3, 0, 0, {"asked": "switch", "why": "hand_full", "text": "手里有碗"}), "没换成：手里有碗"), (Event("unpaused", "S", 3, 0, 0, {"switched": "P"}), "换成“放到盘子”了")):
+        d, _ = stopped()
+        d.on_event(ev)                                              # 真的原因是中间层的原话，不是人先喊了停
+        assert d.lost == ("换成打开炉子", why) and d.bar
+    d, _ = stopped("取消")
+    d.on_event(Event("unpaused", "S", 3, 0, 0, {"switched": "F"}))
+    assert d.lost is None and d.off and d.gone is None
+    d, _ = stopped()
+    d.on_event(Event("paused", "S", 3, 0, 0, {"already": True, "voided": ["switch"]}))
+    d.on_event(Event("unpaused", "S", 3, 0, 0, {"switched": "F"}))  # 那一句早被停掉了，这一条不是它的
+    assert d.lost == ("换成打开炉子", dr.STOPPED)
+
+
+def test_printing_never_holds_anyone_up():
+    import threading
+    import time
+    spec = importlib.util.spec_from_file_location("chat_model", ROOT / "scripts/chat_model.py")
+    chat = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(chat)
+    go, out = threading.Event(), []
+    p = chat.Printer(lambda x: (go.wait(20), out.append(x)))
+    t = time.monotonic()
+    for k in range(50):
+        p(k)
+    assert time.monotonic() - t < 0.5 and out == []
+    t = time.monotonic()
+    p.close(0.3)                                                    # 印不完也不多等
+    assert 0.2 < time.monotonic() - t < 2
+    go.set()
+    p.t.join(5)
+    assert out == list(range(50))
 
 
 def test_still_on_is_written_only_while_stopped():

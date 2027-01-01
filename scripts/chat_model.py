@@ -18,6 +18,7 @@ API key 只由 openai 库从环境变量 OPENAI_API_KEY 读，不打印、不记
 import argparse
 import json
 import os
+import queue
 import signal
 import sys
 import threading
@@ -34,6 +35,27 @@ from cerebel.upper.director import AGAIN, QUIT, Director
 CJK_FONTS = ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf")
 CAMS = ("agentview", "robot0_eye_in_hand")
 THINK = 1.5                                                         # 假的上层想几秒
+
+
+class Printer:
+    """印字另开一条线，照先后排队印：终端卡住的时候，说话的、走路的都不用等它。write：往哪儿印。"""
+
+    def __init__(self, write=None):
+        self.write, self.line = write or (lambda text: print(text, flush=True)), queue.SimpleQueue()
+        self.t = threading.Thread(target=self._go, daemon=True)
+        self.t.start()
+
+    def __call__(self, text):
+        self.line.put(text)
+
+    def _go(self):
+        for text in iter(self.line.get, None):
+            self.write(text)
+
+    def close(self, wait=2.0):
+        """收工：等它印完，最多等 wait 秒。"""
+        self.line.put(None)
+        self.t.join(wait)
 
 
 class Viewer:
@@ -91,18 +113,26 @@ class Stub:
         return uf.Answer(json.dumps(a, ensure_ascii=False), None, THINK, 0.0, ())
 
 
-def session(scene, kit, outlet, lines, out, *, init=0, seed=0, look=False, hz=20.0, viewer=None, video=True, info=None, horizon=100_000, catch=True):
-    """一轮接一轮，直到退出。lines：人打的字，一行一行给。scene：真场景，这里包上报肘的那层。→ 走了几轮。"""
+def session(scene, kit, outlet, lines, out, *, init=0, seed=0, look=False, hz=20.0, viewer=None, video=True, info=None, horizon=100_000, catch=True, write=None):
+    """一轮接一轮，直到退出。lines：人打的字，一行一行给。scene：真场景，这里包上报肘的那层。write：往哪儿印，不给就印到屏幕。→ 走了几轮。"""
+    put = Printer(write)
+    try:
+        return _session(put, scene, kit, outlet, lines, out, init, seed, look, hz, viewer, video, info, horizon, catch)
+    finally:
+        put.close()
+
+
+def _session(put, scene, kit, outlet, lines, out, init, seed, look, hz, viewer, video, info, horizon, catch):
     sc, root, desk, last = uf.SoftSlack(scene), teach(out / "memory"), uf.Phone(outlet, "demo"), {"text": ""}
 
     def show(r):
         """中间层回的一句 → 屏幕上一行。"""
         last["text"] = r["text"]
-        print(f"[{r['step']:>5} 步] {r['text']}", flush=True)
+        put(f"[{r['step']:>5} 步] {r['text']}")
 
     def voice(r):
         last["text"] = f"{r['who']}：{r['text']}"
-        print(f"[{r['step']:>5} 步] {r['who']}说：{r['text']}", flush=True)
+        put(f"[{r['step']:>5} 步] {r['who']}说：{r['text']}")
     up, n, marks = None, 0, (0, 0, 0, 0, 0)                         # marks：听到的、回的、问的、说给人的、按停的，写到第几条了
     while True:
         s = seed + 1000 * n
@@ -114,6 +144,8 @@ def session(scene, kit, outlet, lines, out, *, init=0, seed=0, look=False, hz=20
             up = Director(rig.words, uf.SAID, desk, frames, out=show, voice=voice)
             if catch:
                 signal.signal(signal.SIGINT, quit_first(up))
+        uf.one_lock(rig, up)                                        # 每一轮的中间层都是新的，交出去以前接好
+        if n == 1:
             threading.Thread(target=reader, args=(up, lines), daemon=True).start()
         up.look, up.frames = lambda r=rig: uf.look_of(r), frames
         desk.drop()                                                 # 上一轮还没回来的问题不等了
@@ -122,7 +154,7 @@ def session(scene, kit, outlet, lines, out, *, init=0, seed=0, look=False, hz=20
         if video:
             from cerebel.envs.render import VideoRecorder
             rec = VideoRecorder(sc, cameras=CAMS)
-        print(f"\n——第 {n} 轮：初始状态 {init % len(scene.init_states)}，种子 {s}；放完先退开{'，看一眼肘' if fit['got'] == uf.elbow_flow.LOOK else '：照现在的走法'}" + (f"（要看，可是{uf.WHY[fit['why']]}）" if fit["why"] else "") + "。说吧——", flush=True)
+        put(f"\n——第 {n} 轮：初始状态 {init % len(scene.init_states)}，种子 {s}；放完先退开{'，看一眼肘' if fit['got'] == uf.elbow_flow.LOOK else '：照现在的走法'}" + (f"（要看，可是{uf.WHY[fit['why']]}）" if fit["why"] else "") + "。说吧——")
 
         def on_step(k, now):
             steps.add(now)

@@ -220,6 +220,7 @@ class Saga(et.Tale):
         self.void_all = self.closed_ = False                        # 说过取消，还没有新话；改了口还没办妥，旧活不放行
         self.hoped, self.missed_, self.open_, self.on_ = None, None, [], None      # 答了、等它生效的；没生效的；还没办妥的原话；停下时手上那件
         self.asked_back = False                                     # 上层最近一次答的是等人
+        self.ghost = None                                           # 人先开了口、算成没生效的那一句：它的回执可能还在路上
         self.nums, self.says, self.replies = nums, list(says), None if asks is None else deque(asks)
         self.cancelled = self.probing = self.once = False           # 取消了，手上没活；取消以后还在查；取消过，还没接上新活
         self.later_, self.told_off, self.left_out = [], None, []    # 等着停满的继续、换；第一次取消报的；没取完的事
@@ -546,14 +547,21 @@ class Saga(et.Tale):
         self.told.append((self.tick_, kind, text, word))
         if self.replies is not None:
             if word is not None:
-                self.about(word, kind in ("ok", "early"), text)
+                self.about(word, kind in ("ok", "early"), text, kind == "void")
             self.upper_told(kind, text, word)
 
-    def about(self, word, good, text):
+    def about(self, word, good, text, void=False):
         """回的是第几句：接了，还是没成。"""
         if self.sent_ == (word, "instruct"):
             self.sent_ = None
-        h = self.hoped
+        h, g = self.hoped, self.ghost
+        if h is None and g is not None and g["kind"] == "whole" and word in g["parts"] and not void:      # 晚到的：接了的那半句不再说它没生效，没接的改成真的原因
+            if good:
+                g["parts"].pop(word)
+                self.missed_ = ("，".join(g["parts"].values()), self.missed_[1]) if g["parts"] else None
+            elif self.missed_ is not None:
+                self.missed_ = self.missed_[0], text
+            return
         if h is None or h["kind"] != "whole" or word not in h["parts"]:      # 继续、换成看中间层报的事，不看这一句
             return
         if not good:
@@ -571,12 +579,18 @@ class Saga(et.Tale):
         h = self.hoped
         if h is not None:
             rest = h["parts"] if h["kind"] == "whole" else {}
-            self.missed_, self.hoped = ("，".join(rest.values()) if rest else h["say"], why), None
+            self.missed_, self.hoped, self.ghost = ("，".join(rest.values()) if rest else h["say"], why), None, h
+
+    def came_late(self, i, right, text):
+        """继续、换成的回执晚到：回的正是那一句才算。办成了，不再说它没生效；没办成，原因照中间层的原话。"""
+        g = self.ghost
+        if self.hoped is None and self.missed_ is not None and g is not None and g["kind"] != "whole" and i in g["parts"]:
+            self.missed_, self.ghost = None if right(g) else (self.missed_[0], text), None
 
     def wipe(self):
         """人或者上层说了取消。"""
         self.void_all, self.closed_, self.owed, self.want, self.missed = True, False, False, False, False
-        self.hoped, self.missed_, self.open_ = None, None, []
+        self.hoped, self.missed_, self.ghost, self.open_ = None, None, None, []
 
     def void(self, words=True):
         for i, _, x in list(self.queue_) if words else ():
@@ -663,6 +677,7 @@ class Saga(et.Tale):
             self.pend = pressed()
         elif kind == "unpaused":
             self.rp, to = False, info["switched"]
+            went, before = self.sent_[0] if self.sent_ and self.sent_[1] != "instruct" else None, len(self.told)
             self.sent_ = self.sent_ if self.sent_ and self.sent_[1] == "instruct" else None
             mine = self.hoped is not None and self.hoped["kind"] != "whole"
             right = mine and (self.hoped["kind"], self.hoped["to"]) == (("go", None) if to is None else ("swap", to))
@@ -676,6 +691,8 @@ class Saga(et.Tale):
                 self.void(words=False)
                 self.r = {**fresh, "picking": to == PICK}
                 self.tell("switched", f"换成“{name(to)}”了")
+            if not mine and self.ghost is not None:                 # 人先开了口，这时才到
+                self.came_late(went, lambda g: (g["kind"], g["to"]) == (("go", None) if to is None else ("swap", to)), next(x[2] for x in self.told[before:] if x[1] in ("resumed", "switched")))
             if mine and not right:                                  # 换到了别的一件：这一句没成
                 self.fell(next(x[2] for x in reversed(self.told) if x[1] in ("resumed", "switched")))
         elif kind == "cancelled":
@@ -706,6 +723,7 @@ class Saga(et.Tale):
                     self.r, self.early, self.snap, self.keep = self.snap, self.keep, None, None
                 self.tell("no", f"不接：{info['text']}", i)
             if info["asked"] != "instruct":
+                self.came_late(self.sent_[0] if self.sent_ and self.sent_[1] != "instruct" else None, lambda g: False, self.told[at][2])
                 self.sent_ = self.sent_ if self.sent_ and self.sent_[1] == "instruct" else None
                 if self.answering and self.hoped is not None and self.hoped["kind"] != "whole":
                     self.fell(self.told[at][2])
@@ -947,7 +965,7 @@ class Saga(et.Tale):
         del self.news[:row["seen"]]
         self.talked.append(row["no"])
         self.want = self.owed = False
-        self.wrong = self.missed_ = None
+        self.wrong = self.missed_ = self.ghost = None
         self.asked_back = a["state"] == "waiting"
         self.open_ = self.open_ if a["say"] else []
         if a["to_person"].strip():

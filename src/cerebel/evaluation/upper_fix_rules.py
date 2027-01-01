@@ -64,7 +64,7 @@ class Story:
             w["of"] = w["round"] + 1 if closed or any(v["round"] == w["round"] and v["kind"] in ("again", "quit") and v["who"] == "人" and v["step"] is not None and v["n"] < w["n"] for v in self.man) else w["round"]
 
     def _answers(self):
-        """收下的每一次答复：说了哪几句，什么时候生效，没生效是为什么。"""
+        """收下的每一次答复：说了哪几句，什么时候算办妥，什么时候起该说它没生效、为什么。"""
         mine, self.replies = list(self.up), []
         for q, a in enumerate(self.asks):
             if a["fate"] != "taken":
@@ -73,46 +73,58 @@ class Story:
             parts = [mine.pop(0) for _ in say.split("，")] if say else []
             if [p["text"] for p in parts] != (say.split("，") if say else []):
                 raise ValueError("上层说的和答复对不上")
-            r = {"q": q, "say": say, "parts": parts, "asked": self.at("asked", q), "n": self.at("answered", q), "round": a["round"], "state": a["answer"]["state"]}
-            r["good"], r["fail"], r["rest"], r["why"] = self._effect(r)
+            r = {"q": q, "say": say, "parts": parts, "asked": self.at("asked", q), "n": self.at("answered", q), "round": a["round"], "state": a["answer"]["state"], "good": None, "late": None, "tale": []}
+            self._effect(r)
             self.replies.append(r)
 
     def _effect(self, r):
-        """→ (哪个号生效的, 哪个号没成的, 没成的是哪几句, 为什么)。"""
+        """good：算办妥的号。late：真的生效了，可是人先开了口，不算办妥，那张回执的号。tale：[(从哪个号起, 没成的是哪几句, 为什么)]，没成的是空的 = 不该再说它没生效。
+        中间层在 edge 那一下办，回执后到：人的话落在两者中间的，那一句办成了，不许说它没生效；没办成的，原因是中间层的原话，不是人先开口。"""
         if not r["say"]:
-            return None, None, "", None
+            return
         first = r["parts"][0]
         if first["kind"] == "cancel":
-            return first["n"], None, "", None
-        broke = next(((w["n"], SPOKE if w["kind"] == "talk" else STOPPED if w["kind"] == "stop" else None) for w in self.man if w["n"] > r["n"] and w["kind"] in ("talk", "stop", "cancel") and not self._outside(w)), (FAR, None))
+            r["good"] = first["n"]
+            return
+        broke, why = next(((w["n"], SPOKE if w["kind"] == "talk" else STOPPED) for w in self.man if w["n"] > r["n"] and w["kind"] in ("talk", "stop", "cancel") and not self._outside(w)), (FAR, None))
         if first["kind"] == "go" or first["text"].startswith("换成"):
-            go, n = first["kind"] == "go", self.at("command", first["i"])
-            if n is not None:
-                for m, t in self.receipts:
-                    if m <= n or t["kind"] not in ("resumed", "switched", "paused", "cancelled", "no", "hint", "locked") or t["word"] is not None:
-                        continue
-                    if m > broke[0]:
-                        break
-                    if go and t["kind"] == "resumed" or not go and t["kind"] == "switched" and t["text"].startswith(f"换成“{first['text'][2:]}”了"):
-                        return m, None, "", None
-                    if t["kind"] in ("no", "hint", "locked", "resumed", "switched"):      # 被拒了，或者换到了别的一件
-                        return None, m, r["say"], t["text"]
-                    break
-            return (None, broke[0], r["say"], broke[1]) if broke[0] < FAR else (None, None, "", None)
-        left, last = {p["i"]: p["text"] for p in r["parts"]}, None
-        for m, t in self.receipts:
-            if m <= r["n"] or t["word"] not in left:
-                continue
-            if m > broke[0]:
-                break
-            if t["kind"] in ("ok", "early"):
-                del left[t["word"]]
-                last = m
-                if not left:
-                    return last, None, "", None
-            elif t["kind"] in ("no", "unknown", "whole", "hint", "stale", "locked", "handback", "void"):
-                return None, m, "，".join(left.values()), t["text"]
-        return (None, broke[0], "，".join(left.values()), broke[1]) if broke[0] < FAR else (None, None, "", None)
+            m, t = self._resolved(self.at("command", first["i"]), r["round"])
+            done = t is not None and (t["kind"] == "resumed" if first["kind"] == "go" else t["kind"] == "switched" and t["text"].startswith(f"换成“{first['text'][2:]}”了"))
+            if done and m < broke:
+                r["good"] = m
+            elif done:
+                r["late"] = m
+            if broke < FAR and not (done and m < broke) and (t is None or broke < m or t["kind"] in ("paused", "cancelled")):
+                r["tale"].append((broke, r["say"], why))
+            if t is not None and t["kind"] not in ("paused", "cancelled"):
+                r["tale"] += [(m, "" if done else r["say"], None if done else t["text"])] * bool(r["tale"] or not done)
+            return
+        left, cause = {p["i"]: p["text"] for p in r["parts"]}, None
+        events = sorted([(m, t["word"], t["kind"], t["text"]) for m, t in self.receipts if m > r["n"] and t["word"] in left] + [(broke, None, None, why)] * (broke < FAR), key=lambda v: v[0])
+        for m, word, kind, text in events:
+            if word is None:
+                if left and cause is None:
+                    cause = text
+                    r["tale"].append((m, "，".join(left.values()), cause))
+            elif kind in ("ok", "early"):
+                if left.pop(word, None) is None:                    # 早就接了的，后来又回一声（拿稳了自动接着放），不算
+                    continue
+                if cause is not None:
+                    r["tale"].append((m, "，".join(left.values()), cause))
+                elif not left:
+                    r["good"] = m
+            elif kind != "void" and word in left or kind == "void" and cause is None and word in left:
+                cause = text
+                r["tale"].append((m, "，".join(left.values()), cause))
+        if not left and r["good"] is None:
+            r["late"] = events[-1][0]
+
+    def _resolved(self, n, k):
+        """第 n 号定下的一句继续、换成，中间层怎么了结的 → (回执的号, 那条回话)。定下以后头一条这几种回话就是它的：停没有回音以前不会定下新的。"""
+        for m, t in self.receipts if n is not None else ():
+            if m > n and t["round"] == k and t["word"] is None and t["kind"] in ("resumed", "switched", "paused", "cancelled", "no", "hint", "locked"):
+                return m, t
+        return None, None
 
     def _outside(self, w):
         """这一句说的时候这一轮还没开场，或者已经说了重来、退出：管不到这一轮的答复。"""
@@ -241,20 +253,18 @@ class Story:
         late = s0 + 3 * L + 20
         ok = lambda o: o["n"] > z["n"] and (o["round"] == k and o["step"] <= late or o["round"] == z["round"] != k)
         row = {(o["what"], o["ref"]): o for o in self.order if not isinstance(o["ref"], list)}
-        for r in self.replies:                                      # 有效答复：问话是听见以后发的；只记下的那句继续，算它催的那一问
-            o = row[("answered", r["q"])]
-            if ok(o) and (r["asked"] > z["n"] or z["kind"] == "go" and not any(w["kind"] != "go" for w in self.man if r["asked"] < w["n"] < r["n"])):
+        cut = lambda a, b: any(w["kind"] != "go" for w in self.man if a < w["n"] < b)      # 中间人又说了别的：那一问、那一句已经不是它催的了
+        for r in self.replies:
+            if ok(row[("answered", r["q"])]) and (r["asked"] > z["n"] or z["kind"] == "go" and not cut(r["asked"], z["n"])):      # 听见以后才问的；或者催的就是还在外面的这一问
+                return
+            done = r["good"] or r["late"]                           # 催的是正等生效的这一句：真的生效了才算。在它以前就生效了的是旧事
+            if z["kind"] == "go" and r["say"] and r["say"] != "取消" and r["n"] < z["n"] and done and ok(self.order[done]) and not cut(r["n"], z["n"]):
                 return
         if any(a["fate"] == "used_up" and ok(row[("answered", q)]) for q, a in enumerate(self.asks) if ("answered", q) in row):
             return
-        for n, k2, s in self.edges:                                 # 手动了
-            if n > z["n"] and k2 == k and s <= late and s - 1 < len(self.moved.get(k, ())) and self.moved[k][s - 1]:
-                return
-        sent = row.get(("command", z["i"]))                         # 回了话：直接回这一句的，或者它往下传以后中间层回的
-        for m, t in self.receipts:
-            o = self.order[m]
-            if ok(o) and (t["word"] == z["i"] and t["kind"] in ("no", "closed") or sent is not None and m > sent["n"] and t["word"] is None and t["kind"] in ("resumed", "no", "hint", "locked")):
-                return
+        m, _ = self._resolved(self.at("command", z["i"]), k)        # 回了话：直接回这一句的，或者它往下传以后中间层回它的那一条
+        if m is not None and ok(self.order[m]) or any(t["word"] == z["i"] and t["kind"] in ("no", "closed") and ok(self.order[n]) for n, t in self.receipts):
+            return
         if any(ok(o) and self.voiced[o["ref"]]["who"] == "程序" and self.voiced[o["ref"]]["kind"] in ("bad_twice", "no_line", "used_up", "same_twice", "locked") for o in self.order if o["what"] == "voiced"):
             return
         if any(w["kind"] in ("again", "quit") and w["of"] == k and w["n"] < z["n"] for w in self.man) or any(o["what"] == "away" for o in self.order):
@@ -272,12 +282,13 @@ class Story:
         before = [r for r in self.replies if r["round"] == k and r["n"] < p]
         r = before[-1] if before else None
         cut = r is not None and any(w["kind"] == "cancel" and r["n"] < w["n"] < p for w in self.words)
-        want = r is not None and r["fail"] is not None and r["fail"] < p and not cut
+        last = next((v for v in reversed(r["tale"]) if v[0] < p), (None, "", None)) if r is not None and not cut else (None, "", None)      # 到发问为止，那一句是怎么个没成法
+        want = bool(last[1])
         got = [m for m in map(LOST.match, lines) if m]
         say("重问写清", len(got) == int(want), f"第 {q} 次问：没生效的那一句，该写没写，或者不该写写了")
         if want and len(got) == 1:
             what, why, on = got[0].groups()
-            say("重问写清", (what, why) == (r["rest"], r["why"]), f"第 {q} 次问：没生效的是哪一句、为什么，写错了")
+            say("重问写清", (what, why) == last[1:], f"第 {q} 次问：没生效的是哪一句、为什么，写错了")
             halt = [x for n, x in self.halted if n < p]
             say("重问写清", on == (NAMES.get(halt[-1], halt[-1]) if "继续" in a["can"] else None), f"第 {q} 次问：手上还是哪一件，写错了")
         H, s = self.hands.get(k, ()), a["step"]

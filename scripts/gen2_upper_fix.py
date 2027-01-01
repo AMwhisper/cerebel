@@ -9,6 +9,9 @@
     python scripts/gen2_upper_fix.py probe → ding → dee # 联网：先叫一次，A、B、C 各 10 局连补局，D 48 次
     python scripts/gen2_upper_fix.py report             # 丁的核对、判据、账 → report/
     python scripts/gen2_upper_fix.py till
+    小补（登记在同一份专题的最后）：都加 --out runs/gen2_upper_fix_b，不联网
+    python scripts/gen2_upper_fix.py --out runs/gen2_upper_fix_b seal before|after      # 照 runs/gen2_upper_fix 的封存清单核
+    python scripts/gen2_upper_fix.py --out runs/gen2_upper_fix_b yi → again → same      # 乙、丙；870 + 32 局重放；和 runs/gen2_upper_fix 里的同一局逐位比
 
 输出在 runs/gen2_upper_fix/（--out 换目录），不覆盖已有的，中断了用同一条命令续跑。都在同一个没有未提交改动的提交上。API key 只由 openai 库从环境变量读，不打印、不记。
 """
@@ -39,6 +42,7 @@ from cerebel.evaluation import upper_stats as us
 from cerebel.evaluation.batch import load_json
 
 BASE, OLD = Path(fx.OUT), Path(fx.OLD)
+SMALL = "runs/gen2_upper_fix_b"                                     # 小补写在这里；旧的在 fx.OUT，封存，只读
 JOBS, TALKING, EACH_GB, LEAST_GB = 12, 4, 3.5, 8.0                  # 最多几个进程；丁最多几个；一个进程用多少内存；可用内存低到多少就停下来减进程。开跑以前要够：几个进程 × 每个用的 + 低线
 FEW = [fx.SIXTEEN[0][0], fx.SIXTEEN[8][0], *(plan.talk(k, e)["path"] for k, e in ((1, 0), (2, 1), (2, 7), (4, 1), (4, 6), (5, 2), (7, 0), (8, 1))), plan.main("G4", plan.NEW, 5)["path"], plan.main("G2", plan.NEW, 0)["path"]]      # 走一小遍挑的：没拿稳的两局，改口换好了的、停了接着做的、取消的，再试过的
 dump = lambda x: json.dumps(x, ensure_ascii=False, indent=1, default=lambda v: v.item() if hasattr(v, "item") else list(v)) + "\n"
@@ -57,6 +61,11 @@ def passed(name):
         raise SystemExit(f"{name} 以后改过代码：先重做")
 
 
+def small():
+    """这一回是不是小补。"""
+    return BASE.resolve() == (Path(ROOT) / SMALL).resolve()
+
+
 # ======================================================================
 # 封存
 # ======================================================================
@@ -65,12 +74,12 @@ def digest(p):
 
 
 def seal(when):
-    path, n, own = fx.SEAL
-    top = (Path(ROOT) / "runs/gen2_upper").resolve().parents[1]      # 清单里的路径从主目录算起
+    what, (path, n, own) = (fx.OUT, fx.SEAL_B) if small() else (fx.OLD, fx.SEAL)
+    top = (Path(ROOT) / what).resolve().parents[1]                  # 清单里的路径从主目录算起
     want = {x[66:].strip(): x[:64] for x in (top / path).read_text().splitlines()}
     with ProcessPoolExecutor(8) as pool:
         got = list(pool.map(digest, [top / p for p in want], chunksize=64))
-    there = {str(p.relative_to(top)) for p in (top / "runs/gen2_upper").rglob("*") if p.is_file()}
+    there = {str(p.relative_to(top)) for p in (top / what).rglob("*") if p.is_file()}
     bad = [f"变了或者没有的 {sum(a != b for a, b in zip(got, want.values()))} 个"] * (got != list(want.values())) + ["清单自己变了"] * (digest(top / path) != own) + [f"应为 {n} 个，实有 {len(there)}"] * (there != set(want) or len(want) != n)
     print(f"旧记录 {len(want):,} 个文件：{'、'.join(bad) or '没有变'}", flush=True)
     (BASE / "gates").mkdir(parents=True, exist_ok=True)
@@ -91,9 +100,11 @@ def _yi(job):
             return {"job": x, "same": syn.unwrapped(*x)}
         if what == "线程":
             return {"job": x, "bad": syn.one_thread(x)[0]}
+        if what == "新线程":
+            return {"job": x, **syn.one_new_thread(x)}
         return {"job": x, "wrong": syn.mutant(x)}
     except Exception as e:                                          # 跑到报错的也算犯规，不许少算一段
-        return {"job": x, "bad": [("报错", f"{type(e).__name__} {str(e)[:120]}")], "free": 0, "met": Counter(), "asks": 0, "words": 0, "resumed": 0, "same": False, "wrong": (x, ["报错"], [], "")}
+        return {"job": x, "bad": [("报错", f"{type(e).__name__} {str(e)[:120]}")], "free": 0, "met": Counter(), "asks": 0, "words": 0, "resumed": 0, "same": False, "wrong": (x, ["报错"], [], ""), "shown": {}, "left_out": Counter(), "struck": False, "tail": 0, "犯规": [("报错", type(e).__name__)], "反例看得见": False, "说明": str(e)[:120]}
 
 
 def yi_jobs(few=None):
@@ -130,15 +141,24 @@ def yi(n_jobs):
         R = list(pool.map(_yi, J, chunksize=8))
         W = list(pool.map(_yi, [("包", (k, n)) for k in syn.CASES for n in syn.STEPS], chunksize=2))
         T = list(pool.map(_yi, [("线程", k) for k in syn.THREADS]))
+        N = list(pool.map(_yi, [("新线程", k) for k in syn.NEWER]))
         M = list(pool.map(_yi, [("弄错", k) for k in syn.WRONG]))
     met = sum((r["met"] for r in R), Counter())
-    lack = syn.lacking(met)
+    lack, shown = syn.lacking(met), {}
+    for r in R:
+        shown = {**r["shown"], **shown}                             # 每格留头一个例子
+    by = {g: {"｜".join(k): v for k, v in sorted(sum((r["met"] for r in R if r["job"][0] == g), Counter()).items())} for g in ("甲", "乙")}
+    left_out = {g: dict(sum((r["left_out"] for r in R if r["job"][0] == g), Counter())) for g in ("甲", "乙")}
+    D = [(syn.groups()["丁"][r["job"][1]], r) for r in R if r["job"][0] == "丁"]
+    missed = [[x["case"], x["L"]] for x, r in D if not r["struck"]]
+    short = [[x["case"], x["L"], r["tail"]] for x, r in D if r["tail"] < 3 * x["L"] + syn.TAIL]
+    landed = {tuple(x) for x in missed} == syn.CANNOT and not short
     groups = {g: {"段": len(Q := [r for r in R if r["job"][0] == g]), "犯规": sum(bool(r["bad"]) for r in Q), "放过几步": sum(r["free"] for r in Q), "问": sum(r["asks"] for r in Q), "人说": sum(r["words"] for r in Q), "接着做": sum(r["resumed"] for r in Q)} for g in syn.groups()}
     wrong = [{"弄错": n, "该由": by, "抓住的": got, "不弄错时": clean, "抓住": not clean and by in got} for n, clean, got, by in (r["wrong"] for r in M)]
-    ok = not any(r["bad"] for r in R) and not lack and all(r["same"] for r in W) and not any(r["bad"] for r in T) and all(x["抓住"] for x in wrong) and len(R) == len(J) and len(wrong) == 18
-    rep = {"passed": ok, "commit": batch.head(), "seconds": round(time.time() - t0), "groups": groups, "broken": [{"job": r["job"], "bad": r["bad"]} for r in R if r["bad"]][:200], "met": {"｜".join(k): v for k, v in sorted(met.items())}, "lacking": lack, "never": sorted(syn.NEVER), "wrapped": {"段": len(W), "不同": [r["job"] for r in W if not r["same"]]}, "threads": [{"哪一种": r["job"], "犯规": r["bad"]} for r in T], "wrong": wrong}
+    ok = not any(r["bad"] for r in R) and not lack and all(r["same"] for r in W) and not any(r["bad"] for r in T) and all(x["抓住"] for x in wrong) and len(R) == len(J) and len(wrong) == len(syn.WRONG) and landed and all(not r["犯规"] and r["反例看得见"] for r in N)
+    rep = {"passed": ok, "commit": batch.head(), "seconds": round(time.time() - t0), "groups": groups, "broken": [{"job": r["job"], "bad": r["bad"]} for r in R if r["bad"]][:200], "met": {"｜".join(k): v for k, v in sorted(met.items())}, "lacking": lack, "never": sorted(syn.NEVER), "met_by": by, "left_out": left_out, "examples": shown, "struck": {"段": len(D), "撞到": len(D) - len(missed), "撞不到": missed, "尾巴不够": short}, "new_threads": [{"哪一种": r["job"], **{k: r[k] for k in ("犯规", "反例看得见", "说明")}} for r in N], "wrapped": {"段": len(W), "不同": [r["job"] for r in W if not r["same"]]}, "threads": [{"哪一种": r["job"], "犯规": r["bad"]} for r in T], "wrong": wrong}
     batch.write_new({BASE / "yi/report.json": dump(rep)})
-    print(f"乙：{len(R):,} 段，犯规 {sum(bool(r['bad']) for r in R)}，没碰上的格 {len(lack)}；真线程 {len(T)} 种，犯规 {sum(bool(r['bad']) for r in T)}；包和不包不同的 {sum(not r['same'] for r in W)}；丙：{len(wrong)} 种，抓住 {sum(x['抓住'] for x in wrong)} → {'过' if ok else '没过，停'}；{rep['seconds']} 秒", flush=True)
+    print(f"乙：{len(R):,} 段，犯规 {sum(bool(r['bad']) for r in R)}，没碰上的格 {len(lack)}；丁组撞到 {len(D) - len(missed)}/{len(D)}，撞不到 {missed}，尾巴不够 {len(short)}；真线程 {len(T) + len(N)} 种，犯规 {sum(bool(r['bad']) for r in T) + sum(bool(r['犯规']) for r in N)}；包和不包不同的 {sum(not r['same'] for r in W)}；丙：{len(wrong)} 种，抓住 {sum(x['抓住'] for x in wrong)} → {'过' if ok else '没过，停'}；{rep['seconds']} 秒", flush=True)
     return ok
 
 
@@ -161,7 +181,7 @@ def worker(part, i, n, dry):
     goals = [s["goal"] for s in specs]
     if [s["text"] for s in specs] != ur.TEXTS:
         raise SystemExit("指令与编号对不上")
-    book = None if part == "replay" else till()
+    book = None if part in ("replay", "again") else till()
     outlet = None if book is None else fr.fake_outlet(book) if dry else uf.Outlet(book, "fix")
     scene = at = None
     with tempfile.TemporaryDirectory() as d:
@@ -177,8 +197,8 @@ def worker(part, i, n, dry):
                 scene, at = LiberoGoalScene(t["scene"], substeps=True, horizon=plan.HORIZON, draw_every_step=True), t["scene"]
             init = scene.init_states[t["start"]]
             kept = None
-            if part == "replay":
-                r, full, log, kept = fr.replay(scene, kit, root, t, init, goals, hs.load(OLD / t["src"])["meta"]["asks"])
+            if part in ("replay", "again"):
+                r, full, log, kept = fr.replay(scene, kit, root, t, init, goals, hs.load((OLD if part == "replay" else Path(fx.OUT)) / t["src"])["meta"]["asks"])
             else:
                 r, full, log = fr.talk(scene, kit, root, t, init, goals, outlet)
             who = dict(info, **{**t, "part": part, "draw": True}, goal_name=t.get("goal"), ema_after=weights_digest(kit.policy.state_dict()), scene_name=scene.name, start_desc=f"init_states[{t['start']}]", pid=os.getpid(), began=t0, seconds=round(time.time() - t0, 2), memory=memory_, fixtures="random")
@@ -301,6 +321,53 @@ def dry_replay(n_jobs):
     kinds = Counter(x["kind"] for t in T for x in hs.load(BASE / t["path"])["meta"]["told"])
     bad = [(r["path"], *b) for r in R for b in r["bad"]]
     print(f"重放 {len(R)} 局，{sum(r['steps'] for r in R):,} 步，{sum(r['asks'] for r in R)} 次问；接着做 {kinds['resumed']}、换好了 {kinds['switched']}、取消 {kinds['cancelled']} 次；文字变了 {[c for r in R for c in r['changed']]}；不对的 {len(bad)}：{bad[:6]}", flush=True)
+    return not bad
+
+
+def again_tasks():
+    """小补：U 的 870 局、这次丁的 32 局，都照 runs/gen2_upper_fix 里存下的答复再走一遍。"""
+    old = Path(fx.OUT)
+    live = [t for p in sorted((old / "plans").glob("ding*.json")) for t in load_json(p)["tasks"]]
+    return [dict(t, src=t["path"], path="again/" + t["path"].replace("/steps/", "_").replace("replay/", "")) for t in (*fx.replays(), *live)]
+
+
+def again(n_jobs):
+    passed("yi/report.json")
+    passed("gates/seal_before.json")
+    return launch("again", again_tasks(), n_jobs)
+
+
+def same(say, fixed, fresh, commit, t):
+    """小补的一局：和 runs/gen2_upper_fix 里的同一局整局逐位相同，连问话的字；新的再照新规矩另推、照十一条查一遍。"""
+    regions, num, nums, B, system = fixed
+    old, p = hs.load(Path(fx.OUT) / t["src"]), BASE / t["path"]
+    out = {"path": t["src"], "steps": len(old["action_cmd"]), "asks": len(old["meta"]["asks"]), "bad": []}
+    if not p.exists():
+        return {**out, "bad": [("齐全", "没有新回放")]}
+    new = hs.load(p)
+    m = new["meta"]
+    out["bad"] += [("齐全", k) for k, v in (("提交", m["git_commit"] == commit and not m["git_dirty"]), ("种子、起点、来源", (m["seed"], m["start"], m["src"]) == (t["seed"], t["start"], t["src"])), ("权重", m["ckpt_sha256"] == hd.CKPT_SHA256 and m["ema_after"] == hd.CKPT_EMA)) if not v]
+    out["bad"] += us.alike(fs.bare(new), fs.bare(old), "和小补以前逐位相同", asks=True)
+    live = "cues" in t
+    line = dict(t, path=t["src"], src=None)
+    plot = fs.Says(line) if live else None
+    b = us.one(new, line, regions, num, nums, B, fresh, system, plot, new_words=True)
+    out["bad"] += [("照新规矩另推", f"{r} {w}") for r, w in b["bad"] + fed(say, new, b)] + fs.ruled(new)
+    return out
+
+
+def compare_same(n_jobs):
+    batch.need_clean()
+    passed("yi/report.json")
+    T = again_tasks()
+    fresh, say = fresh_of(T), words()
+    with get_context("fork").Pool(n_jobs) as pool:
+        R = pool.map(partial(same, say, fixed_(), fresh, load_json(BASE / "plans/again.json")["commit"]), T, chunksize=4)
+    there = {str(p.relative_to(BASE)) for p in (BASE / "again").rglob("*.npz")}
+    bad = [(r["path"], *b) for r in R for b in r["bad"]] + [("文件", "齐全", "多出来或者少了")] * (there != {t["path"] for t in T})
+    rep = {"passed": not bad, "commit": batch.head(), "rounds": len(R), "steps": sum(r["steps"] for r in R), "asks": sum(r["asks"] for r in R), "by": dict(Counter(b[1] for b in bad)), "bad": bad[:200]}
+    batch.write_new({BASE / "gates/same.json": dump(rep)})
+    print(f"重放：{len(R)} 局，{rep['steps']:,} 步，{rep['asks']:,} 次问；不同的 {len(bad)}：{rep['by']} → {'过' if not bad else '没过，停'}", flush=True)
     return not bad
 
 
@@ -463,7 +530,7 @@ def main():
     ap.add_argument("--out", default=str(BASE))
     ap.add_argument("--jobs", type=int, default=None)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    P = {c: sub.add_parser(c) for c in ("seal", "pace", "yi", "replay", "check", "dry", "probe", "ding", "dee", "report", "till", "worker")}
+    P = {c: sub.add_parser(c) for c in ("seal", "pace", "yi", "replay", "check", "dry", "probe", "ding", "dee", "report", "till", "worker", "again", "same")}
     P["seal"].add_argument("when", choices=("before", "after"))
     P["worker"].add_argument("part")
     P["worker"].add_argument("i", type=int)
@@ -472,11 +539,13 @@ def main():
     a = ap.parse_args()
     os.chdir(ROOT)
     BASE, n = Path(a.out), a.jobs or JOBS
+    if BASE.resolve() == Path(fx.OUT).resolve():
+        raise SystemExit(f"{fx.OUT} 已经封存，只读：小补写在 {SMALL}，走一小遍写在仓库外")
     if a.cmd == "worker":
         return worker(a.part, a.i, a.n, a.dry)
     if a.cmd == "dry" and BASE.resolve() == Path(fx.OUT).resolve():
         raise SystemExit("走一小遍要写在仓库外：给 --out")
-    do = {"seal": lambda: seal(a.when), "pace": lambda: pace(n), "yi": lambda: yi(n), "replay": lambda: replay(n), "check": lambda: check(n), "dry": lambda: dry_replay(TALKING) and ding(TALKING, True) and dee(True) and report(n, True), "probe": probe, "ding": lambda: ding(a.jobs or TALKING), "dee": dee, "report": lambda: report(n), "till": lambda: bool(told())}
+    do = {"seal": lambda: seal(a.when), "pace": lambda: pace(n), "yi": lambda: yi(n), "replay": lambda: replay(n), "check": lambda: check(n), "dry": lambda: dry_replay(TALKING) and ding(TALKING, True) and dee(True) and report(n, True), "probe": probe, "ding": lambda: ding(a.jobs or TALKING), "dee": dee, "report": lambda: report(n), "till": lambda: bool(told()), "again": lambda: again(n), "same": lambda: compare_same(n)}
     sys.exit(0 if do[a.cmd]() else 1)
 
 

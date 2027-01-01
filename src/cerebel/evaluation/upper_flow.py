@@ -96,6 +96,14 @@ def assemble(kit, scene, root, is_done, state, look=False, cls=GlanceMiddle, lay
     return entry_rig.assemble(kit, scene, root, is_done, middle=elbow_flow.middle(got, cls), layer=layer), {"want": want, "got": got, "why": why}
 
 
+def one_lock(rig, up):
+    """中间层放、看、取停和取消用的那把锁，换成传话那一层的同一把：从记下听见人说停，到放进中间层，中间层那条线插不进来取走空的。
+    每一轮新的中间层，在 entry_rig.drive 把 up.mid 指过去以前叫一次；两条线正用着的时候不许换。两把都是可重入的。锁里不许印字、取图、算策略。"""
+    if up.mid is rig.mid:
+        raise RuntimeError("中间层已经交出去了，不能再换锁")
+    rig.mid._key = up._key
+
+
 def look_of(rig):
     """中间层这会儿的样子。最近一窗稳不稳：停着等的时候看中间层自己数的（停着也照数），别的时候停着、取消了看外面那层数的。"""
     mid, core = rig.mid, rig.core

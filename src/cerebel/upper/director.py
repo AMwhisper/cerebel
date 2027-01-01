@@ -19,6 +19,8 @@
   取消过 off    人说了取消，或者上层说了取消，到人下一句控制词以外的话为止：旧的回报只记下，不问，不下令
 人说继续        照次序看：锁住了，回一声；取消过，当场回没有停着的活；在办，只记下，不作废、不从头问；不放行、手上没有活、上层最近答的是等人，当一句普通的话去问；别的照旧往下传
 人说停          当场按。答了还没生效的那一句记成没生效（lost），不放行的照旧不放行；先不问
+晚到的回执      中间层已经办了、回执还在路上，人就开了口：记成没生效的那一句留着底（gone），回执到了，照第几句认准，办成的撤掉没生效那句话（两句的只撤接了的那半句），
+                被拒的、换到别的一件的改成真的原因。只订正旧话：不算办妥，不放行，按下的停照旧
 取消            当场按。不放行、没生效的、错过的，全清
 还没开场的时候  开场以前、重来排着、两轮之间说的，都照次序排着，开场时从头照上面算一遍，停、取消那时不再按中间层；这一轮还没收口的，停、取消照旧当场按；排着退出的，后面的新活不接
 在途 flight     定下了一句命令、还没确认接手，算手上有活，人开口照样按停。定命令和记在途在同一把锁里（都从 _do 出去）
@@ -235,7 +237,7 @@ class Director(Relay):
         self.quiet = self.missed = False                            # 人说了停、取消，还没有新话；这期间有没有该问没问的
         self.wrong = self.last = None                               # 上一次哪里不合格式；最近收下的答复
         self.off = self.bar = False                                 # 取消过；不放行
-        self.due = self.lost = None                                 # 答了、正等生效的那一句：{"say", "kind", "to", "left"}；没生效的：(哪一句, 为什么)
+        self.due = self.lost = self.gone = None                     # 答了、正等生效的那一句：{"say", "kind", "to", "left"}；没生效的：(哪一句, 为什么)；那一句留的底，等晚到的回执
         self.flight = self.doing = None                             # 定下了、还没确认接手的：(第几句, 哪种命令)；最近停下的时候手上那件
         self.unsettled = []                                         # 人说的、还没答过或者还没办妥的原话
         self._count()
@@ -347,13 +349,14 @@ class Director(Relay):
         """取消：人说的、上层说的都一样。从这时到人下一句新话，旧的回报只记下。"""
         self.off = True
         self.bar = self.owed = self.want = self.missed = False
-        self.due = self.lost = None
+        self.due = self.lost = self.gone = None
         self.unsettled.clear()
 
     def _failed(self, why):
         """答了、正等生效的那一句没成。两句只接了一半的，只写没成的那半句。"""
-        if self.due is not None:
-            self.lost, self.due = (COMMA.join(self.due["left"].values()) or self.due["say"], why), None
+        u = self.due
+        if u is not None:
+            self.lost, self.gone, self.due = (COMMA.join(u["left"].values()), why), {**u, "left": dict(u["left"])}, None
 
     def _hold(self, i=None):
         """人的话没答以前不接着做：手上有活就按停。i：为哪一句按的；空 = 每步结清以后补按的。"""
@@ -399,14 +402,14 @@ class Director(Relay):
         if kind == "paused":
             self.doing = ev["text"]
         f, u, no = self.flight, self.due, kind in ("no", "unknown", "whole", "hint", "stale", "locked", "handback", "void")
+        right = lambda x: kind == "resumed" if x["kind"] == "go" else kind == "switched" and ev["info"].get("switched") == x["to"]      # 接着做了、换好了：对得上是这一件才算
         if f is not None and (word == f[0] and (kind == "ok" or no) if f[1] == "instruct" else kind in ("resumed", "switched", "paused", "cancelled") or no and word is None and self._answering):
             self.flight = None
         if u is None:
-            return
+            return self._late(kind, text, word, f, no, right)
         if u["kind"] in ("go", "swap"):
-            if kind in ("resumed", "switched"):                     # 接着做了、换好了：对得上是这一件才算
-                right = kind == "resumed" if u["kind"] == "go" else kind == "switched" and ev["info"].get("switched") == u["to"]
-                self._settled() if right else self._failed(text)
+            if kind in ("resumed", "switched"):
+                self._settled() if right(u) else self._failed(text)
             elif no and word is None and self.doer:
                 self._failed(text)
         elif word in u["left"]:
@@ -416,6 +419,25 @@ class Director(Relay):
                     self._settled()
             elif no:
                 self._failed(text)
+
+    def _late(self, kind, text, word, f, no, right):
+        """晚到的回执：记成没生效以后才到的。照第几句认准是那一句，只订正那句旧话，别的一样不动。f：回执到以前在途的那一句。"""
+        g = self.gone
+        if g is None or self.lost is None:
+            return
+        if g["kind"] in ("go", "swap"):
+            if f is None or f[0] not in g["left"]:
+                return
+            if kind in ("resumed", "switched") and right(g):
+                self.lost = self.gone = None
+            elif kind in ("resumed", "switched") or no and word is None:
+                self.lost, self.gone = (self.lost[0], text), None
+        elif word in g["left"]:
+            if kind in ("ok", "early"):
+                del g["left"][word]
+                self.lost = (COMMA.join(g["left"].values()), self.lost[1]) if g["left"] else None
+            elif no and kind != "void":                             # 作废的是人那一句冲掉的，原因没有变
+                self.lost = self.lost[0], text
 
     def _settled(self):
         self._mark("settled", self.due["ids"])
@@ -561,7 +583,7 @@ class Director(Relay):
         del self.news[:len(q.news)]                                 # 收下了，看过的才算看过
         self.history.append((q.text, r.raw))
         self.want, self.owed, self.wrong, self.last = False, False, None, a
-        self.lost = None                                            # 这次的问话里写过了
+        self.lost = self.gone = None                                # 这次的问话里写过了
         if not a["say"]:                                            # 答过了；停着的旧活还是不放行
             self.unsettled.clear()
         if a["to_person"].strip():
