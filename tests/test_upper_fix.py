@@ -111,6 +111,14 @@ def test_one_lock_leaves_no_gap(k):
     assert r["犯规"] == [] and r["反例看得见"], r["说明"]
 
 
+def test_a_jam_that_was_not_reached_does_not_pass():
+    """印字卡住那一条：哪一处等不到、没有堵满、停以后多走了一步，都不算过。"""
+    good = {"没测成": [], "停以前": 5, "停以后": [], "堵了": 5.1, "堵着走了": 200, "次序": True}
+    assert syn.jam_bad(good) == []
+    for k, v in (("没测成", ["印字没有堵住"]), ("停以前", 4), ("停以后", [80]), ("堵了", 4.9), ("堵着走了", 49), ("次序", False)):
+        assert syn.jam_bad({**good, k: v}), k
+
+
 def test_the_lock_is_shared_before_the_hand_over():
     d = made([look()])
     rig = type("R", (), {"mid": type("M", (), {"_key": object()})()})()

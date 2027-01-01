@@ -703,40 +703,87 @@ def torn(word, wrong=nullcontext, shared=True):
     return [s for s in range(a, a + 20) if moved[s - 1]], box["shared"]
 
 
-def stuck_printer(hold=5.0):
-    """平时用的脚本，真的读字线程、真的主循环；印字卡住 hold 秒，这时候喊停 → (喊停以后手多走了几步, 卡着的时候主循环走了几步)。"""
+def chat_script():
+    """平时用的脚本，当模块载入。"""
     import importlib.util
-    import tempfile
-    import time
     from pathlib import Path
     from cerebel.config import ROOT
     spec = importlib.util.spec_from_file_location("chat_model", Path(ROOT) / "scripts/chat_model.py")
     chat = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(chat)
-    world, jam, when = us_.calm_town(), threading.Event(), {}
+    return chat
+
+
+def stuck_printer(hold=5.0, queued=True, limit=10.0):
+    """平时用的脚本：真的读字线程、真的主循环。“拿起接了”那一句往外印的时候卡住，手已经连着走了几步，这时候喊停，说完了主循环才过下一道可拦边界；
+    卡满 hold 秒再放开，最后退出。先后都用事件定，等不到（超过 limit 秒）就算没测成。queued：不排队、当场印的当反例。
+    → {"没测成": 哪一处等不到, "停以前": 连着走的步数, "停以后": 从那道边界起还在走的步, "堵了": 几秒, "堵着走了": 主循环几步, "次序": 印出来的和排队的一样不一样}。"""
+    import tempfile
+    import time
+    from pathlib import Path
+    from unittest import mock
+    chat, world = chat_script(), us_.calm_town()
     world.init_states = [0]
+    jammed, moving, said, free = (threading.Event() for _ in range(4))      # 印字真的堵住了；手连着走了几步；停说完了；放开
+    put, wrote, went, at, lost = [], [], {}, {}, []
+
+    def wait(e, what, most=limit):
+        if not e.wait(most):
+            lost.append(what)
+        return e.is_set()
 
     def write(text):
-        if jam.is_set() and "t" not in when:
-            when["t"] = time.monotonic()
-            time.sleep(hold)
-            when["end"] = time.monotonic()
+        if "好，拿起碗" in text and not jammed.is_set():
+            at["堵"] = time.monotonic()
+            jammed.set()
+            wait(free, "印字一直没有放开", hold + limit)
+            at["放"] = time.monotonic()
+        wrote.append(text)
+
+    class Loud(chat.Printer):
+        def __call__(self, text):
+            put.append(text)
+            super().__call__(text) if queued else self.write(text)
 
     def typed():
         yield "把碗搁灶上\n"
-        time.sleep(chat.THINK + 0.6)                                # 手已经动起来了
-        jam.set()
-        yield "停\n"
-        time.sleep(hold + 1.0)
+        if wait(jammed, "印字没有堵住") and wait(moving, "手没有连着走起来"):
+            yield "停\n"                                            # 读字那条线把这一句说完，才来要下一句
+            said.set()
+        said.set()
+        wait(free, "没有放开", hold + limit)
         yield "退出\n"
+
+    def joined(rig, up, real=chat.uf.one_lock):
+        real(rig, up)
+        mid, take = rig.mid, type(rig.mid)._boundary.__get__(rig.mid)
+
+        def boundary():
+            n = mid.step + 1
+            if jammed.is_set() and sum(went.values()) >= 5 and not said.is_set() and all(went.get(k) for k in range(n - 5, n)):
+                moving.set()
+                if wait(said, "停没有说完"):
+                    at["步"] = n                                    # 停说完了，才过这一步的可拦边界
+            if jammed.is_set() and not free.is_set() and time.monotonic() - at["堵"] >= hold + 0.1:
+                free.set()
+            take()
+            went[n] = mid.mode == "run" and mid.ex.where()["phase"] in ("act", "reposition", "rest", "lift")
+            if jammed.is_set() and not free.is_set():
+                at["堵着走了"] = at.get("堵着走了", 0) + 1
+        mid._boundary = boundary
     syn.quiet()
-    with tempfile.TemporaryDirectory() as d:
-        out = Path(d)
-        chat.session(world, us_.kit_of(us_.Hands()), chat.Stub(), typed(), out, hz=40, video=False, catch=False, write=write)
-        row, z = json.loads((out / "session.jsonl").read_text().splitlines()[0]), np.load(out / "round1.npz")
-    h = next(x["step"] for x in row["heard"] if x["text"] == "停")
-    moving = [str(m) == "run" and str(p) not in ("none", "wait") for m, p in zip(z["mode"], z["phase"])]
-    return [s for s in range(h + 2, len(moving) + 1) if moving[s - 1]], int(((z["t"] > when["t"]) & (z["t"] < when["end"])).sum())
+    with tempfile.TemporaryDirectory() as d, mock.patch.object(chat, "Printer", Loud), mock.patch.object(chat.uf, "one_lock", joined):
+        chat.session(world, us_.kit_of(us_.Hands()), chat.Stub(), typed(), Path(d), hz=40, video=False, catch=False, write=write, horizon=1500)
+    s = at.get("步")
+    k = 0
+    while s and went.get(s - 1 - k):
+        k += 1
+    return {"没测成": lost + ["停没有落在边界以前"] * (s is None), "停以前": k, "停以后": [n for n, x in went.items() if s and n >= s and x], "堵了": round(at.get("放", 0) - at.get("堵", 0), 2), "堵着走了": at.get("堵着走了", 0), "次序": wrote == put and len(put) > 3}
+
+
+def jam_bad(r, hold=5.0):
+    """第 10 项有哪里不对；没测成也算不对。"""
+    return [(what, str(r[k])) for what, k, no in (("没测成", "没测成", r["没测成"]), ("喊停以前手没有连着在走", "停以前", r["停以前"] < 5), ("喊停以后手又走了", "停以后", r["停以后"]), ("没有堵满", "堵了", r["堵了"] < hold), ("主循环也停住了", "堵着走了", r["堵着走了"] < 50), ("印出来的和排队的不一样", "次序", not r["次序"])) if no]
 
 
 TORN = {"7": "停", "8": "取消", "9": SEND}
@@ -746,8 +793,8 @@ NEWER = ("7", "8", "9", "10")
 def one_new_thread(k):
     """→ {"犯规", "反例看得见", "说明"}。"""
     if k == "10":
-        more, went = stuck_printer()
-        return {"犯规": [("印字卡住", f"喊停以后手又走了 {len(more)} 步")] * bool(more) + [("印字卡住", "主循环也停住了")] * (went < 50), "反例看得见": True, "说明": f"卡住的时候主循环走了 {went} 步"}
+        r = stuck_printer()
+        return {"犯规": jam_bad(r), "反例看得见": bool(jam_bad(stuck_printer(1.0, queued=False, limit=3.0), 1.0)), "说明": f"喊停以前连着走了 {r['停以前']} 步，从停说完以后的头一道边界起走了 {len(r['停以后'])} 步；印字堵了 {r['堵了']} 秒，堵着的时候主循环走了 {r['堵着走了']} 步；印出来的和排队的{'一行不差' if r['次序'] else '不一样'}"}
     (more, one), (loose, two) = torn(TORN[k]), torn(TORN[k], shared=False)
     return {"犯规": [("记下听见以后多走了一步", f"{more}")] * bool(more) + [("没有共一把锁", "")] * (not one), "反例看得见": len(loose) == 1 and not two, "说明": f"共一把锁多走 {len(more)} 步，不共多走 {len(loose)} 步"}
 

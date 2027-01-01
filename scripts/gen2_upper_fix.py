@@ -12,6 +12,7 @@
     小补（登记在同一份专题的最后）：都加 --out runs/gen2_upper_fix_b，不联网
     python scripts/gen2_upper_fix.py --out runs/gen2_upper_fix_b seal before|after      # 照 runs/gen2_upper_fix 的封存清单核
     python scripts/gen2_upper_fix.py --out runs/gen2_upper_fix_b yi → again → same      # 乙、丙；870 + 32 局重放；和 runs/gen2_upper_fix 里的同一局逐位比
+    python scripts/gen2_upper_fix.py --out runs/gen2_upper_fix_b threads                # 只把真线程 10 种重跑一遍
 
 输出在 runs/gen2_upper_fix/（--out 换目录），不覆盖已有的，中断了用同一条命令续跑。都在同一个没有未提交改动的提交上。API key 只由 openai 库从环境变量读，不打印、不记。
 """
@@ -159,6 +160,20 @@ def yi(n_jobs):
     rep = {"passed": ok, "commit": batch.head(), "seconds": round(time.time() - t0), "groups": groups, "broken": [{"job": r["job"], "bad": r["bad"]} for r in R if r["bad"]][:200], "met": {"｜".join(k): v for k, v in sorted(met.items())}, "lacking": lack, "never": sorted(syn.NEVER), "met_by": by, "left_out": left_out, "examples": shown, "struck": {"段": len(D), "撞到": len(D) - len(missed), "撞不到": missed, "尾巴不够": short}, "new_threads": [{"哪一种": r["job"], **{k: r[k] for k in ("犯规", "反例看得见", "说明")}} for r in N], "wrapped": {"段": len(W), "不同": [r["job"] for r in W if not r["same"]]}, "threads": [{"哪一种": r["job"], "犯规": r["bad"]} for r in T], "wrong": wrong}
     batch.write_new({BASE / "yi/report.json": dump(rep)})
     print(f"乙：{len(R):,} 段，犯规 {sum(bool(r['bad']) for r in R)}，没碰上的格 {len(lack)}；丁组撞到 {len(D) - len(missed)}/{len(D)}，撞不到 {missed}，尾巴不够 {len(short)}；真线程 {len(T) + len(N)} 种，犯规 {sum(bool(r['bad']) for r in T) + sum(bool(r['犯规']) for r in N)}；包和不包不同的 {sum(not r['same'] for r in W)}；丙：{len(wrong)} 种，抓住 {sum(x['抓住'] for x in wrong)} → {'过' if ok else '没过，停'}；{rep['seconds']} 秒", flush=True)
+    return ok
+
+
+def threads(n_jobs):
+    """真线程 10 种单独重跑一遍。"""
+    batch.need_clean()
+    from cerebel.evaluation import upper_fix_synth as syn
+    with spawn(n_jobs) as pool:
+        T = list(pool.map(_yi, [("线程", k) for k in syn.THREADS]))
+        N = list(pool.map(_yi, [("新线程", k) for k in syn.NEWER]))
+    ok = not any(r["bad"] for r in T) and all(not r["犯规"] and r["反例看得见"] for r in N) and len(T) + len(N) == 10
+    rep = {"passed": ok, "commit": batch.head(), "threads": [{"哪一种": r["job"], "犯规": r["bad"]} for r in T], "new_threads": [{"哪一种": r["job"], **{k: r[k] for k in ("犯规", "反例看得见", "说明")}} for r in N]}
+    batch.write_new({BASE / "threads/report.json": dump(rep)})
+    print(f"真线程 {len(T) + len(N)} 种，犯规 {sum(bool(r['bad']) for r in T) + sum(bool(r['犯规']) for r in N)} → {'过' if ok else '没过，停'}", *(f"{r['job']}：{r['说明']}" for r in N), sep="\n", flush=True)
     return ok
 
 
@@ -530,7 +545,7 @@ def main():
     ap.add_argument("--out", default=str(BASE))
     ap.add_argument("--jobs", type=int, default=None)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    P = {c: sub.add_parser(c) for c in ("seal", "pace", "yi", "replay", "check", "dry", "probe", "ding", "dee", "report", "till", "worker", "again", "same")}
+    P = {c: sub.add_parser(c) for c in ("seal", "pace", "yi", "replay", "check", "dry", "probe", "ding", "dee", "report", "till", "worker", "again", "same", "threads")}
     P["seal"].add_argument("when", choices=("before", "after"))
     P["worker"].add_argument("part")
     P["worker"].add_argument("i", type=int)
@@ -545,7 +560,7 @@ def main():
         return worker(a.part, a.i, a.n, a.dry)
     if a.cmd == "dry" and BASE.resolve() == Path(fx.OUT).resolve():
         raise SystemExit("走一小遍要写在仓库外：给 --out")
-    do = {"seal": lambda: seal(a.when), "pace": lambda: pace(n), "yi": lambda: yi(n), "replay": lambda: replay(n), "check": lambda: check(n), "dry": lambda: dry_replay(TALKING) and ding(TALKING, True) and dee(True) and report(n, True), "probe": probe, "ding": lambda: ding(a.jobs or TALKING), "dee": dee, "report": lambda: report(n), "till": lambda: bool(told()), "again": lambda: again(n), "same": lambda: compare_same(n)}
+    do = {"seal": lambda: seal(a.when), "pace": lambda: pace(n), "yi": lambda: yi(n), "replay": lambda: replay(n), "check": lambda: check(n), "dry": lambda: dry_replay(TALKING) and ding(TALKING, True) and dee(True) and report(n, True), "probe": probe, "ding": lambda: ding(a.jobs or TALKING), "dee": dee, "report": lambda: report(n), "till": lambda: bool(told()), "again": lambda: again(n), "same": lambda: compare_same(n), "threads": lambda: threads(n)}
     sys.exit(0 if do[a.cmd]() else 1)
 
 
