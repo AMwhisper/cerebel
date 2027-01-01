@@ -32,6 +32,7 @@ cerebel/
 │   ├── perception/          # 快感知的第一小块（V，只量，默认没有入口用）：place.py（换算、有效、什么时候找、手上的数、管道，只用 numpy）、look.py（两个认名字的、SAM 2.1，另起进程）；配套的有 envs/libero/camera.py（拍一张，只读）、evaluation/plate{_design,,_stats,_synth}.py、scripts/gen2_plate.py 和另写的重算 gen2_plate_recount.py（设计见 gen2/plate.md）
 │   │                        #   照眼睛走（W，手真的照着走，默认没有入口用）另加 still.py（脚印、相容、写死的钟）；配套的有 evaluation/see{_design,,_stats,_synth}.py、scripts/gen2_see.py 和另写的重算 gen2_see_recount.py（设计见 gen2/see.md）
 │   │                        #   认整个形状（X，W 的第二版，默认没有入口用）另加 shape.py（拿开局看全的整个形状去对，只用 numpy）、shape_look.py（V 的眼睛各写一个子类）；配套的有 evaluation/shape_{design,run,stats,synth}.py、shape_table.json、scripts/gen2_shape.py 和另写的重算 gen2_shape_recount.py（设计见 gen2/shape.md）
+│   │                        #   碗也靠看（Y，默认没有入口用）另加 pair.py（去掉手自己的点、对、参考点、歪、拿在手里怎么补，只用 numpy）、pair_look.py（一个进程看两样）；配套的有 evaluation/pair_{design,run,stats,synth}.py、pair_table.json（方向）、pair_hand.json（手的外框）、pair_places.json（从示教量的三张表）、scripts/gen2_pair.py 和另写的重算 gen2_pair_recount.py（设计见 gen2/pair.md）
 │   ├── interface/           # 导出 ModalitySpec
 │   │   └── modality.py      # ModalitySpec（含 normalize / min_range / norm_dims）+ 各模态 tokenizer（lowdim / image / set）→ token 序列与 padding mask
 │   ├── policies/

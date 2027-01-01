@@ -91,7 +91,8 @@ def test_nothing_else_uses_it():
     """默认不装：入口、流程、中间层、上层都没有用到。"""
     used = {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if re.search(r"cerebel\.perception|libero\.camera|import camera|evaluation import plate|evaluation\.plate|plate_(?:design|stats|synth)\b|gen2_plate", p.read_text())}
     assert used <= MINE | {"src/cerebel/perception/still.py", "src/cerebel/evaluation/see.py", "src/cerebel/evaluation/see_synth.py", "scripts/gen2_see.py",      # 照眼睛走（W）：眼睛、相机、假画面照 V
-                            "src/cerebel/perception/shape.py", "src/cerebel/perception/shape_look.py", "src/cerebel/evaluation/shape_run.py", "src/cerebel/evaluation/shape_synth.py", "scripts/gen2_shape.py"}      # 认整个形状（X）：同 W
+                            "src/cerebel/perception/shape.py", "src/cerebel/perception/shape_look.py", "src/cerebel/evaluation/shape_run.py", "src/cerebel/evaluation/shape_synth.py", "scripts/gen2_shape.py",      # 认整个形状（X）：同 W
+                            "src/cerebel/perception/pair.py", "src/cerebel/perception/pair_look.py", "src/cerebel/evaluation/pair_run.py", "src/cerebel/evaluation/pair_synth.py", "scripts/gen2_pair.py"}      # 碗也靠看（Y）：同 X
 
 
 def test_the_eye_never_gets_the_truth():
