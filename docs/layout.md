@@ -226,7 +226,7 @@ cerebel/
 │   ├── gen2_entry.py        # 新入口 · 甲：synth / run same → verify same → run top、side → verify main；核对没全过不出表
 │   ├── gen2_entry_recount.py # 新入口 · 甲：另写的一份重算，不导入 cerebel，从原始记录重算报表里的每一个数
 │   ├── chat_entry.py        # 新入口：在终端打字，手在动的时候也能说停、取消；不联网，不调用大模型（用法见 runtime.md）
-│   ├── chat_model.py        # 用平常的话指挥：上层模型听懂了一句句指挥新的中间层，手在动的时候也能说；联网叫模型，每发一次记账；--fake 不联网，--look 看一眼肘（默认关）
+│   ├── chat_model.py        # 平时用的入口，用平常的话指挥：上层模型听懂了一句句指挥新的中间层，手在动的时候也能说；联网叫模型，每发一次记在 runs/interactive/till；看一眼肘默认开着，--no_look 关掉；--fake 不联网（用法见 runtime.md）
 │   ├── gen2_entry_b.py      # 新入口 · 乙：synth / run replay、cut → typed（另开 chat_entry.py 喂字）→ strike（真的给它发 Ctrl+C）→ verify；核对没全过不出表
 │   ├── gen2_entry_b_recount.py # 新入口 · 乙：另写的一份重算，不导入 cerebel
 │   ├── gen2_feel.py         # 继续时把手感还回去（I）：synth / run old、a → alive → run cde、zero → replay → verify；核对没全过不出表
@@ -253,7 +253,7 @@ cerebel/
 │   ├── gen2_elbow_recount.py # T：另写的一份重算，那一眼、每一段移位、岔口表都从状态自己推，不导入 cerebel
 │   ├── gen2_upper.py        # 上层直接指挥（U）：synth / speed / run（一段一段）/ probe / gate 1、2、3 / verify / till；分三关花钱，哪一关没过就停，核对没全过不出表
 │   ├── gen2_upper_recount.py # U：另写的一份重算（逐局的每一项、报表的数、停住的命令、账），不导入 cerebel
-│   ├── gen2_upper_fix.py    # 补停、继续、取消（U 补）：seal / pace / yi / replay / check / dry / probe / ding / dee / report / till；前一步没过不往下
+│   ├── gen2_upper_fix.py    # 补停、继续、取消（U 补）：seal / pace / yi / replay / check / dry / probe / ding / dee / report / till；小补的 again / same / threads，照平时的入口走一遍 entry；前一步没过不往下
 │   ├── calibrate_stall.py   # 在 550 段示教上校准停滞检测（W × D 网格的误报段数）
 │   ├── run_upper.py         # 大模型上层接入：上层看画面、收事件、从技能库里选指令，中间层执行；场景、起点、种子、中间层设置与 run_chain 相同
 │   ├── chat_upper.py        # 交互模式：终端里输入自然语言目标，上层（GPT）指挥中间层执行；场景状态在目标之间保留，实时窗口，/reset /state；记录在 runs/interactive/；调大了 1000 步上限，只用于演示

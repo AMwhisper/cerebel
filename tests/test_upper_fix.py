@@ -444,3 +444,65 @@ def test_live_rounds_are_checked_the_way_the_report_does(tmp_path, kind, start):
     w["follow_who"][steps[0] + 3] = us.RULES.POLICY
     y = one(w)
     assert {r for r, _ in y["bad"]} & {"规矩：问清再动", "规矩：停和取消按得到"} and (kind == "C" or y["row"]["third"] == (False, steps[0] + 4))
+
+
+# ======================================================================
+# 平时用的入口 chat_model.py：看一眼默认开着；账不许落在封存的上面
+# ======================================================================
+@pytest.fixture
+def chat():
+    return syn.chat_script()
+
+
+def test_the_everyday_ledger_never_lands_on_a_sealed_one(chat, tmp_path, monkeypatch):
+    """ROOT 换成别处，照真路径里的名字也认得出来。全用造出来的假账。"""
+    monkeypatch.setattr(chat, "ROOT", tmp_path / "empty")
+    (tmp_path / "empty").mkdir()
+    for name in ("gen2_upper", "gen2_upper_fix"):
+        till = tmp_path / f"main/runs/{name}/till"
+        till.mkdir(parents=True)
+        (till / "till.jsonl").write_bytes(b"sealed\n")
+        (tmp_path / f"to_{name}").symlink_to(till)
+        (tmp_path / f"in_{name}").mkdir()
+        (tmp_path / f"in_{name}/till.jsonl").symlink_to(till / "till.jsonl")
+        for x in (till, till.parent, till / "../till", tmp_path / f"to_{name}", tmp_path / f"in_{name}"):
+            with pytest.raises(SystemExit, match="已经封存"):
+                chat.open_till(str(x), 20)
+        assert (till / "till.jsonl").read_bytes() == b"sealed\n" and [p.name for p in till.iterdir()] == ["till.jsonl"]
+    assert chat.safe_till(tmp_path / "main/runs/gen2_upper_fix_b/till") and chat.safe_till(chat.TILL) == tmp_path / "empty/runs/interactive/till"
+    monkeypatch.undo()
+    for x in ("runs/gen2_upper/till", "runs/gen2_upper_fix/till"):  # 这个工作树里的，只问路径，不写
+        with pytest.raises(SystemExit, match="已经封存"):
+            chat.safe_till(x)
+
+
+def test_the_everyday_limit_can_be_raised_but_other_stops_stay(chat, tmp_path, capsys):
+    t = chat.open_till(tmp_path / "a", 0.06)
+    assert (t.calls, t.usd) == (1500, 60_000) and "账上用了 0 次，约 0.00 美元；累计到 1,500 次或者 0.06 美元就停" in capsys.readouterr().out
+    n = t.book("demo", "demo")
+    t.paid(n, {"in": 5000, "out": 500, "cached": 0, "thought": 0}, "m")
+    assert t.book("demo", "demo") is None and t.told()["stops"] == ["usd"]
+    assert chat.open_till(tmp_path / "a", 0.06).told()["stops"] == ["usd"] and "已经停住了" in capsys.readouterr().out
+    assert chat.open_till(tmp_path / "a", 20).told()["stops"] == [] and "已经停住了" not in capsys.readouterr().out
+    t.stop("auth")
+    assert chat.open_till(tmp_path / "a", 20).told()["stops"] == ["auth"]      # 鉴权、额度、模型名停住的，人查清以后才放开
+
+
+def test_the_look_is_on_unless_told_otherwise(chat, tmp_path, monkeypatch):
+    import types
+    seen = []
+    libero = types.ModuleType("cerebel.envs.libero")
+    libero.LiberoGoalScene = lambda *a, **kw: types.SimpleNamespace(close=lambda: None)
+    monkeypatch.setitem(__import__("sys").modules, "cerebel.envs.libero", libero)
+    from cerebel.evaluation import batch
+    monkeypatch.setattr(batch, "rig", lambda: (None, [{"task_id": k} for k in range(11)], {}))
+    monkeypatch.setattr(chat, "session", lambda *a, look, **kw: seen.append(look))
+    for k, more in enumerate(([], ["--look"], ["--no_look"], ["--look", "--no_look"])):
+        monkeypatch.setattr("sys.argv", ["chat_model.py", "--fake", "--no_show", "--out", str(tmp_path / str(k)), *more])
+        chat.main()
+    assert seen == [True, True, False, False]
+    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    monkeypatch.setattr("sys.argv", ["chat_model.py", "--no_show", "--till", "runs/gen2_upper/till", "--out", str(tmp_path / "no")])
+    with pytest.raises(SystemExit, match="已经封存"):
+        chat.main()
+    assert not (tmp_path / "no").exists()                           # 账不对，什么都没有建

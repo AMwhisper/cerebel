@@ -1,8 +1,9 @@
-"""用平常的话指挥机械臂：上层模型听懂了，一句一句指挥新的中间层去做。手在动的时候也能打字，一开口手先停。要联网叫模型。
+"""平时用的入口：用平常的话指挥机械臂。上层模型听懂了，一句一句指挥新的中间层去做。手在动的时候也能打字，一开口手先停。要联网叫模型，不想联网的用 chat_entry.py。
 
-    python -u scripts/chat_model.py                    # 开实时窗口，录像
+    python -u scripts/chat_model.py                    # 开实时窗口，录像；放完先退开的时候看一眼肘
     python -u scripts/chat_model.py --no_show          # 不开窗口（比如通过 SSH 登录、没有显示器）
-    python -u scripts/chat_model.py --look             # 放完先退开的时候看一眼肘。默认关
+    python -u scripts/chat_model.py --no_look          # 不看那一眼
+    python -u scripts/chat_model.py --usd 30           # 平时这本账累计到多少美元就停，默认 20
     python -u scripts/chat_model.py --fake             # 不联网，用假的上层走一遍，看看这一套通不通
 
 随便说，中文英文都行，比如“把酒收到柜顶，然后碗搁灶上”。整句就是下面这几个词的不经过上层，当场管用：
@@ -11,7 +12,9 @@
 “重来”= 场景复位，起点不变，种子加 1000。Ctrl+D = 说“退出”。Ctrl+C：停、取消按过的等真的停下，最多再走几步，这一轮存好再走；还没回来的问题直接作废；再按一次硬断，这一轮不存。
 连不上、次数用满、锁住了，程序会自己说。能做的只有 12 句，见 docs/gen2/upper_direct.md 第 3.1 节；怎么听话、有什么限制见 docs/runtime.md 和那一份专题。
 
-API key 只由 openai 库从环境变量 OPENAI_API_KEY 读，不打印、不记。每发一次都记在同一本账上（--till），照官方单价估，到了停线就不再发。发出去的只有说的话、中间层回的话和仿真画面。
+API key 只由 openai 库从环境变量 OPENAI_API_KEY 读，不打印、不记。发出去的只有说的话、中间层回的话和仿真画面。一个目标大约叫 3～4 次、5～7 美分。
+每发一次都记在平时这本账上（runs/interactive/till，--till 换一本），照官方单价估；累计到 1,500 次或者 20 美元（--usd）就不再发。封存的账（runs/gen2_upper、runs/gen2_upper_fix 里的）不许写，指到那里就不启动。
+因为鉴权失败、额度用完、模型名变了停住的，查清以后用 python scripts/gen2_upper.py --out runs/interactive till --lift 为什么 放开。
 录像的每一帧都留在内存里，两个相机一分钟约 450 MiB，到这一轮结束才写盘；玩得久就加 --no_video。
 记录：runs/interactive/<时间>_model/：session.jsonl 每轮一行（听到的、回的、上层每次怎么问怎么答、下达的、报的事）；round<n>.npz 逐步的命令和手的位置；videos/ 每轮一段录像；memory/ 口令和卡片。
 """
@@ -27,14 +30,40 @@ from pathlib import Path
 
 import numpy as np
 
+from cerebel.config import ROOT
 from cerebel.evaluation import upper_flow as uf
 from cerebel.evaluation.entry_rig import Steps, drive, quit_first, teach
-from cerebel.evaluation.upper_plan import OUT
 from cerebel.upper.director import AGAIN, QUIT, Director
 
 CJK_FONTS = ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf")
 CAMS = ("agentview", "robot0_eye_in_hand")
 THINK = 1.5                                                         # 假的上层想几秒
+TILL, CALLS, USD = "runs/interactive/till", 1500, 20.0              # 平时用的那本账；累计几次、多少美元就停
+SEALED = ("runs/gen2_upper", "runs/gen2_upper_fix")                 # 已经封存的，里面的账不许写
+
+
+def safe_till(path):
+    """账放在哪。先解析成真路径，落在封存的目录里就不启动；里头的文件是软链接指过去的也算。
+    挡两道：这个工作树里的那两个目录（连它们的软链接），和名字里有连着的 runs/gen2_upper、runs/gen2_upper_fix 的：从别的工作树起的、ROOT 换过的，也认得出来。"""
+    path = Path(ROOT) / path                                        # 给的是绝对路径就用它自己
+    for p in (path, path / "till.jsonl", path / "lock", *(path / f"slot{i:02d}" for i in range(uf.SLOTS))):
+        real = p.resolve()
+        for x in SEALED:
+            home = (Path(ROOT) / x).resolve()
+            if home == real or home in real.parents or Path(x).parts in zip(real.parts, real.parts[1:]):
+                raise SystemExit(f"账指到了 {real}，{x} 已经封存，不许写：换一个 --till")
+    return path
+
+
+def open_till(path, usd):
+    """→ 账。只因为次数、钱到顶停住过，而这次的停线又够用的，放开；别的原因停住的不动。"""
+    till = uf.Till(safe_till(path), calls=CALLS, usd=round(usd * 1e6))
+    x = till.told()
+    if x["stops"] and set(x["stops"]) <= {uf.CALLS_UP, uf.USD_UP} and x["calls"] < till.calls and x["usd"] + x["worst"] <= till.usd:
+        till.lift("停线调高了")
+        x = till.told()
+    print(f"账上用了 {x['calls']} 次，约 {x['usd'] / 1e6:.2f} 美元；累计到 {till.calls:,} 次或者 {usd:g} 美元就停（{till.folder}）" + (f"；已经停住了：{x['stops']}，不会再叫模型" if x["stops"] else ""), flush=True)
+    return till
 
 
 class Printer:
@@ -185,14 +214,16 @@ def main():
     ap.add_argument("--task_id", type=int, default=None)            # 用哪个任务的官方初始状态（布局都相同），默认和打字的入口同一个
     ap.add_argument("--init", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--look", action="store_true")
+    ap.add_argument("--look", action="store_true")                  # 现在默认就看，留着不报错
+    ap.add_argument("--no_look", action="store_true")
     ap.add_argument("--fake", action="store_true")
     ap.add_argument("--hz", type=float, default=20.0)
     ap.add_argument("--horizon", type=int, default=100_000)         # 仿真的步数上限（官方是 1,000 步，走到会报错）
     ap.add_argument("--no_show", action="store_true")
     ap.add_argument("--no_video", action="store_true")
     ap.add_argument("--show_size", type=int, default=384)
-    ap.add_argument("--till", default=f"{OUT}/till")
+    ap.add_argument("--till", default=TILL)
+    ap.add_argument("--usd", type=float, default=USD)
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
     import cerebel
@@ -200,6 +231,7 @@ def main():
         raise SystemExit("导入的 cerebel 不是这个工作树里的：先设 PYTHONPATH=这里的 src")
     if not a.fake and not os.environ.get("OPENAI_API_KEY"):
         raise SystemExit("请先设置环境变量 OPENAI_API_KEY（不要写进代码或提交），或者加 --fake 不联网走一遍")
+    till = None if a.fake else open_till(a.till, a.usd)             # 账不对就不启动，什么都还没有建
     out = Path(a.out or f"runs/interactive/{time.strftime('%Y%m%d_%H%M%S')}_model")
     if (out / "session.jsonl").exists():
         raise SystemExit(f"{out} 里已经有记录，不覆盖")
@@ -207,13 +239,12 @@ def main():
     from cerebel.envs.libero import LiberoGoalScene
     from cerebel.evaluation import batch
     from cerebel.evaluation.pickwait_design import SCENE
-    till = None if a.fake else uf.Till(a.till)
     outlet = Stub() if a.fake else uf.Outlet(till, "demo")
     kit, specs, info = batch.rig()
     scene = LiberoGoalScene(specs[SCENE if a.task_id is None else a.task_id]["task_id"], horizon=a.horizon)
     viewer = Viewer(not a.no_show, a.show_size)
     try:
-        session(scene, kit, outlet, sys.stdin, out, init=a.init, seed=a.seed, look=a.look, hz=a.hz, viewer=viewer, video=not a.no_video, info=info, horizon=a.horizon)
+        session(scene, kit, outlet, sys.stdin, out, init=a.init, seed=a.seed, look=not a.no_look, hz=a.hz, viewer=viewer, video=not a.no_video, info=info, horizon=a.horizon)
     except KeyboardInterrupt:
         print("\n硬断了，这一轮没有存", flush=True)
     viewer.close()

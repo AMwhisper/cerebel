@@ -176,7 +176,26 @@ Command("pause")、Command("unpause")、Command("switch", "盘子")、Command("c
   - 手里是酒瓶这类东西：报"不知道"，不加保护。换活照现在的规矩会先张爪移位，东西可能掉。"不知道"只是报得对，不等于换起来安全。
   - 从别的线程按停，正好碰上 `reset`，或者还没 `reset` 就按，那一下会丢。
 
-### 新入口：打字，手在动的时候也能说停（`scripts/chat_entry.py`）
+### 平时用的入口：用平常的话说（`scripts/chat_model.py`）
+
+```bash
+export OPENAI_API_KEY=...                    # 只从环境变量读，不写进代码、不提交
+python -u scripts/chat_model.py              # 开实时窗口，录像；--no_show 不开窗口，--no_video 不录像，--init 换起点
+python -u scripts/chat_model.py --no_look    # 放完先退开的时候不看那一眼肘；不写就看
+python -u scripts/chat_model.py --usd 30     # 平时这本账累计到多少美元就停，默认 20
+```
+
+要联网，叫上层大模型（2027-01-01 起平时用它，由来、细节、核对见 [gen2/upper_direct.md](gen2/upper_direct.md) 和 [gen2/upper_fix.md](gen2/upper_fix.md)）。不想联网的用下面的 `chat_entry.py`。
+
+- **怎么说**：中文、英文都行，手在动的时候也能说。整句就是这几个词的不经过上层，当场管用：停（停下、停一下、停住、别动、先别动、等一下、等等、stop、wait）、取消、继续、重来、退出。别的话都交给上层：听到的那一刻手先停住，上层想两三秒，再说接着做、换一样，还是取消。
+- **改了主意，还没办妥，就说继续**：它先回“先问清你刚才那句，再动”，问过上层才动，不会照旧主意走。取消以后说继续，回“没有停着的活”。
+- **没拿稳、锁住了**：只能重来，它会说。
+- **花钱**：一个目标大约叫 3～4 次、5～7 美分（U 的 870 局平均 3.3 次、5.2 美分；U 补的 32 局平均 4.1 次、6.6 美分，按用量照官方单价估的，不是账单）。开场印一句账上用了多少、停线多少。
+- **账**：`runs/interactive/till/`，累计到 1,500 次或者 20 美元就不再叫。因为次数、钱到顶停住的，下次把 `--usd` 调高就放开；因为鉴权失败、额度用完、模型名变了停住的，查清以后用 `python scripts/gen2_upper.py --out runs/interactive till --lift 为什么` 放开。封存的账（`runs/gen2_upper`、`runs/gen2_upper_fix` 里的）不许写，`--till` 指到那里，或者软链接指过去，都不启动。
+- **记录**：`runs/interactive/<时间>_model/`，`session.jsonl` 每轮一行，`round<n>.npz` 逐步的命令和手的位置，`videos/` 录像。
+- **限制**：能做的只有 12 句（见 upper_direct.md 第 3.1 节）；整件做完没有，上层只看画面，会看错；停和取消不是急刹车，正在算的那一步拦不住，下一步停。别的照下面 `chat_entry.py` 的限制。
+
+### 不联网的入口：打字，手在动的时候也能说停（`scripts/chat_entry.py`）
 
 ```bash
 python -u scripts/chat_entry.py              # 开实时窗口，录像；--no_show 不开窗口，--no_video 不录像，--init 换起点

@@ -278,17 +278,21 @@ python -u scripts/eval_libero.py --ckpt runs/libero/names_aug_objaug/ep0100.pt  
 ```bash
 python -m cerebel.runtime                # runtime self-check (fake environment + fake policy)
 python -u scripts/run_chain.py --ckpt runs/libero/names_aug_objaug/ep0100.pt --chain C3 --reposition   # scripted high level issues two instructions in turn
-python -u scripts/chat_entry.py          # type commands while the arm is moving, including stop; offline, no LLM (--no_show: no window)
+python -u scripts/chat_entry.py          # type fixed phrases while the arm is moving, including stop; offline, no LLM (--no_show: no window)
 
 export OPENAI_API_KEY=...
+python -u scripts/chat_model.py          # everyday entry: say what you want in plain words, also while the arm is moving; calls the LLM (--no_show: no window)
 python -m cerebel.upper                  # high-level self-check (offline)
 python -u scripts/run_upper.py --ckpt runs/libero/names_aug_objaug/ep0100.pt --chain C3 --reposition --episodes 5
-python -u scripts/chat_upper.py          # interactive mode: type goals in the terminal; the high level picks skills and drives the arm (--no_show: no window)
+python -u scripts/chat_upper.py          # the older interactive mode: type a goal, wait until it is done (--no_show: no window)
 ```
 
 `--reposition` moves the arm to the next skill's start region before switching skills. In interactive mode the scene keeps its state between goals; commands are `/reset [n]`, `/state`, `/help`, `/quit`. It raises LIBERO's step limit and is for demos only.
 
-`chat_entry.py` runs offline and calls no language model. You can type while the arm is moving to stop, cancel, resume or change the destination.
+`chat_model.py` is the entry for everyday use. Type in Chinese or English at any time. The arm stops as soon as you speak, the model works out what you meant and then gives the arm one short command at a time. These exact words act at once, without the model: 停, stop, wait, 取消 (cancel), 继续 (continue), 重来 (start over), 退出 (quit). Anything else, "cancel" in English included, goes through the model.
+It needs the network and `OPENAI_API_KEY`. One goal takes about 3 to 4 model calls, about 5 to 7 US cents. Calls are counted in `runs/interactive/till`; once the total reaches 1,500 calls or 20 dollars it stops calling (`--usd` changes the dollar limit).
+
+To stay offline, use `chat_entry.py`, which calls no language model. You can type while the arm is moving to stop, cancel, resume or change the destination.
 After picking up the bowl it holds still and asks where to put it. It understands a fixed set of Chinese phrases; the [runtime notes](docs/runtime.md) (in Chinese) list them along with the limits.
 
 ## Observation and actions

@@ -13,6 +13,7 @@
     python scripts/gen2_upper_fix.py --out runs/gen2_upper_fix_b seal before|after      # 照 runs/gen2_upper_fix 的封存清单核
     python scripts/gen2_upper_fix.py --out runs/gen2_upper_fix_b yi → again → same      # 乙、丙；870 + 32 局重放；和 runs/gen2_upper_fix 里的同一局逐位比
     python scripts/gen2_upper_fix.py --out runs/gen2_upper_fix_b threads                # 只把真线程 10 种重跑一遍
+    python scripts/gen2_upper_fix.py --out 哪里 entry                                    # 照平时的入口 chat_model.py 走两遍（看一眼开着、--no_look），不联网
 
 输出在 runs/gen2_upper_fix/（--out 换目录），不覆盖已有的，中断了用同一条命令续跑。都在同一个没有未提交改动的提交上。API key 只由 openai 库从环境变量读，不打印、不记。
 """
@@ -174,6 +175,196 @@ def threads(n_jobs):
     rep = {"passed": ok, "commit": batch.head(), "threads": [{"哪一种": r["job"], "犯规": r["bad"]} for r in T], "new_threads": [{"哪一种": r["job"], **{k: r[k] for k in ("犯规", "反例看得见", "说明")}} for r in N]}
     batch.write_new({BASE / "threads/report.json": dump(rep)})
     print(f"真线程 {len(T) + len(N)} 种，犯规 {sum(bool(r['bad']) for r in T) + sum(bool(r['犯规']) for r in N)} → {'过' if ok else '没过，停'}", *(f"{r['job']}：{r['说明']}" for r in N), sep="\n", flush=True)
+    return ok
+
+
+# ======================================================================
+# 照平时的入口走一遍：真的读字线程、Phone、主循环、存档、真场景；只把出口换成照写好的答复回的。不联网
+# ======================================================================
+GOAL, TURN, MORE = "把碗放到炉子上。", "不对，放盘子。", "再打开炉子。"
+WALK = ["--no_show", "--task_id", "8"]
+START = 6                                                           # 从哪个起点；种子照 U 补 A 那一种：541000 + 起点
+
+
+class Wired:
+    """假出口：照问话答，想 1 秒；被问到“再打开炉子”的那一次，等人说完取消才答，好让旧答晚到。"""
+
+    def __init__(self, *a, **kw):
+        import threading
+        self.asked, self.late, self.cancelled, self.turned = [], threading.Event(), threading.Event(), False
+
+    def ask(self, system, history, text, images, schema, tag):
+        from cerebel.evaluation.upper_flow import Answer
+        can = schema["properties"]["say"]["enum"]
+        self.asked.append(text)
+        self.turned = self.turned or TURN in text
+        where = "盘子" if self.turned else "炉子"
+        time.sleep(1.0)
+        if f"The person said: {MORE}" in text.split("\n"):
+            self.late.set()
+            self.cancelled.wait(20)
+            want = "打开炉子"
+        elif "手退开了" in text:
+            want = ""
+        else:
+            want = next((x for x in (f"换成放到{where}", f"放到{where}", f"拿起碗，放到{where}", "取消") if x in can), "")
+        a = {"say": want, "state": "working" if want else "done", "asks": "nothing", "to_person": "好" if want else "碗在盘子里了"}
+        return Answer(json.dumps(a, ensure_ascii=False), None, 1.0, 0.0, ())
+
+
+def walk(look, start=None):
+    """走一遍 → 不对的地方，和证据。"""
+    import importlib.util
+    import socket
+    import threading
+    from unittest import mock
+
+    from cerebel.evaluation.upper_fix_rules import Story
+    spec = importlib.util.spec_from_file_location("chat_model", Path(ROOT) / "scripts/chat_model.py")
+    chat = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(chat)
+    out = BASE / "entry" / ("look" if look else "no_look")
+    if out.exists():
+        raise SystemExit(f"{out} 已经有了，不覆盖")
+    box, went, doing, lost, landed, net = {}, {}, {}, [], [], []
+    desk = Wired()
+    told = lambda head: any(t["text"].startswith(head) for t in box["up"].told)
+    run = lambda n, k, what: all(went.get(i) and doing.get(i) == what for i in range(n - k, n))
+    stove, plate = us.WHOLE["放到炉子"], us.WHOLE["放到盘子"]
+    spoke = lambda text: next((h["step"] for h in box["up"].heard if h["who"] == "人" and h["text"] == text), None)
+    cues = [(TURN, "拿稳了正往炉子走，已经连着走了 15 步", lambda n, x: x.hand == "caught" and run(n, 15, stove)),
+            ("停", "换好了，正往盘子走，已经连着走了 5 步", lambda n, x: told("换成“放到盘子”了") and run(n, 5, plate)),
+            ("继续", "停着，停满 25 步", lambda n, x: x.mode == "paused" and x.held >= 25 and not x.pending),
+            (MORE, "放好、退开了，上层说完做完了，手上没有活", lambda n, x: box["up"].last is not None and box["up"].last["state"] == "done" and x.phase == "none" and box["up"].out_q is None),
+            ("取消", "上层正在想刚才那一句，答复还没到", lambda n, x: desk.late.is_set() and box["up"].out_q is not None),
+            ("退出", "取消以后又走了 60 步", lambda n, x: n > spoke("取消") + 60)]
+    go, done = [threading.Event() for _ in cues], [threading.Event() for _ in cues]
+
+    def typed():
+        yield GOAL + "\n"
+        for k, (text, _, _) in enumerate(cues):
+            if not go[k].wait(240):
+                lost.append(f"等不到说“{text}”的时候")
+                break
+            yield text + "\n"                                       # 读字那条线说完这一句，才来要下一句
+            done[k].set()
+            if text == "取消":
+                desk.cancelled.set()
+        for e in done:
+            e.set()
+        desk.cancelled.set()
+        if lost:
+            yield "退出\n"
+
+    def joined(rig, up, real=chat.uf.one_lock):
+        real(rig, up)
+        mid, take = rig.mid, type(rig.mid)._boundary.__get__(rig.mid)
+        box.update(up=up, rig=rig)
+
+        def boundary():
+            n, x = mid.step + 1, up.look()
+            k = len(landed)
+            if k < len(cues) and not lost and cues[k][2](n, x):     # 到了要说的那一刻：等这一句说完，才过这一步的可拦边界
+                go[k].set()
+                if not done[k].wait(10):
+                    lost.append(f"“{cues[k][0]}”没有说完")
+                landed.append({"说": cues[k][0], "要落在": cues[k][1], "第几步以前": n, "手": x.hand, "在做": mid.ex.where()["doing"], "样子": [x.mode, x.phase, x.held], "上层在想": up.out_q is not None})
+            with up._key:
+                up._mark("edge", n)
+                take()
+            went[n] = mid.mode == "run" and mid.ex.where()["phase"] in ("act", "reposition", "rest", "lift")
+            doing[n] = mid.ex.where()["doing"]
+        mid._boundary = boundary
+
+    def shut(self, where, *a, real=socket.socket.connect):
+        if isinstance(where, tuple):                                # 只许连本机自己的
+            net.append(str(where[0]))
+            raise OSError("这一遍不许联网")
+        return real(self, where, *a)
+    start = START if start is None else start
+    argv = ["chat_model.py", *WALK, "--init", str(start), "--seed", str(541000 + start), "--out", str(out), *(["--no_look"] if not look else [])]
+    with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stdin", typed()), mock.patch.dict(os.environ, {"OPENAI_API_KEY": "不联网，用不到"}), mock.patch.object(chat.uf, "Outlet", lambda *a, **kw: desk), mock.patch.object(chat.uf, "one_lock", joined), mock.patch.object(socket.socket, "connect", shut):
+        chat.main()
+    bad = [("没测成", x) for x in lost]
+    say = lambda ok, what: None if ok else bad.append(("不对", what))
+    rows = [json.loads(x) for x in (out / "session.jsonl").read_text().splitlines()]
+    r, up = rows[-1], box["up"]
+    z = dict(np.load(out / "round1.npz"))
+    at = {c[0]: spoke(c[0]) for c in cues}
+    say([x["说"] for x in landed] == [c[0] for c in cues] and all(at[x["说"]] == x["第几步以前"] - 1 for x in landed), "有的话没有落在要落的那一刻")
+    if not lost:
+        swapped = next(t["step"] for t in up.told if t["text"].startswith("换成“放到盘子”了"))
+        moved = lambda a, b: [n for n in range(a + 1, b + 1) if went.get(n)]
+        say(not moved(at[TURN], swapped - 1), "改口以后、换好以前，手动了")
+        say(not any(s > at[TURN] and x == stove for s, x in r["issued"]) and not any(e["kind"] == "unpaused" and not (e["info"] or {}).get("switched") and e["instruction"] == stove for e in r["events"]), "改口以后照旧主意走了")
+        say(not moved(at["停"], at["继续"]), "停以后、继续以前，手动了")
+        say(any(t["text"] == "接着做：放到盘子" for t in up.told), "继续以后没有接着往盘子放")
+        say(not moved(at["取消"], max(went)), "取消以后手又动了")
+        say(not any(s > at[MORE] for s, _ in r["issued"]) and not any(h["who"] == "上层" and h["i"] > next(v["i"] for v in up.heard if v["text"] == "取消") for h in up.heard), "取消以后又下令了")
+        say(any(a["fate"] == "dropped" and MORE in a["text"] for a in up.asks), "取消以后才到的旧答没有作废")
+        rules, _ = Story(up.heard, up.told, up.asks, up.voiced, up.order, up.trace, {1: [went.get(n, False) for n in range(1, r["steps"] + 1)]}, {1: [str(h) == "caught" for h in z["hand"]]}).check(60)
+        bad += [(f"规矩：{a}", b) for a, b in rules]
+    say(len(rows) == 1 and r["finish"] == "退出", "没有照“退出”走完")
+    say(all(len(v) == r["steps"] for v in z.values()) and r["steps"] > 0, "逐步的记录不齐")
+    say((out / "videos/round1.mp4").exists() and (out / "videos/round1.mp4").stat().st_size > 10_000, "录像没有存下来")
+    say(len(r["heard"]) == len(up.heard) and len(r["told"]) == len(up.told) and len(r["asks"]) == len(up.asks), "这一轮听到的、回的、问的没有存全")
+    say(r["fit"]["got"] == (fx_look := "look" if look else "now") and (not look or r["fit"]["want"] == "look"), f"看一眼应当是 {fx_look}，实际是 {r['fit']}")
+    say(not net, f"想要联网：{net}")
+    return bad, {"argv": argv[1:], "落在哪": landed, "fit": r["fit"], "步": r["steps"], "问": [[a["step"], a["at"], a["fate"], a["why"]] for a in up.asks], "下达": r["issued"], "存下的": {str(p.relative_to(out)): p.stat().st_size for p in sorted(out.rglob("*")) if p.is_file()}, "想联网": net}
+
+
+def ledgers():
+    """封存的两本账，和封存目录里每个文件的字节。"""
+    return {p: digest(Path(ROOT) / p) for p in (f"{x}/till/till.jsonl" for x in (fx.OLD, fx.OUT))}
+
+
+def refused():
+    """往封存的账上写，挡不挡得住 → [(怎么指, 挡住没有)]。真的封存账只问 safe_till，它只认路径、不写东西；整个启动一遍的，用造出来的假账。"""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("chat_model", Path(ROOT) / "scripts/chat_model.py")
+    chat = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(chat)
+    out = []
+
+    def asks(x):
+        try:
+            chat.safe_till(x)
+        except SystemExit as e:
+            return "已经封存" in str(e)
+        return False
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / "dir").symlink_to((Path(ROOT) / fx.OLD / "till").resolve())
+        (d / "file").mkdir()
+        (d / "file/till.jsonl").symlink_to((Path(ROOT) / fx.OUT / "till/till.jsonl").resolve())
+        for what, x in (("真的 U 的账", f"{fx.OLD}/till"), ("真的 U 补的账", f"{fx.OUT}/till"), ("真的，绝对路径绕一圈", str((Path(ROOT) / fx.OLD).resolve() / "main/../till/../till")), ("真的，目录是软链接", d / "dir"), ("真的，里头的文件是软链接", d / "file")):
+            out.append([what, asks(x)])
+        out.append(["默认的那本不挡", not asks(chat.TILL) and not asks("runs/gen2_upper_fix_b/till")])
+        fake = d / "else/runs/gen2_upper/till"
+        fake.mkdir(parents=True)
+        (fake / "till.jsonl").write_text("一本假账\n")
+        (d / "link").symlink_to(fake)
+        for what, x in (("假账，整个启动一遍，直接给", fake), ("假账，整个启动一遍，给软链接", d / "link")):
+            p = subprocess.run([sys.executable, "scripts/chat_model.py", "--no_show", "--till", str(x), "--out", str(d / "out")], cwd=ROOT, capture_output=True, text=True, env={**os.environ, "OPENAI_API_KEY": "不联网，用不到"})
+            out.append([what, p.returncode != 0 and "已经封存" in p.stderr and not (d / "out").exists() and sorted(q.name for q in fake.iterdir()) == ["till.jsonl"] and (fake / "till.jsonl").read_text() == "一本假账\n"])
+    return out
+
+
+def entry(which=None):
+    """两档各走一遍，各在一个新进程里；再试往封存的账上写。"""
+    if which:
+        bad, proof = walk(which == "look")
+        (BASE / f"entry/{which}.json").write_text(dump({"bad": bad, **proof}))
+        print(f"{which}：不对的 {len(bad)} {bad[:4]}", flush=True)
+        return not bad
+    before = ledgers()
+    (BASE / "entry").mkdir(parents=True, exist_ok=True)
+    codes = [subprocess.run([sys.executable, "-u", __file__, "--out", str(BASE), "entry", "--which", w], env={k: v for k, v in os.environ.items() if k != "OPENAI_API_KEY"}).returncode for w in ("look", "no_look")]
+    shut, after = refused(), ledgers()
+    ok = codes == [0, 0] and all(x for _, x in shut) and before == after
+    rep = {"passed": ok, "commit": batch.head(), "dirty": bool(batch.git("status", "--porcelain", "--untracked-files=no")), "codes": codes, "refused": shut, "ledgers": {"走以前": before, "走以后": after}}
+    (BASE / "entry/report.json").write_text(dump(rep))
+    print(f"照平时的入口走两遍：退出码 {codes}；往封存的账上写，挡住 {sum(x for _, x in shut)}/{len(shut)}；两本封存的账{'一个字节没变' if before == after else '变了'} → {'过' if ok else '没过，停'}", flush=True)
     return ok
 
 
@@ -545,7 +736,8 @@ def main():
     ap.add_argument("--out", default=str(BASE))
     ap.add_argument("--jobs", type=int, default=None)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    P = {c: sub.add_parser(c) for c in ("seal", "pace", "yi", "replay", "check", "dry", "probe", "ding", "dee", "report", "till", "worker", "again", "same", "threads")}
+    P = {c: sub.add_parser(c) for c in ("seal", "pace", "yi", "replay", "check", "dry", "probe", "ding", "dee", "report", "till", "worker", "again", "same", "threads", "entry")}
+    P["entry"].add_argument("--which", choices=("look", "no_look"))
     P["seal"].add_argument("when", choices=("before", "after"))
     P["worker"].add_argument("part")
     P["worker"].add_argument("i", type=int)
@@ -560,7 +752,7 @@ def main():
         return worker(a.part, a.i, a.n, a.dry)
     if a.cmd == "dry" and BASE.resolve() == Path(fx.OUT).resolve():
         raise SystemExit("走一小遍要写在仓库外：给 --out")
-    do = {"seal": lambda: seal(a.when), "pace": lambda: pace(n), "yi": lambda: yi(n), "replay": lambda: replay(n), "check": lambda: check(n), "dry": lambda: dry_replay(TALKING) and ding(TALKING, True) and dee(True) and report(n, True), "probe": probe, "ding": lambda: ding(a.jobs or TALKING), "dee": dee, "report": lambda: report(n), "till": lambda: bool(told()), "again": lambda: again(n), "same": lambda: compare_same(n), "threads": lambda: threads(n)}
+    do = {"seal": lambda: seal(a.when), "pace": lambda: pace(n), "yi": lambda: yi(n), "replay": lambda: replay(n), "check": lambda: check(n), "dry": lambda: dry_replay(TALKING) and ding(TALKING, True) and dee(True) and report(n, True), "probe": probe, "ding": lambda: ding(a.jobs or TALKING), "dee": dee, "report": lambda: report(n), "till": lambda: bool(told()), "again": lambda: again(n), "same": lambda: compare_same(n), "threads": lambda: threads(n), "entry": lambda: entry(a.which)}
     sys.exit(0 if do[a.cmd]() else 1)
 
 

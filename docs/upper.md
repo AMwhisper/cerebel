@@ -1,5 +1,7 @@
 # 上层规划、交互模式、任务完成裁决
 
+**平时用 `scripts/chat_model.py`（2027-01-01 起）**：用平常的话说，手在动的时候也能改口、喊停。要联网，要 `OPENAI_API_KEY`，一个目标大约 3～4 次、5～7 美分。用法、账、限制见[运行时](runtime.md)里“平时用的入口”。不想联网的用 `chat_entry.py`。本页下面写的 `run_upper.py`、`chat_upper.py` 是老的两个，留着，没有改。
+
 ## 上层（大模型）（`cerebel.upper`、`scripts/run_upper.py`）
 
 **设计决定：上层是任务完成的最终裁判（完成标准 B，2026-12-16 定）**
@@ -60,7 +62,7 @@ python -u scripts/chat_upper.py                                      # 交互模
   - 重新下达本回合已报过 done 的技能。
   在已有结果上核对：种子 100 的 C3 为 38 / 11 / 1，推翻 11 次（v2 全部明说）；种子 0 的 C2 ep 48 记为"重新下达已报过 done 的技能"。
 
-**交互模式**（`scripts/chat_upper.py`）：在终端里输入自然语言目标，上层（GPT）选择技能、指挥中间层在 LIBERO-Goal 里执行。只用于演示，不做真值评估。
+**老的交互模式**（`scripts/chat_upper.py`）：在终端里输入自然语言目标，上层（GPT）选择技能、指挥中间层在 LIBERO-Goal 里执行。只用于演示，不做真值评估。
 
 ```bash
 python -u scripts/chat_upper.py                         # 默认中间层（A′ + 物体增强）、gpt-6.3-astra、提示词 v2、实时窗口
