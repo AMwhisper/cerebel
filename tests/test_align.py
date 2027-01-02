@@ -73,7 +73,8 @@ def test_the_class_gets_no_displacement_and_is_used_nowhere_else():
             "src/cerebel/evaluation/plate.py",      # 看图认盘子（V）：当场拍要照当年的清单真跑
             "src/cerebel/evaluation/see.py", "src/cerebel/evaluation/see_design.py", "src/cerebel/evaluation/see_synth.py",      # 照眼睛走（W）：种子、起点、老地方照 J
             "src/cerebel/evaluation/shape_design.py", "src/cerebel/evaluation/shape_run.py",      # 认整个形状（X）：同 W
-            "src/cerebel/evaluation/upper_run.py", "src/cerebel/evaluation/upper_stats.py"}      # 上层直接指挥（U）：甲照 T 的摆法；起点的个数
+            "src/cerebel/evaluation/upper_run.py", "src/cerebel/evaluation/upper_stats.py",      # 上层直接指挥（U）：甲照 T 的摆法；起点的个数
+            "src/cerebel/evaluation/pair_design.py", "src/cerebel/evaluation/pair_run.py"}      # 碗也靠看（Y）：同 X
     assert {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if "evaluation.align" in (t := p.read_text()) or "import align" in t} <= mine
 
 

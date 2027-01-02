@@ -87,7 +87,8 @@ def test_the_old_classes_are_not_touched():
 
 def test_nothing_else_uses_it():
     used = {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if re.search(r"perception\.still|perception import still|evaluation import see\b|evaluation\.see\b|see_(?:design|stats|synth)\b|gen2_see", p.read_text())}
-    assert used <= MINE | {"src/cerebel/evaluation/shape_design.py", "src/cerebel/evaluation/shape_run.py", "src/cerebel/evaluation/shape_stats.py", "src/cerebel/evaluation/shape_synth.py", "scripts/gen2_shape.py"}      # 认整个形状（X）：第二版，别的照用
+    assert used <= MINE | {"src/cerebel/evaluation/shape_design.py", "src/cerebel/evaluation/shape_run.py", "src/cerebel/evaluation/shape_stats.py", "src/cerebel/evaluation/shape_synth.py", "scripts/gen2_shape.py",      # 认整个形状（X）：第二版，别的照用
+                            "src/cerebel/evaluation/pair_design.py", "src/cerebel/evaluation/pair_run.py", "src/cerebel/evaluation/pair_stats.py", "src/cerebel/evaluation/pair_synth.py", "scripts/gen2_pair.py", "scripts/gen2_pair2.py"}      # 碗也靠看（Y）、第二版（Y2）：规则乙、裁判、换状态、存法照用
 
 
 def test_the_judge_stays_outside():

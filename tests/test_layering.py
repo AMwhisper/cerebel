@@ -50,6 +50,8 @@
   cerebel.evaluation.see_design / see_stats  照眼睛走（W）：同 plate_design / plate_stats；see / see_synth  同 handoff
   cerebel.perception.shape / shape_look  认整个形状（X）：同 place / look
   cerebel.evaluation.shape_design / shape_stats  认整个形状（X）：同 see_design / see_stats；shape_run / shape_synth  同 handoff
+  cerebel.perception.pair / pair_look  碗也靠看（Y）：同 shape / shape_look；cerebel.evaluation.pair_design / pair_stats  同 shape_design / shape_stats；pair_run / pair_synth  同 handoff
+  cerebel.evaluation.pair2_own  碗也靠看第二版（Y2）：只用标准库；pair2_design / pair2_stats  同 pair_design / pair_stats；pair2_run / pair2_synth  同 pair_run
   cerebel.envs.libero.camera  固定相机拍一张（V）：导入时不载入 LIBERO、MuJoCo，用到才载入
   cerebel.evaluation.plate_design / plate_stats  看图认盘子（V）：同 again_design / again_stats；plate / plate_synth  同 handoff
   cerebel.evaluation.rejoin_design / rejoin_stats  接回去（M）：只用 numpy 与标准库，离线核对不载入中间层（另拼五样的那个函数要用 torch，叫到才载入）；rejoin / rejoin_synth  同 handoff
@@ -220,6 +222,8 @@ RULES = {
     "cerebel.perception.place": ENV_AND_DATA + ("torch", "transformers", "scipy", "cerebel.runtime", "cerebel.upper", "cerebel.evaluation"),
     "cerebel.perception.still": ENV_AND_DATA + ("torch", "transformers", "scipy", "cerebel.runtime", "cerebel.upper", "cerebel.evaluation"),
     "cerebel.perception.shape": ENV_AND_DATA + ("torch", "transformers", "scipy", "cerebel.runtime", "cerebel.upper", "cerebel.evaluation"),
+    "cerebel.perception.pair": ENV_AND_DATA + ("torch", "transformers", "scipy", "cerebel.runtime", "cerebel.upper", "cerebel.evaluation"),
+    "cerebel.perception.pair_look": ENV_AND_DATA + ("torch", "transformers", "cerebel.runtime", "cerebel.upper", "cerebel.evaluation"),
     "cerebel.perception.shape_look": ENV_AND_DATA + ("torch", "transformers", "cerebel.runtime", "cerebel.upper", "cerebel.evaluation"),      # 导入时还不载入，跑起来才用
     "cerebel.perception.look": ENV_AND_DATA + ("cerebel.runtime", "cerebel.upper", "cerebel.evaluation"),      # 看图的：可以用 torch、transformers
     "cerebel.envs.libero.camera": SIM + ("torch", "scipy", "h5py", "rclpy", "cerebel.data", "cerebel.runtime", "cerebel.upper", "cerebel.evaluation"),
@@ -232,6 +236,15 @@ RULES = {
     "cerebel.evaluation.see_synth": SIM + ("h5py", "rclpy", "cerebel.data", "transformers"),
     "cerebel.evaluation.shape_design": ENV_AND_DATA + ("torch", "scipy", "numpy", "cerebel.runtime", "cerebel.upper"),
     "cerebel.evaluation.shape_stats": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper", "cerebel.perception"),      # 看不到眼睛和接线
+    "cerebel.evaluation.pair_design": ENV_AND_DATA + ("torch", "scipy", "numpy", "cerebel.runtime", "cerebel.upper"),
+    "cerebel.evaluation.pair_stats": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper", "cerebel.perception"),
+    "cerebel.evaluation.pair_run": SIM + ("h5py", "rclpy", "cerebel.data", "transformers"),
+    "cerebel.evaluation.pair_synth": SIM + ("h5py", "rclpy", "cerebel.data", "transformers"),
+    "cerebel.evaluation.pair2_own": ENV_AND_DATA + ("torch", "scipy", "numpy", "cerebel.runtime", "cerebel.upper", "cerebel.perception"),
+    "cerebel.evaluation.pair2_design": ENV_AND_DATA + ("torch", "scipy", "numpy", "cerebel.runtime", "cerebel.upper"),
+    "cerebel.evaluation.pair2_stats": ENV_AND_DATA + ("torch", "scipy", "cerebel.runtime", "cerebel.upper", "cerebel.perception"),
+    "cerebel.evaluation.pair2_run": SIM + ("h5py", "rclpy", "cerebel.data", "transformers"),
+    "cerebel.evaluation.pair2_synth": SIM + ("h5py", "rclpy", "cerebel.data", "transformers"),
     "cerebel.evaluation.shape_run": SIM + ("h5py", "rclpy", "cerebel.data", "transformers"),
     "cerebel.evaluation.shape_synth": SIM + ("h5py", "rclpy", "cerebel.data", "transformers"),
     "cerebel.evaluation.plate_synth": SIM + ("h5py", "rclpy", "cerebel.data", "transformers"),

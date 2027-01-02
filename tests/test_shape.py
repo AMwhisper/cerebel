@@ -144,7 +144,7 @@ def test_old_pictures_are_let_go():
 
 def test_nothing_else_uses_it():
     used = {str(p.relative_to(ROOT)) for d in ("src", "scripts") for p in (ROOT / d).rglob("*.py") if re.search(r"perception\.shape|perception import .*\bshape|evaluation import shape_|evaluation\.shape_|gen2_shape", p.read_text())}
-    assert used <= MINE
+    assert used <= MINE | {"src/cerebel/perception/pair.py", "src/cerebel/perception/pair_look.py", "src/cerebel/evaluation/pair_design.py", "src/cerebel/evaluation/pair_stats.py", "src/cerebel/evaluation/pair_synth.py", "scripts/gen2_pair.py"}      # 碗也靠看（Y）：对形状、放掉旧图、老编号、假世界照用
 
 
 def test_the_checking_side_is_written_separately():
