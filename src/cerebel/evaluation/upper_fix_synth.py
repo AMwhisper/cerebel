@@ -2,18 +2,31 @@
 
 真的 director、relay、中间层、装配；场景、策略、上层模型是假的（upper_synth 的平静世界）。查的那份在 upper_fix_rules.py，只看记录。
     rows = run(job)          # job = (哪一组, 第几段)；→ 犯规、放过几步、真碰上了什么
+最后一节查平时用的那本账（换入口的更正）：races 两个真进程抢锁，limits 到顶以后怎么调，lifts 放开，copied 说明里的命令照抄跑。都用假账
 """
+import io
 import itertools
 import json
+import os
+import re
+import shlex
+import subprocess
+import sys
 import threading
+import time
 from collections import Counter
-from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from dataclasses import replace
 from functools import cache
+from multiprocessing import get_context
+from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
 from cerebel.evaluation import inflow_synth as syn
+from cerebel.evaluation import upper_flow as uf
 from cerebel.evaluation import upper_run as ur
 from cerebel.evaluation import upper_synth as us_
 from cerebel.evaluation.upper_fix_rules import Story
@@ -706,9 +719,7 @@ def torn(word, wrong=nullcontext, shared=True):
 def chat_script():
     """平时用的脚本，当模块载入。"""
     import importlib.util
-    from pathlib import Path
-    from cerebel.config import ROOT
-    spec = importlib.util.spec_from_file_location("chat_model", Path(ROOT) / "scripts/chat_model.py")
+    spec = importlib.util.spec_from_file_location("chat_model", HERE / "scripts/chat_model.py")
     chat = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(chat)
     return chat
@@ -898,6 +909,315 @@ def mutant(name):
     except Exception as e:                                          # 跑到报错的不算抓住
         got = {f"报错 {type(e).__name__} {str(e)[:60]}"}
     return name, sorted({r for r, _ in clean}), sorted(got), by
+
+
+# ======================================================================
+# 平时用的账：抢锁、到顶、--lift、说明里的命令。全用造出来的假账，不联网
+# ======================================================================
+USED = {"in": 5000, "out": 500, "cached": 0, "thought": 0}          # 一次 6 美分：5000 × 8 + 500 × 40 = 60,000
+HERE = Path(__file__).resolve().parents[3]                          # 这个工作树；ROOT 可能被环境变量换过
+NEEDS_A_PERSON = (uf.AUTH, uf.QUOTA, uf.MODEL_CHANGED)
+OLD_WAY, FIRST_IN, QUEUED, HAND_FIRST, HAND_QUEUED = "旧写法", "乙先写，甲再判断", "甲持锁，乙排队", "人放：乙先写，甲再判断", "人放：甲持锁，乙排队"
+RACES = [(way, why) for way in (OLD_WAY, FIRST_IN, QUEUED, HAND_FIRST, HAND_QUEUED) for why in NEEDS_A_PERSON]
+RENAMED = "名字要是真的换了，放开只够再叫一次；要接着用，就用 --till 另开一本账，次数和钱从零算"      # 放开“模型名变了”的时候当场要说的
+other = lambda why: uf.QUOTA if why == uf.AUTH else uf.AUTH         # 人放的那几种，本来停在哪一条
+
+
+def ledger(folder, n=3, calls=1500, usd=200_000, last=USED, stops=()):
+    """造一本假账：发过 n 次，照这两条停线再占一次号（不够就停住），再添几条停因。last：最后一次的用量，占不到号以后才记。"""
+    t = uf.Till(folder, calls=calls, usd=usd)
+    got = [t.book("demo", "demo") for _ in range(n)]
+    for no in got[:-1]:
+        t.paid(no, USED, "m")
+    if last is USED:
+        t.paid(got[-1], USED, "m")
+    t.book("demo", "demo")
+    if last is not USED:
+        t.paid(got[-1], last, "m")
+    for why in stops:
+        t.stop(why)
+    return t
+
+
+def lines_of(folder):
+    return [json.loads(x) for x in (Path(folder) / "till.jsonl").read_text().splitlines()]
+
+
+def _wait(e, what, limit):
+    if not e.wait(limit):
+        raise TimeoutError(what)
+
+
+def _queued(lock):
+    """有没有别的进程正堵在这把锁上：/proc/locks 里带箭头的那种行。"""
+    return any("->" in x and f":{lock.stat().st_ino} " in x for x in Path("/proc/locks").read_text().splitlines())
+
+
+def _opener(root, E, limit):
+    """甲：放开的那一边。只在自己这个进程里插先后，账的写法一个字不改。"""
+    chat, out = chat_script(), []
+    reopen, held = uf.Till.reopen, uf.Till._held
+    for k, (way, why) in enumerate(RACES):
+        read, wrote, holding = E[k]
+        folder, r, text = root / str(k), {}, io.StringIO()
+
+        def stale(self, *a, **kw):                                  # 判断以前手上先有一份旧的读数，乙这时候写进来
+            r["甲原来读到的"] = self.told()["stops"]
+            read.set()
+            _wait(wrote, "乙没有写完", limit)
+            return reopen(self, *a, **kw)
+
+        @contextmanager
+        def hold(self, _w=why):                                     # 甲头一次拿住锁：等乙真的堵在锁上才往下；一放锁，先等乙写完。判断和写放开要是拆在两次里，乙就插在中间
+            first = not holding.is_set()
+            with held(self):
+                if first:
+                    holding.set()
+                    t = time.monotonic()
+                    while not _queued(self.folder / "lock"):
+                        if time.monotonic() - t > limit:
+                            raise TimeoutError("乙没有来排队")
+                        time.sleep(0.005)
+                yield
+                if first:
+                    r["持锁的时候乙写进来了"] = any(x.get("why") == _w for x in lines_of(self.folder))
+            if first:
+                _wait(wrote, "乙没有写完", limit)
+        try:
+            with redirect_stdout(text), mock.patch.object(uf.Till, "reopen", stale) if way in (FIRST_IN, HAND_FIRST) else mock.patch.object(uf.Till, "_held", hold):
+                if way == OLD_WAY:                                  # 4d27390 里的写法：读完放了锁，再去放开
+                    till = uf.Till(folder, calls=1500, usd=20_000_000)
+                    x = till.told()
+                    r["甲原来读到的"] = x["stops"]
+                    if x["stops"] and set(x["stops"]) <= {uf.CALLS_UP, uf.USD_UP} and x["calls"] < till.calls and x["usd"] + x["worst"] <= till.usd:
+                        till.lift("停线调高了")
+                elif way in (FIRST_IN, QUEUED):
+                    chat.open_till(folder, 20)
+                else:
+                    chat.lift_till(folder, "查清了", 20)
+        except Exception as e:
+            r["没测成"] = f"{type(e).__name__} {e}"
+        out.append({**r, "印的": text.getvalue().strip()})
+    (root / "甲.json").write_text(json.dumps(out, ensure_ascii=False))
+
+
+def _stopper(root, E, limit):
+    """乙：另一个进程，同一本账，报一条停因。"""
+    out = []
+    for k, (way, why) in enumerate(RACES):
+        read, wrote, holding = E[k]
+        try:
+            till = uf.Till(root / str(k))
+            _wait(read if way in (FIRST_IN, HAND_FIRST) else holding, "没有轮到乙", limit)
+            till.stop(why)
+            wrote.set()
+            out.append({})
+        except Exception as e:
+            out.append({"没测成": f"{type(e).__name__} {e}"})
+    (root / "乙.json").write_text(json.dumps(out, ensure_ascii=False))
+
+
+def races(root, limit=40.0):
+    """两个真的进程抢同一本账，先后用事件定，等不到算没测成 → [{谁先, 乙报的, 剩下的停因, 不对}]。旧写法应当看得出丢，别的都不许丢。"""
+    ctx, root = get_context("spawn"), Path(root)
+    for k, (way, why) in enumerate(RACES):
+        by_hand = way in (HAND_FIRST, HAND_QUEUED)
+        ledger(root / str(k), usd=20_000_000 if by_hand else 200_000, stops=[other(why)] if by_hand else ())
+    E = [[ctx.Event() for _ in range(3)] for _ in RACES]
+    P = [ctx.Process(target=f, args=(root, E, limit)) for f in (_opener, _stopper)]
+    for p in P:
+        p.start()
+    for p in P:
+        p.join(limit * 3)
+        if p.is_alive():
+            p.terminate()
+            p.join()
+    A, B = (json.loads((root / f"{x}.json").read_text()) if (root / f"{x}.json").exists() else [{"没测成": f"{x}没有走完"}] * len(RACES) for x in "甲乙")
+    out = []
+    for k, ((way, why), a, b) in enumerate(zip(RACES, A, B)):
+        rows, left, bad = [(x["what"], x.get("why")) for x in lines_of(root / str(k)) if x["what"] in ("stop", "lift")], uf.Till(root / str(k)).told()["stops"], []
+        was = [other(why)] if way in (HAND_FIRST, HAND_QUEUED) else [uf.USD_UP]
+        say = lambda ok, what: None if ok else bad.append(what)
+        lift = next((i for i, x in enumerate(rows) if x[0] == "lift"), None)
+        text = a.get("印的", "")
+        if a.get("没测成") or b.get("没测成"):
+            bad.append(f"没测成：甲 {a.get('没测成')}，乙 {b.get('没测成')}")
+        elif way == OLD_WAY:
+            say(a["甲原来读到的"] == was and a["持锁的时候乙写进来了"] is False and left == [] and rows == [("stop", was[0]), ("stop", why), ("lift", "停线调高了")], f"旧写法没有丢，反例不成立：{rows}")
+        elif way == FIRST_IN:
+            say(a["甲原来读到的"] == was and left == [*was, why] and lift is None, f"应当两条都还停着、没有写放开：{rows}")
+            say(f"已经停住了：{left}" in text and f"{chat_names(why)}：查清以后用 --lift" in text, f"印的不对：{text}")
+        elif way == QUEUED:
+            say(a["持锁的时候乙写进来了"] is False and rows == [("stop", was[0]), ("lift", "停线调高了"), ("stop", why)] and left == [why], f"应当先放开、乙再写，乙那条还在：{rows}")
+            say("已经停住了" not in text, f"印的不对：{text}")
+        elif way == HAND_FIRST:                                     # 锁里读到两条，两条都放，也都印出来：清了什么，人看得见
+            say(a["甲原来读到的"] == was and rows == [("stop", was[0]), ("stop", why), ("lift", "查清了")] and left == [], f"应当两条一起放开：{rows}")
+            say(f"原来停在 {[*was, why]}，现在 没有停着" in text and (RENAMED in text) == (why == uf.MODEL_CHANGED), f"清掉的没有全印出来：{text}")
+        else:
+            say(a["持锁的时候乙写进来了"] is False and rows == [("stop", was[0]), ("lift", "查清了"), ("stop", why)] and left == [why], f"应当先放开、乙再写，乙那条还在：{rows}")
+            say(f"原来停在 {was}，现在 没有停着" in text, f"印的不是锁里读的：{text}")
+        out.append({"谁先": way, "乙报的": why, "账上的先后": rows, "剩下的停因": left, "印的": text, "不对": bad})
+    return out
+
+
+def chat_names(why):
+    return {uf.AUTH: "鉴权失败", uf.QUOTA: "额度用完", uf.MODEL_CHANGED: "模型名变了"}[why]
+
+
+FULL = {"钱到顶": (dict(calls=1500, usd=200_000), [uf.USD_UP], 180_000, 60_000), "次数到顶": (dict(calls=3, usd=20_000_000), [uf.CALLS_UP], 180_000, 60_000),
+        "两样都到顶，停因只有次数": (dict(calls=3, usd=200_000), [uf.CALLS_UP], 180_000, 60_000),
+        "两样都到顶，停因两条都有": (dict(calls=3, usd=200_000, last={**USED, "in": 12_500}), [uf.CALLS_UP, uf.USD_UP], 240_000, 120_000)}      # 怎么造；停因；用了多少；最贵一次（百万分之一美元，手算）
+
+
+def limits(root):
+    """到顶停住的账，两条停线各种调法 → [{…, 不对}]。该不该放、要调到多少，都照手算的。"""
+    chat, out = chat_script(), []
+    for name, (how, stops, used, worst) in FULL.items():
+        enough = round((used + worst) / 1e6, 2)
+        tries = {"都不调": (how["calls"], how["usd"] / 1e6), "只调钱": (how["calls"], 20.0), "只调次数": (1500, how["usd"] / 1e6), "都调": (1500, 20.0), "都调到刚好够一次": (4, enough), "钱差一分": (1500, round(enough - 0.01, 2)), "次数差一次": (3, 20.0)}
+        for k, (way, (calls, usd)) in enumerate(tries.items()):
+            folder, text, bad = Path(root) / f"{name}{k}", io.StringIO(), []
+            say = lambda ok, what: None if ok else bad.append(what)
+            t = ledger(folder, **how)
+            x, before = t.told(), (folder / "till.jsonl").read_bytes()
+            say((x["calls"], x["stops"], x["usd"], x["worst"]) == (3, stops, used, worst), f"假账造得不对：{x}")
+            with redirect_stdout(text):
+                now = chat.open_till(folder, usd, calls)
+            free, text, after = calls >= 4 and usd >= enough, text.getvalue(), (folder / "till.jsonl").read_bytes()
+            say((now.told()["stops"] == []) == free, "该放的没放，或者不该放的放了")
+            say([json.loads(v)["what"] for v in after[len(before):].splitlines()] == ["lift"] * free and after.startswith(before), "账上多写了")
+            say(("已经停住了" in text) != free and ("--calls 至少 4" in text) == (calls < 4) and (f"--usd 至少 {enough:.2f}" in text) == (usd < enough) and text.count("至少") == (calls < 4) + (usd < enough), f"说的和实际余量对不上：{text}")
+            if free:                                                # 放开以后照样不许越过停线
+                while (no := now.book("demo", "demo")) is not None and len(now.booked) < 8:
+                    now.paid(no, USED, "m")
+                z = now.told()
+                say(z["calls"] <= calls and z["usd"] <= round(usd * 1e6) and z["calls"] >= 4, f"放开以后越过了停线，或者一次都叫不了：{z['calls']} {z['usd']}")
+            out.append({"账": name, "怎么调": way, "停线": [calls, usd], "放开了": free, "印的": text.strip(), "不对": bad})
+    for name, n in (("没有停过的账", 3), ("空的账", 0)):
+        folder = Path(root) / name
+        t = uf.Till(folder)
+        for _ in range(n):
+            t.paid(t.book("demo", "demo"), USED, "m")
+        before = (folder / "till.jsonl").read_bytes()
+        with redirect_stdout(io.StringIO()) as text:
+            chat.open_till(folder, 20)
+        out.append({"账": name, "怎么调": "照常开场", "停线": [1500, 20], "放开了": False, "印的": text.getvalue().strip(), "不对": ["添了行"] * ((folder / "till.jsonl").read_bytes() != before) + ["说停住了"] * ("停住了" in text.getvalue())})
+    return out
+
+
+def _run(args, cwd=None, **env):
+    """照平时那样起一个新进程，没有 key。→ (退出码, 印的, 报错)。"""
+    e = {k: v for k, v in {**os.environ, **env}.items() if k not in ("OPENAI_API_KEY", "DISPLAY")}
+    p = subprocess.run([sys.executable, str(HERE / "scripts/chat_model.py"), *map(str, args)], cwd=cwd or HERE, env=e, capture_output=True, text=True, timeout=240)
+    return p.returncode, p.stdout, p.stderr
+
+
+def lifts(root, jobs=4):
+    """--lift：真的起进程，不给 key → [{怎么用, 退出码, 印的, 不对}]。封存的是造出来的假目录。"""
+    root = Path(root)
+    (root / "empty").mkdir(parents=True)
+    todo = []                                                       # (叫什么, 参数, 环境, 账, 退出码, 印的里要有, 账上添几行)
+    for x in ("gen2_upper", "gen2_upper_fix"):
+        sealed = root / f"main/runs/{x}/till"
+        ledger(sealed, stops=[uf.AUTH])
+        (sealed / "lock").unlink()
+        (root / f"to_{x}").symlink_to(sealed)
+        (root / f"in_{x}").mkdir()
+        (root / f"in_{x}/till.jsonl").symlink_to(sealed / "till.jsonl")
+        for what, path, env in (("直接给", sealed, {}), ("目录是软链接", root / f"to_{x}", {}), ("里头的文件是软链接", root / f"in_{x}", {}), ("ROOT 换成别处", sealed, {"CEREBEL_ROOT": str(root / "empty")}), ("ROOT 就是那里，给相对路径", f"runs/{x}/till", {"CEREBEL_ROOT": str(root / "main")})):
+            todo.append((f"封存的 {x}，{what}", ["--till", path, "--lift", "查清了"], env, sealed, 1, "已经封存", 0))
+
+    def book(name, **kw):
+        ledger(root / name, **kw)
+        return root / name
+    free = dict(usd=20_000_000)
+    for k, why in enumerate(("", "  ", None)):
+        b = book(f"no_why{k}", **free, stops=[uf.AUTH])
+        todo.append((f"原因{'没有写' if why is None else '空着'} {k}", ["--till", b, "--lift", *([why] if why is not None else [])], {}, b, 2 if why is None else 1, "expected one argument" if why is None else "不许空着", 0))
+    for name, kw, say in (("只因为钱", dict(calls=1500, usd=200_000), "--usd 至少 0.24"), ("只因为次数", dict(calls=3, usd=20_000_000), "--calls 至少 4"), ("次数、钱都不够", dict(calls=3, usd=200_000), "--calls 至少 4；钱用了约 0.18 美元，不够再叫一次最贵的：--usd 至少 0.24")):
+        b = book(name, **kw)
+        todo.append((name, ["--till", b, "--lift", "查清了", "--calls", kw["calls"], "--usd", kw["usd"] / 1e6], {}, b, 1, say, 0))
+    b = book("停线够了", calls=1500, usd=200_000)
+    todo.append(("因为钱停过，这次的停线已经够了", ["--till", b, "--lift", "查清了"], {}, b, 1, "照常开场就会自己放开", 0))
+    b = book("没有停着", **free)
+    todo.append(("没有停着", ["--till", b, "--lift", "查清了"], {}, b, 0, "账没有停着，什么都没有写", 0))
+    for why in NEEDS_A_PERSON:
+        b = book(f"停在 {why}", **free, stops=[why])
+        todo.append((f"停在 {why}", ["--till", b, "--lift", " 查清了 ", "--out", root / "out"], {}, b, 0, f"原来停在 ['{why}']，现在 没有停着（{b}）" + f"。{RENAMED}" * (why == uf.MODEL_CHANGED) + "\n", 1))
+    b = book("钱和鉴权", calls=1500, usd=200_000, stops=[uf.AUTH])
+    todo.append(("停在钱和鉴权，钱还不够", ["--till", b, "--lift", "查清了", "--usd", 0.2], {}, b, 0, "--usd 至少 0.24", 1))
+    todo.append(("那里没有账", ["--till", root / "nothing", "--lift", "查清了"], {}, None, 1, "里没有账", 0))
+    seen = lambda b: {p.name: p.read_bytes() for p in sorted(b.iterdir()) if p.name != "lock" or "main" in b.parts} if b is not None else {}
+    before = [seen(x[3]) for x in todo]
+    with ThreadPoolExecutor(jobs) as pool:
+        got = list(pool.map(lambda x: _run(x[1], **x[2]), todo))
+    out = []
+    for (name, args, _, b, code, want, more), old, (c, o, e) in zip(todo, before, got):
+        bad, new = [], seen(b)
+        say = lambda ok, what: None if ok else bad.append(what)
+        say(c == code and want in o + e, f"退出码 {c}，印的 {(o + e)[-300:]}")
+        say("Traceback" not in e, "报了错")
+        if more:
+            rows = lines_of(b)
+            say(new["till.jsonl"].startswith(old["till.jsonl"]) and len(new["till.jsonl"][len(old["till.jsonl"]):].splitlines()) == 1 and (rows[-1]["what"], rows[-1]["why"]) == ("lift", "查清了"), "账上写的不对")
+        else:
+            say(new == old, "账或者目录变了")
+        out.append({"怎么用": name, "退出码": c, "印的": (o + e).strip()[-260:], "不对": bad})
+    t = uf.Till(root / "钱和鉴权", calls=1500, usd=200_000)
+    out.append({"怎么用": "钱和鉴权一起放开以后，照原来的停线再占号", "退出码": None, "印的": "", "不对": [] if t.book("demo", "demo") is None and t.told()["stops"] == [uf.USD_UP] else ["越过停线了"]})
+    out.append({"怎么用": "--out、没有账的那个目录", "退出码": None, "印的": "", "不对": [x for x in ("out", "nothing") if (root / x).exists()]})
+    return out
+
+
+TOLD_IN = ("scripts/chat_model.py", "README.md", "README_zh.md", "docs/runtime.md", "docs/upper.md", "docs/layout.md", "docs/current.md", "docs/gen2/upper_fix.md")
+
+
+def commands():
+    """说明里写给人用的命令 → {命令: [写在哪几份里]}。只认 python … scripts/chat_model.py 开头的，写在行首或者反引号里。"""
+    out = {}
+    for f in TOLD_IN:
+        for x in re.findall(r"(?:^[ \t]*|`)(python (?:-u )?scripts/chat_model\.py[^\n`#]*)", (HERE / f).read_text(), re.M):
+            out.setdefault(x.strip(), []).append(f)
+    return out
+
+
+def copied(root, scene=False, jobs=4):
+    """说明里的命令一条一条照抄，交给 bash 跑：在一个临时目录里，脚本是链过去的，ROOT 也指到那里，平时那本账就是造出来的假账：用满 1,500 次、24 美元。
+    要叫模型的走到开场印账那一行就停；--lift 走到底；--fake 要开真场景，scene 才走。→ [{命令, 写在哪, 印的, 不对}]"""
+    def one(k, cmd, where):
+        d, bad = Path(root) / str(k), []
+        say = lambda ok, what: None if ok else bad.append(what)
+        d.mkdir(parents=True)
+        (d / "scripts").symlink_to(HERE / "scripts")
+        env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "OPENAI_API_KEY", "CEREBEL_ROOT")} | {"PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}", "PYTHONPATH": str(HERE / "src")}
+        book, args = d / "runs/interactive/till", shlex.split(cmd)
+        if "--fake" in args:                                        # 模型照相对路径找，平时在项目根目录里跑
+            (d / "runs").mkdir()
+            (d / "runs/libero").symlink_to((HERE / "runs/libero").resolve())
+            p = subprocess.run(["bash", "-c", cmd], cwd=d, env=env, input="退出\n", capture_output=True, text=True, timeout=400)
+            say(p.returncode == 0 and "结束，记录在" in p.stdout and len(list(d.glob("runs/interactive/*_model/session.jsonl"))) == 1 and not book.exists(), f"退出码 {p.returncode}：{(p.stdout + p.stderr)[-300:]}")
+            return {"命令": cmd, "写在哪": where, "印的": p.stdout.strip()[-300:], "不对": bad}
+        env["CEREBEL_ROOT"] = str(d)
+        if "--lift" in args:
+            ledger(book, usd=20_000_000, stops=[uf.QUOTA])
+            p = subprocess.run(["bash", "-c", cmd], cwd=d, env=env, capture_output=True, text=True, timeout=240)
+            say(p.returncode == 0 and uf.Till(book).told()["stops"] == [] and lines_of(book)[-1]["why"] == args[args.index("--lift") + 1] and [x.name for x in book.parent.iterdir()] == ["till"], f"退出码 {p.returncode}：{(p.stdout + p.stderr)[-300:]}")
+            return {"命令": cmd, "写在哪": where, "印的": p.stdout.strip(), "不对": bad}
+        book.mkdir(parents=True)
+        (book / "till.jsonl").write_text("".join(json.dumps(r) + "\n" for no in range(1500) for r in ({"what": "book", "no": no, "tag": "demo", "kind": "demo", "nth": 0}, {"what": "paid", "no": no, "usd": 16_000, "in": 1000, "out": 200, "cached": 0, "model": "m"})) + json.dumps({"what": "stop", "why": uf.CALLS_UP}) + "\n")
+        p = subprocess.Popen(["bash", "-c", "exec " + cmd], cwd=d, env={**env, "OPENAI_API_KEY": "假的，走不到用它"}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        line = next((x for x in p.stdout if x.startswith("账上用了")), "")
+        p.terminate()                                               # 印了这一行就停：还没有人说话，什么都没有发
+        err = p.communicate(timeout=60)[1]
+        of = lambda name, usual: float(args[args.index(name) + 1]) if name in args else usual
+        calls, usd = of("--calls", 1500), of("--usd", 20)
+        say(f"账上用了 1500 次，约 24.00 美元；累计到 {int(calls):,} 次或者 {usd:g} 美元就停（{book}）" in line, f"印的账不对：{line or err[-300:]}")
+        say(("已经停住了" in line, "--calls 至少 1501" in line, "--usd 至少 24.02" in line) == (not (calls >= 1501 and usd >= 24.016), calls < 1501, usd < 24.016), f"该怎么办说得不对：{line}")
+        say(sum(x["what"] == "book" for x in lines_of(book)) == 1500, "叫过模型了")
+        return {"命令": cmd, "写在哪": where, "印的": line.strip(), "不对": bad}
+    todo = [(k, c, w) for k, (c, w) in enumerate(commands().items()) if scene or "--fake" not in c]
+    with ThreadPoolExecutor(jobs) as pool:
+        return list(pool.map(lambda x: one(*x), todo))
 
 
 if __name__ == "__main__":

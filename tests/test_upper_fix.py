@@ -506,3 +506,47 @@ def test_the_look_is_on_unless_told_otherwise(chat, tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="已经封存"):
         chat.main()
     assert not (tmp_path / "no").exists()                           # 账不对，什么都没有建
+
+
+# ======================================================================
+# 换入口的更正：平时那本账。抢锁、到顶、--lift、说明里的命令，全用假账
+# ======================================================================
+def clean(rows, n):
+    assert len(rows) == n and [x for x in rows if x["不对"]] == []
+
+
+def test_two_processes_never_lose_a_stop(tmp_path):
+    """旧写法三种都丢，是反例；新写法，乙先写进去的、排着队等锁的，停因都还在。"""
+    clean(syn.races(tmp_path), 15)
+
+
+def test_both_limits_are_counted_from_what_is_left(tmp_path):
+    clean(syn.limits(tmp_path), 30)
+
+
+def test_lifting_by_hand(tmp_path):
+    clean(syn.lifts(tmp_path), 25)
+
+
+def test_commands_in_the_notes_run_as_written(tmp_path):
+    clean(syn.copied(tmp_path), 5)                                  # --fake 那一条要开真场景，在 gen2_upper_fix.py ledger 里走
+    assert len(syn.commands()) == 6 and all(any(x in c for c in syn.commands()) for x in ("--usd 30 --calls", "--lift", "--fake", "--no_look"))
+    for f in syn.TOLD_IN[:-1]:                                      # 平时的账不再叫人用 gen2_upper.py 放开；专题里留着旧的那句，在更正里说它错
+        assert not re.search(r"gen2_upper\.py[^`\n]*(?:runs/interactive|--lift)", (ROOT / f).read_text()), f
+
+
+def test_lifting_opens_no_scene_and_needs_no_key(chat, tmp_path, monkeypatch, capsys):
+    syn.ledger(tmp_path / "a", usd=20_000_000, stops=["model"])
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setitem(__import__("sys").modules, "cerebel.envs.libero", None)      # 谁要开场景，谁就报错
+    monkeypatch.setattr(chat, "session", None)
+    monkeypatch.setattr("sys.argv", ["chat_model.py", "--till", str(tmp_path / "a"), "--lift", "查清了", "--out", str(tmp_path / "out")])
+    assert chat.main() is None and not (tmp_path / "out").exists() and uf.Till(tmp_path / "a").told()["stops"] == []
+    assert chat.RENAMED == syn.RENAMED and chat.RENAMED in capsys.readouterr().out
+    t = uf.Till(tmp_path / "a")                                     # 那句话说的是真的：放开以后只叫得成一次；另开一本就不停
+    t.paid(t.book("demo", "demo"), syn.USED, "新名字")
+    assert t.told()["stops"] == ["model"] and t.book("demo", "demo") is None
+    t = uf.Till(tmp_path / "b")
+    for _ in range(3):
+        t.paid(t.book("demo", "demo"), syn.USED, "新名字")
+    assert t.told()["stops"] == []

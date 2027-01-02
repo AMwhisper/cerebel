@@ -182,7 +182,8 @@ Command("pause")、Command("unpause")、Command("switch", "盘子")、Command("c
 export OPENAI_API_KEY=...                    # 只从环境变量读，不写进代码、不提交
 python -u scripts/chat_model.py              # 开实时窗口，录像；--no_show 不开窗口，--no_video 不录像，--init 换起点
 python -u scripts/chat_model.py --no_look    # 放完先退开的时候不看那一眼肘；不写就看
-python -u scripts/chat_model.py --usd 30     # 平时这本账累计到多少美元就停，默认 20
+python -u scripts/chat_model.py --usd 30 --calls 2500      # 平时这本账累计到多少美元、多少次就停，默认 20 美元、1500 次；先到哪条算哪条
+python -u scripts/chat_model.py --lift "额度充好了"          # 只放开停住的账，不开场，不要 key；后面写查清了什么
 ```
 
 要联网，叫上层大模型（2027-01-01 起平时用它，由来、细节、核对见 [gen2/upper_direct.md](gen2/upper_direct.md) 和 [gen2/upper_fix.md](gen2/upper_fix.md)）。不想联网的用下面的 `chat_entry.py`。
@@ -191,7 +192,11 @@ python -u scripts/chat_model.py --usd 30     # 平时这本账累计到多少美
 - **改了主意，还没办妥，就说继续**：它先回“先问清你刚才那句，再动”，问过上层才动，不会照旧主意走。取消以后说继续，回“没有停着的活”。
 - **没拿稳、锁住了**：只能重来，它会说。
 - **花钱**：一个目标大约叫 3～4 次、5～7 美分（U 的 870 局平均 3.3 次、5.2 美分；U 补的 32 局平均 4.1 次、6.6 美分，按用量照官方单价估的，不是账单）。开场印一句账上用了多少、停线多少。
-- **账**：`runs/interactive/till/`，累计到 1,500 次或者 20 美元就不再叫。因为次数、钱到顶停住的，下次把 `--usd` 调高就放开；因为鉴权失败、额度用完、模型名变了停住的，查清以后用 `python scripts/gen2_upper.py --out runs/interactive till --lift 为什么` 放开。封存的账（`runs/gen2_upper`、`runs/gen2_upper_fix` 里的）不许写，`--till` 指到那里，或者软链接指过去，都不启动。
+- **账**：`runs/interactive/till/`，累计到 1,500 次或者 20 美元就不再叫，先到哪条算哪条。停住了，开场那一行会说停在什么上、该怎么办：
+  - 次数、钱到顶：照它说的调 `--calls`、`--usd`，缺哪条调哪条，两条都缺就都调；两条都够再叫一次，就自己放开。它说的“至少”只够再叫一次，要接着用就多留些。1,500 次大约合 24 美元（照 U 的均价），所以 `--usd` 调过 20 以后，多半先碰到次数。
+  - 鉴权失败、额度用完、模型名变了：查清以后用上面的 `--lift` 放开，原因不许空着，记在账上。只因为次数、钱停住的，它不管。
+  - 模型名真的换了：放开只够再叫一次，回来的还是新名字又会停。要接着用，就用 `--till` 另开一本账，次数和钱从零算。
+- **封存的账**（`runs/gen2_upper`、`runs/gen2_upper_fix` 里的）不许写，`--till` 指到那里，或者软链接指过去，都不启动，`--lift` 也一样。
 - **记录**：`runs/interactive/<时间>_model/`，`session.jsonl` 每轮一行，`round<n>.npz` 逐步的命令和手的位置，`videos/` 录像。
 - **限制**：能做的只有 12 句（见 upper_direct.md 第 3.1 节）；整件做完没有，上层只看画面，会看错；停和取消不是急刹车，正在算的那一步拦不住，下一步停。别的照下面 `chat_entry.py` 的限制。
 

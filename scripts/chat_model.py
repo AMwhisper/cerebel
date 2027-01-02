@@ -3,7 +3,8 @@
     python -u scripts/chat_model.py                    # 开实时窗口，录像；放完先退开的时候看一眼肘
     python -u scripts/chat_model.py --no_show          # 不开窗口（比如通过 SSH 登录、没有显示器）
     python -u scripts/chat_model.py --no_look          # 不看那一眼
-    python -u scripts/chat_model.py --usd 30           # 平时这本账累计到多少美元就停，默认 20
+    python -u scripts/chat_model.py --usd 30 --calls 2500      # 平时这本账累计到多少美元、多少次就停，默认 20 美元、1500 次；先到哪条算哪条
+    python -u scripts/chat_model.py --lift "额度充好了"          # 只放开停住的账，不开场：鉴权失败、额度用完、模型名变了，查清以后用，后面写查清了什么
     python -u scripts/chat_model.py --fake             # 不联网，用假的上层走一遍，看看这一套通不通
 
 随便说，中文英文都行，比如“把酒收到柜顶，然后碗搁灶上”。整句就是下面这几个词的不经过上层，当场管用：
@@ -13,13 +14,14 @@
 连不上、次数用满、锁住了，程序会自己说。能做的只有 12 句，见 docs/gen2/upper_direct.md 第 3.1 节；怎么听话、有什么限制见 docs/runtime.md 和那一份专题。
 
 API key 只由 openai 库从环境变量 OPENAI_API_KEY 读，不打印、不记。发出去的只有说的话、中间层回的话和仿真画面。一个目标大约叫 3～4 次、5～7 美分。
-每发一次都记在平时这本账上（runs/interactive/till，--till 换一本），照官方单价估；累计到 1,500 次或者 20 美元（--usd）就不再发。封存的账（runs/gen2_upper、runs/gen2_upper_fix 里的）不许写，指到那里就不启动。
-因为鉴权失败、额度用完、模型名变了停住的，查清以后用 python scripts/gen2_upper.py --out runs/interactive till --lift 为什么 放开。
+每发一次都记在平时这本账上（runs/interactive/till，--till 换一本），照官方单价估；累计到 1,500 次（--calls）或者 20 美元（--usd）就不再发，先到哪条算哪条；开场会说缺哪条、至少调到多少，两条都够了自己放开。封存的账（runs/gen2_upper、runs/gen2_upper_fix 里的）不许写，指到那里就不启动。
+因为鉴权失败、额度用完、模型名变了停住的，查清以后用上面的 --lift 放开，不要 key；次数、钱到顶的它不管。模型名真的换了的，放开只够再叫一次，回来的还是新名字又会停：要接着用，就用 --till 另开一本账，次数和钱从零算。
 录像的每一帧都留在内存里，两个相机一分钟约 450 MiB，到这一轮结束才写盘；玩得久就加 --no_video。
 记录：runs/interactive/<时间>_model/：session.jsonl 每轮一行（听到的、回的、上层每次怎么问怎么答、下达的、报的事）；round<n>.npz 逐步的命令和手的位置；videos/ 每轮一段录像；memory/ 口令和卡片。
 """
 import argparse
 import json
+import math
 import os
 import queue
 import signal
@@ -40,6 +42,8 @@ CAMS = ("agentview", "robot0_eye_in_hand")
 THINK = 1.5                                                         # 假的上层想几秒
 TILL, CALLS, USD = "runs/interactive/till", 1500, 20.0              # 平时用的那本账；累计几次、多少美元就停
 SEALED = ("runs/gen2_upper", "runs/gen2_upper_fix")                 # 已经封存的，里面的账不许写
+RENAMED = "名字要是真的换了，放开只够再叫一次；要接着用，就用 --till 另开一本账，次数和钱从零算"
+CHECK = {uf.AUTH: "鉴权失败", uf.QUOTA: "额度用完", uf.MODEL_CHANGED: "模型名变了"}      # 要人查清的停因；别的两种是次数、钱到顶
 
 
 def safe_till(path):
@@ -55,15 +59,36 @@ def safe_till(path):
     return path
 
 
-def open_till(path, usd):
-    """→ 账。只因为次数、钱到顶停住过，而这次的停线又够用的，放开；别的原因停住的不动。"""
-    till = uf.Till(safe_till(path), calls=CALLS, usd=round(usd * 1e6))
-    x = till.told()
-    if x["stops"] and set(x["stops"]) <= {uf.CALLS_UP, uf.USD_UP} and x["calls"] < till.calls and x["usd"] + x["worst"] <= till.usd:
-        till.lift("停线调高了")
-        x = till.told()
-    print(f"账上用了 {x['calls']} 次，约 {x['usd'] / 1e6:.2f} 美元；累计到 {till.calls:,} 次或者 {usd:g} 美元就停（{till.folder}）" + (f"；已经停住了：{x['stops']}，不会再叫模型" if x["stops"] else ""), flush=True)
+def raise_to(till, x):
+    """照实际余量，两条停线要调哪条、至少调到多少，才够再叫一次最贵的；都够是空。"""
+    short = till.short(x)
+    return [f"次数用了 {x['calls']}，不够再叫一次：--calls 至少 {x['calls'] + 1}"] * (uf.CALLS_UP in short) + [f"钱用了约 {x['usd'] / 1e6:.2f} 美元，不够再叫一次最贵的：--usd 至少 {math.ceil((x['usd'] + x['worst']) / 1e4) / 100:.2f}"] * (uf.USD_UP in short)
+
+
+def open_till(path, usd, calls=CALLS):
+    """→ 账。只因为次数、钱到顶停住过，而这次的两条停线又都够用的，放开；别的原因停住的不动。还停着就说该怎么办。"""
+    till = uf.Till(safe_till(path), calls=calls, usd=round(usd * 1e6))
+    _, _, x = till.reopen("停线调高了")
+    todo = [f"{CHECK[s]}：查清以后用 --lift 为什么 放开" for s in x["stops"] if s in CHECK] + raise_to(till, x)
+    print(f"账上用了 {x['calls']} 次，约 {x['usd'] / 1e6:.2f} 美元；累计到 {till.calls:,} 次或者 {usd:g} 美元就停（{till.folder}）" + (f"；已经停住了：{x['stops']}，不会再叫模型。{'；'.join(todo)}" if x["stops"] else ""), flush=True)
     return till
+
+
+def lift_till(path, why, usd, calls=CALLS):
+    """--lift：人查清以后，只放开账，不开场。why：查清了什么，记在账上。只因为次数、钱停住的不归它管。"""
+    if not why.strip():
+        raise SystemExit("--lift 后面要写查清了什么，不许空着")
+    path = safe_till(path)
+    if not (path / "till.jsonl").exists():
+        raise SystemExit(f"{path} 里没有账，什么都没有写")
+    till = uf.Till(path, calls=calls, usd=round(usd * 1e6))
+    was, done, x = till.reopen(why.strip(), by_hand=True)
+    if done:
+        print(f"放开了：原来停在 {was['stops']}，现在 {x['stops'] or '没有停着'}（{till.folder}）" + "".join(f"。{s}" for s in [RENAMED] * (uf.MODEL_CHANGED in was["stops"]) + raise_to(till, x)), flush=True)
+    elif was["stops"]:
+        raise SystemExit(f"停在 {was['stops']}，只是次数、钱到顶，--lift 不管，什么都没有写。" + ("；".join(raise_to(till, x)) or "照这次的停线已经够了，照常开场就会自己放开"))
+    else:
+        print(f"账没有停着，什么都没有写（{till.folder}）", flush=True)
 
 
 class Printer:
@@ -224,14 +249,18 @@ def main():
     ap.add_argument("--show_size", type=int, default=384)
     ap.add_argument("--till", default=TILL)
     ap.add_argument("--usd", type=float, default=USD)
+    ap.add_argument("--calls", type=int, default=CALLS)
+    ap.add_argument("--lift", default=None, metavar="为什么")       # 只放开账，不开场
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
     import cerebel
     if Path(cerebel.__file__).resolve().parents[2] != Path(__file__).resolve().parents[1]:
         raise SystemExit("导入的 cerebel 不是这个工作树里的：先设 PYTHONPATH=这里的 src")
+    if a.lift is not None:                                          # 空着的也要走到这里去拒，不许当成开场
+        return lift_till(a.till, a.lift, a.usd, a.calls)
     if not a.fake and not os.environ.get("OPENAI_API_KEY"):
         raise SystemExit("请先设置环境变量 OPENAI_API_KEY（不要写进代码或提交），或者加 --fake 不联网走一遍")
-    till = None if a.fake else open_till(a.till, a.usd)             # 账不对就不启动，什么都还没有建
+    till = None if a.fake else open_till(a.till, a.usd, a.calls)    # 账不对就不启动，什么都还没有建
     out = Path(a.out or f"runs/interactive/{time.strftime('%Y%m%d_%H%M%S')}_model")
     if (out / "session.jsonl").exists():
         raise SystemExit(f"{out} 里已经有记录，不覆盖")

@@ -14,6 +14,7 @@
     python scripts/gen2_upper_fix.py --out runs/gen2_upper_fix_b yi → again → same      # 乙、丙；870 + 32 局重放；和 runs/gen2_upper_fix 里的同一局逐位比
     python scripts/gen2_upper_fix.py --out runs/gen2_upper_fix_b threads                # 只把真线程 10 种重跑一遍
     python scripts/gen2_upper_fix.py --out 哪里 entry                                    # 照平时的入口 chat_model.py 走两遍（看一眼开着、--no_look），不联网
+    python scripts/gen2_upper_fix.py --out 哪里 ledger                                   # 平时那本账：抢锁、到顶、--lift、说明里的命令照抄跑。全用假账，不联网
 
 输出在 runs/gen2_upper_fix/（--out 换目录），不覆盖已有的，中断了用同一条命令续跑。都在同一个没有未提交改动的提交上。API key 只由 openai 库从环境变量读，不打印、不记。
 """
@@ -365,6 +366,24 @@ def entry(which=None):
     rep = {"passed": ok, "commit": batch.head(), "dirty": bool(batch.git("status", "--porcelain", "--untracked-files=no")), "codes": codes, "refused": shut, "ledgers": {"走以前": before, "走以后": after}}
     (BASE / "entry/report.json").write_text(dump(rep))
     print(f"照平时的入口走两遍：退出码 {codes}；往封存的账上写，挡住 {sum(x for _, x in shut)}/{len(shut)}；两本封存的账{'一个字节没变' if before == after else '变了'} → {'过' if ok else '没过，停'}", flush=True)
+    return ok
+
+
+def money():
+    """平时那本账（换入口的更正）：四组都在临时目录里用假账走，结果写 ledger.json。封存的两本只看走以前、走以后变没变。"""
+    from cerebel.evaluation import upper_fix_synth as syn
+    path, before = BASE / "ledger.json", ledgers()
+    if path.exists():
+        raise SystemExit(f"{path} 已经有了，不覆盖")
+    with tempfile.TemporaryDirectory() as d:
+        got = {name: f(Path(d) / k) for k, name, f in (("a", "抢锁", syn.races), ("b", "到顶", syn.limits), ("c", "放开", syn.lifts), ("d", "说明里的命令", partial(syn.copied, scene=True)))}
+    bad, after = {k: [x for x in v if x["不对"]] for k, v in got.items()}, ledgers()
+    ok = not any(bad.values()) and before == after and all(got.values())
+    BASE.mkdir(parents=True, exist_ok=True)
+    path.write_text(dump({"passed": ok, "commit": batch.head(), "dirty": bool(batch.git("status", "--porcelain", "--untracked-files=no")), **got, "ledgers": {"走以前": before, "走以后": after}}))
+    for k, v in got.items():
+        print(f"{k}：{len(v)} 条，不对的 {len(bad[k])} {[x['不对'] for x in bad[k]][:3]}", flush=True)
+    print(f"两本封存的账{'一个字节没变' if before == after else '变了'} → {'过' if ok else '没过，停'}", flush=True)
     return ok
 
 
@@ -736,7 +755,7 @@ def main():
     ap.add_argument("--out", default=str(BASE))
     ap.add_argument("--jobs", type=int, default=None)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    P = {c: sub.add_parser(c) for c in ("seal", "pace", "yi", "replay", "check", "dry", "probe", "ding", "dee", "report", "till", "worker", "again", "same", "threads", "entry")}
+    P = {c: sub.add_parser(c) for c in ("seal", "pace", "yi", "replay", "check", "dry", "probe", "ding", "dee", "report", "till", "worker", "again", "same", "threads", "entry", "ledger")}
     P["entry"].add_argument("--which", choices=("look", "no_look"))
     P["seal"].add_argument("when", choices=("before", "after"))
     P["worker"].add_argument("part")
@@ -752,7 +771,7 @@ def main():
         return worker(a.part, a.i, a.n, a.dry)
     if a.cmd == "dry" and BASE.resolve() == Path(fx.OUT).resolve():
         raise SystemExit("走一小遍要写在仓库外：给 --out")
-    do = {"seal": lambda: seal(a.when), "pace": lambda: pace(n), "yi": lambda: yi(n), "replay": lambda: replay(n), "check": lambda: check(n), "dry": lambda: dry_replay(TALKING) and ding(TALKING, True) and dee(True) and report(n, True), "probe": probe, "ding": lambda: ding(a.jobs or TALKING), "dee": dee, "report": lambda: report(n), "till": lambda: bool(told()), "again": lambda: again(n), "same": lambda: compare_same(n), "threads": lambda: threads(n), "entry": lambda: entry(a.which)}
+    do = {"seal": lambda: seal(a.when), "pace": lambda: pace(n), "yi": lambda: yi(n), "replay": lambda: replay(n), "check": lambda: check(n), "dry": lambda: dry_replay(TALKING) and ding(TALKING, True) and dee(True) and report(n, True), "probe": probe, "ding": lambda: ding(a.jobs or TALKING), "dee": dee, "report": lambda: report(n), "till": lambda: bool(told()), "again": lambda: again(n), "same": lambda: compare_same(n), "threads": lambda: threads(n), "entry": lambda: entry(a.which), "ledger": money}
     sys.exit(0 if do[a.cmd]() else 1)
 
 

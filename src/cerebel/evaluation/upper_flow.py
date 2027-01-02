@@ -258,6 +258,22 @@ class Till:
         with self._held():
             self._write(what="lift", why=why)
 
+    def short(self, x):
+        """照这次的两条停线，再叫一次最贵的还缺哪条 → [calls、usd]，都够是空。两条都看：占号先查次数，次数报满的时候钱可能也不够了。x：reopen、told 读出来的。"""
+        return [why for why, no in ((CALLS_UP, x["calls"] + 1 > self.calls), (USD_UP, x["usd"] + x["worst"] > self.usd)) if no]
+
+    def reopen(self, why, by_hand=False):
+        """看该不该放开，该就放开 → (以前, 放开了没有, 以后)。读账、判断、写、再读都在同一次持锁里：别的进程报的停，要么先写进来、判断的时候看得见，要么等放了锁才写、留得住。
+        自动的：停因全是次数、钱，照这次的停线再叫一次最贵的也够，才放。by_hand（人查清以后）：停因里有别的才放；只有次数、钱的不放，停线不许这样越过去。没有停着的，一行都不写。"""
+        now = lambda: {"calls": len(self.booked), "usd": self.total(), "worst": self.worst, "stops": list(self.stops)}
+        with self._held():
+            x = now()
+            limits = set(x["stops"]) <= {CALLS_UP, USD_UP}
+            go = bool(x["stops"]) and (not limits if by_hand else limits and not self.short(x))
+            if go:
+                self._write(what="lift", why=why)
+            return x, go, now()
+
     def fewer(self, seen):
         """限流了：同时在外面的少开两个。seen：发的时候是几个；已经减过的不再减。"""
         with self._held():

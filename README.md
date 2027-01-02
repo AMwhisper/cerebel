@@ -290,7 +290,7 @@ python -u scripts/chat_upper.py          # the older interactive mode: type a go
 `--reposition` moves the arm to the next skill's start region before switching skills. In interactive mode the scene keeps its state between goals; commands are `/reset [n]`, `/state`, `/help`, `/quit`. It raises LIBERO's step limit and is for demos only.
 
 `chat_model.py` is the entry for everyday use. Type in Chinese or English at any time. The arm stops as soon as you speak, the model works out what you meant and then gives the arm one short command at a time. These exact words act at once, without the model: 停, stop, wait, 取消 (cancel), 继续 (continue), 重来 (start over), 退出 (quit). Anything else, "cancel" in English included, goes through the model.
-It needs the network and `OPENAI_API_KEY`. One goal takes about 3 to 4 model calls, about 5 to 7 US cents. Calls are counted in `runs/interactive/till`; once the total reaches 1,500 calls or 20 dollars it stops calling (`--usd` changes the dollar limit).
+It needs the network and `OPENAI_API_KEY`. One goal takes about 3 to 4 model calls, about 5 to 7 US cents. Calls are counted in `runs/interactive/till`; once the total reaches 1,500 calls or 20 dollars, whichever comes first, it stops calling (`--calls` and `--usd` change the two limits). When it has stopped, the program says what to do next; details are in the [runtime notes](docs/runtime.md) (in Chinese).
 
 To stay offline, use `chat_entry.py`, which calls no language model. You can type while the arm is moving to stop, cancel, resume or change the destination.
 After picking up the bowl it holds still and asks where to put it. It understands a fixed set of Chinese phrases; the [runtime notes](docs/runtime.md) (in Chinese) list them along with the limits.
